@@ -517,6 +517,36 @@ fn v02_four_site_conditional_degeneracy_fails_upfront_with_calibration_failed() 
     let y = [1.0, 7.0, -5.0, -3.0];
     let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::CalibrationFailed);
+
+    // Blocker #1 regression: 7 Euclidean sites with 1e-17 separation must keep all 7 distinct sites in Nystrom.
+    let coords7 = [0.0, 1e-17, 0.2, 0.4, 0.6, 0.8, 1.0];
+    let x7: Vec<f64> = coords7.iter().flat_map(|&s| [1.0, s]).collect();
+    let y7: Vec<f64> = coords7
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| 0.5 + 1.1 * s + 0.1 * ((i as f64) * 1.7).sin())
+        .collect();
+    let out_ex = scpc_exact_ols(&coords7, 1, &x7, &y7, 0.03, false).unwrap();
+    let out_ny = scpc_ols(
+        &coords7,
+        1,
+        Metric::Euclidean,
+        &x7,
+        &y7,
+        0.03,
+        ScpcGeometry::Nystrom {
+            seed: 1,
+            landmarks: 7,
+            samples: 1,
+        },
+        ScpcInference::ConditionalOls,
+        None,
+        false,
+        Some(1),
+    )
+    .unwrap();
+    assert!((out_ex.scpcstats[1] - out_ny.scpcstats[1]).abs() < 1e-12);
+    assert!((out_ex.cvfin - out_ny.cvfin).abs() < 1e-12);
 }
 
 #[test]

@@ -1332,7 +1332,7 @@ fn nystrom_conditional_results_follow_the_coefficient_across_subsets_and_order()
     let (y, x, coords) = load_bench_csv("bench_200.csv");
     let n = y.len();
     let (coef, scores, xj, signs, projection, rank) = prepare_bench_ols(&y, &x);
-    let (coords, perm, _) =
+    let (coords, perm) =
         crate::nystrom::normalize_coords(&coords, n, 2, Metric::Euclidean).unwrap();
     let projection = permute_rows(&projection, &perm, rank);
     let original_width = coef.len();
@@ -1403,8 +1403,7 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
     let (coef, wj, xj, xjs, q_mat, proj_rank) = prepare_bench_ols(&y, &x);
 
     for metric in [Metric::Euclidean, Metric::GreatCircleLonLat] {
-        let (coords_norm, perm, _) =
-            crate::nystrom::normalize_coords(&coords, n, 2, metric).unwrap();
+        let (coords_norm, perm) = crate::nystrom::normalize_coords(&coords, n, 2, metric).unwrap();
         let wj_p = permute_rows(&wj, &perm, p);
         let xj_p = permute_rows(&xj, &perm, p);
         let xjs_p = permute_rows(&xjs, &perm, p);
@@ -1508,7 +1507,7 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
     }
 
     // Unconditional Nystrom run on Euclidean coords is also thread-count invariant.
-    let (coords_norm, perm, _) =
+    let (coords_norm, perm) =
         crate::nystrom::normalize_coords(&coords, n, 2, Metric::Euclidean).unwrap();
     let wj_p = permute_rows(&wj, &perm, p);
     let out_u1 = run_approx_scpc(&ApproxScpcRequest {

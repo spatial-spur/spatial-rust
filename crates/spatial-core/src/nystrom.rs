@@ -10,43 +10,23 @@ use rayon::prelude::*;
 
 const ROW_TILE: usize = 128;
 
-/// Put sites in canonical order before seeded landmark sampling. For Euclidean
-/// inputs, a common translation and scale condition the arithmetic without
-/// changing distance ratios. The return value also records the scale divisor.
+/// Put sites in canonical order before seeded landmark sampling while preserving exact
+/// coordinate identities so distinct sites never collapse.
 pub fn normalize_coords(
     coords: &[f64],
     n: usize,
     d: usize,
     metric: Metric,
-) -> Result<(Vec<f64>, Vec<usize>, f64), CoreError> {
+) -> Result<(Vec<f64>, Vec<usize>), CoreError> {
     let distance = Distances::new(coords, n, d, metric)?;
-    let (mut values, scale) = if let Some(canonical) = distance.canonical_coordinates() {
-        (canonical, 1.0)
-    } else {
-        let mut bounds = vec![(f64::INFINITY, f64::NEG_INFINITY); d];
-        for row in coords.chunks_exact(d) {
-            for (&value, (min, max)) in row.iter().zip(&mut bounds) {
-                *min = min.min(value);
-                *max = max.max(value);
-            }
-        }
-        let center: Vec<_> = bounds.iter().map(|(a, b)| a.midpoint(*b)).collect();
-        let scaled: Vec<_> = coords
-            .chunks_exact(d)
-            .flat_map(|row| row.iter().zip(&center).map(|(x, c)| x - c))
-            .collect();
-        let divisor = scaled.iter().copied().map(f64::abs).fold(0.0, f64::max);
-        (scaled, if divisor == 0.0 { 1.0 } else { divisor })
-    };
-    for value in &mut values {
-        *value = if *value == 0.0 { 0.0 } else { *value / scale };
-    }
+    let values = distance.canonical_coordinates();
+    let src = values.as_deref().unwrap_or(coords);
     let order = distance.coordinate_order();
     let sorted = order
         .iter()
-        .flat_map(|&i| values[i * d..(i + 1) * d].iter().copied())
+        .flat_map(|&i| src[i * d..(i + 1) * d].iter().copied())
         .collect();
-    Ok((sorted, order, scale))
+    Ok((sorted, order))
 }
 
 /// Generate `samples` independent without-replacement landmark subsets of size `size`
@@ -643,13 +623,13 @@ mod tests {
                 [-120.0 + (f * 23.0) % 45.0, 25.0 + (f * 13.0) % 30.0]
             })
             .collect();
-        let (norm_lonlat, perm_lonlat, _) =
+        let (norm_lonlat, perm_lonlat) =
             normalize_coords(&lonlat, n, 2, Metric::GreatCircleLonLat).unwrap();
         let latlon: Vec<f64> = lonlat
             .chunks_exact(2)
             .flat_map(|pair| [pair[1], pair[0]])
             .collect();
-        let (norm_latlon, perm_latlon, _) =
+        let (norm_latlon, perm_latlon) =
             normalize_coords(&latlon, n, 2, Metric::GreatCircleLatLon).unwrap();
         assert_eq!(perm_lonlat, perm_latlon);
         let req = LandmarkRequest {
