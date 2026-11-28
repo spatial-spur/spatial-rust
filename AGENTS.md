@@ -6,9 +6,11 @@
 - **Workspace boundary**: Edit only inside `spatial-spur-redesign`; never modify sibling repositories (such as `../spatial-rust`) unless explicitly requested.
 
 ## Simplicity & Refactoring
-- **Default to the simpler design**: Favor fewer abstractions, shallower call chains, and single code paths unless extra complexity is directly justified by correctness, numerical stability, spec conformance, or measured performance. When adding non-trivial complexity, state why the simpler option does not suffice.
-- **No copy-paste growth**: When touching code that already duplicates logic (e.g., parallel runners, output builders, FFI marshaling), consolidate it in-scope rather than adding another copy. Delete dead code instead of keeping fallback branches.
-- **Watch net LoC**: Check `git diff --stat` before finishing. If a fix or refactor adds net lines unnecessarily, look for duplication or boilerplate to remove before reporting done.
+- **One commit per logical item/fix**: Do not bundle unrelated fixes, refactors, and docs into one mega-diff.
+- **Adversarial anti-slop review before non-trivial commits**: Before committing any change over ~40 changed lines or touching core, FFI, or protocols, inspect `git diff --numstat` and run a fresh read-only `research` subagent with an adversarial prompt checking for net-positive "simplifications", leaked test/validation FFI APIs, unnecessary wrappers/abstractions, duplicated boilerplate, and unrequested subsystems. Trim before final verification and commit.
+- **Default to the simpler design**: Favor fewer abstractions, shallower call chains, and single code paths unless extra complexity is directly justified by correctness, numerical stability, spec conformance, or measured performance. Simplifications must be net-negative LoC unless an explicit correctness tradeoff is documented.
+- **No production/FFI APIs for tests or validation scripts**: Never add `pub` core exports, PyO3 functions, R `.Call` entrypoints, or Stata subcommands solely to feed tests or validation scripts; put internal benchmarks/gates in `#[ignore]` Rust tests.
+- **Ask before adding new subsystems**: Pause and confirm with the user before introducing custom arithmetic engines, new numerical subsystems, or new FFI wire protocols.
 - **Flag nearby refactoring opportunities**: If you notice overengineering, dead code, or duplication outside the current task's scope, briefly flag it (file, what is duplicated/overcomplicated, rough payoff) rather than silently expanding the diff.
 
 ## Correctness, Determinism & Performance
