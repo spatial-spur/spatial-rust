@@ -252,13 +252,7 @@ pub(crate) enum RejectionOutcome {
 /// The q=1 strict/inclusive rejection event is (X-cY)(X+cY) {>, >=} 0. The Gaussian
 /// quadrant probability below also covers singular covariance, including ties.
 /// Scaling standard deviations before squaring keeps unlike units representable.
-fn bivariate_rejection(
-    a: f64,
-    b: f64,
-    d: f64,
-    cv: f64,
-    tail: TailKind,
-) -> Result<f64, CoreError> {
+fn bivariate_rejection(a: f64, b: f64, d: f64, cv: f64, tail: TailKind) -> Result<f64, CoreError> {
     check_bivariate_psd(a, b, d)?;
     let (a, d) = (a.max(0.0), d.max(0.0));
     if a == 0.0 && d == 0.0 {
@@ -307,7 +301,11 @@ fn bivariate_rejection(
             return Ok(1.0);
         }
         if difference == 0.0 {
-            return Ok(if tail == TailKind::Inclusive { 1.0 } else { 0.0 });
+            return Ok(if tail == TailKind::Inclusive {
+                1.0
+            } else {
+                0.0
+            });
         }
         return Ok(0.0);
     }
@@ -402,7 +400,11 @@ fn one_factor_probability(
     let log_cv = cv.ln();
     let thresh = log_thresh.exp();
     if cv == thresh {
-        return Some(if tail == TailKind::Inclusive { 1.0 } else { 0.0 });
+        return Some(if tail == TailKind::Inclusive {
+            1.0
+        } else {
+            0.0
+        });
     }
     Some(match tail {
         TailKind::Strict => {
@@ -685,8 +687,7 @@ fn solve_eta_interval(
         let mut t_lo = 0.0_f64;
         let mut t_hi = half;
         let mut t = if rhs > 0.0 {
-            let est = (pole_w / rhs).clamp(1e-16, 0.5 * half);
-            est
+            (pole_w / rhs).clamp(1e-16, 0.5 * half)
         } else {
             0.5 * half
         };
@@ -786,7 +787,9 @@ impl EigenWorkspace {
         }
         let pair_scale = a.abs().max(d.abs()).max(b.abs());
         if (b - transpose).abs() > 64.0 * f64::EPSILON * pair_scale {
-            return Err(CoreError::numerical_accuracy("SCPC covariance is not symmetric"));
+            return Err(CoreError::numerical_accuracy(
+                "SCPC covariance is not symmetric",
+            ));
         }
         bivariate_rejection(a, b.midpoint(transpose), d, cv, tail).map(Some)
     }
@@ -853,12 +856,11 @@ impl EigenWorkspace {
         let base_tol = 32.0 * (n as f64) * f64::EPSILON;
 
         for i in 0..n {
-            let di = omega[i * width + i].abs();
             for j in 0..i {
-                let dj = omega[j * width + j].abs();
-                let entry_tol = 32.0 * (n as f64) * f64::EPSILON * di.max(dj).max(overall_max_diag * 1e-12);
-                if (omega[i * width + j] - omega[j * width + i]).abs() > global_tol.min(entry_tol.max(global_tol)) {
-                    return Err(CoreError::numerical_accuracy("SCPC covariance is not symmetric"));
+                if (omega[i * width + j] - omega[j * width + i]).abs() > global_tol {
+                    return Err(CoreError::numerical_accuracy(
+                        "SCPC covariance is not symmetric",
+                    ));
                 }
             }
         }
@@ -897,7 +899,7 @@ impl EigenWorkspace {
             for i in 1..n {
                 for j in 0..=i {
                     let sym = omega[i * width + j].midpoint(omega[j * width + i]);
-                    if sym != 0.0 && sym.abs() > base_tol * pos_diag.sqrt().min(pos_diag) * 0.0 + base_tol * overall_max_diag {
+                    if sym != 0.0 {
                         return Err(CoreError::numerical_accuracy(
                             "SCPC covariance is not positive semidefinite",
                         ));
@@ -916,10 +918,6 @@ impl EigenWorkspace {
         if n == 2 {
             let sym01 = omega[1].midpoint(omega[width]);
             let neg_diag = omega[width + 1].max(0.0);
-            if pos_diag > 0.0 && neg_diag == 0.0 {
-                check_bivariate_psd(pos_diag, sym01, 0.0)?;
-                return Ok(RejectionOutcome::ZeroDenomPosNum);
-            }
             if cv < 0.0 {
                 check_bivariate_psd(pos_diag, sym01, neg_diag)?;
                 return Ok(RejectionOutcome::ExactProbability(1.0));
@@ -1025,7 +1023,7 @@ impl EigenWorkspace {
 
         let w_sum: f64 = self.terms.iter().map(|&(_, w)| w).sum();
         if w_sum > 1.0 + base_tol {
-            return Err(CoreError::invalid_input(
+            return Err(CoreError::numerical_accuracy(
                 "SCPC covariance is not positive semidefinite",
             ));
         }
@@ -1090,6 +1088,21 @@ impl EigenWorkspace {
         }
 
         let two_ln_alpha = 2.0 * (cv.ln() + 0.5 * (neg_max_diag.ln() - pos_diag.ln()));
+        if s == 0.0 && self.active.len() == 1 && self.deflated.is_empty() {
+            // Rank-1 atom law: G_0^2 / sum G_l^2 == pos_diag / (neg_max_diag * mu_0) a.s.
+            let delta = two_ln_alpha + self.active[0].0.ln();
+            let atom_tol = 64.0 * f64::EPSILON * (n as f64);
+            if delta < -atom_tol {
+                return Ok(RejectionOutcome::ExactProbability(1.0));
+            }
+            if delta > atom_tol {
+                return Ok(RejectionOutcome::ExactProbability(0.0));
+            }
+            return Ok(RejectionOutcome::ExactProbability(match tail {
+                TailKind::Inclusive => 1.0,
+                TailKind::Strict => 0.0,
+            }));
+        }
         let Some(ln_lambda_pos) = solve_lambda_pos_ln(&self.active, s, two_ln_alpha)? else {
             return Ok(RejectionOutcome::ExactProbability(0.0));
         };
@@ -1399,13 +1412,27 @@ mod tests {
         // G_0 = G_1 => |G_0 / G_1| = 1 almost surely; strict at cv=1 is 0, inclusive is 1.
         let atom2 = [1.0, 1.0, 1.0, 1.0];
         assert_eq!(
-            ws2.rejection_eigen_ratios_checked(&atom2, 2, 1.0, TailKind::Strict, &mut ratios, &mut logs)
-                .unwrap(),
+            ws2.rejection_eigen_ratios_checked(
+                &atom2,
+                2,
+                1.0,
+                TailKind::Strict,
+                &mut ratios,
+                &mut logs
+            )
+            .unwrap(),
             RejectionOutcome::ExactProbability(0.0)
         );
         assert_eq!(
-            ws2.rejection_eigen_ratios_checked(&atom2, 2, 1.0, TailKind::Inclusive, &mut ratios, &mut logs)
-                .unwrap(),
+            ws2.rejection_eigen_ratios_checked(
+                &atom2,
+                2,
+                1.0,
+                TailKind::Inclusive,
+                &mut ratios,
+                &mut logs
+            )
+            .unwrap(),
             RejectionOutcome::ExactProbability(1.0)
         );
     }

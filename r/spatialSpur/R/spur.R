@@ -52,7 +52,7 @@
     seed <- .uint32_option(seed, "seed")
     nrep <- if (is.null(nrep)) 100000L else .integer_option(nrep, "nrep")
     b_tune <- if (tune) {
-      if (is.null(nrep_tune)) nrep else .integer_option(nrep_tune, "nrep_tune", 19L)
+      if (is.null(nrep_tune)) 100000L else .integer_option(nrep_tune, "nrep_tune", 19L)
     } else {
       0L
     }
@@ -248,7 +248,6 @@ spurhalflife <- function(formula, data, lon = NULL, lat = NULL, coords_euclidean
   out$hl_grid_ho <- out$hl_grid_ho * divisor
   out$level <- level
   out$normdist <- normdist
-  out$distance_units <- if (geographic) "meters" else "coordinate units"
   out$normalization <- "sample diameter"
   out$simulation <- sim$simulation
   out$observations <- rownames(data)
@@ -302,7 +301,6 @@ spurhalflife_point <- function(formula, data, h0, lon = NULL, lat = NULL, coords
     as.double(h0), normdist, level / 100, execution$nthreads_requested))
   out$level <- level
   out$normdist <- normdist
-  out$distance_units <- if (geographic) "meters" else "coordinate units"
   out$simulation <- sim$simulation
   out$observations <- rownames(data)
   out$backend <- "rust"
@@ -465,7 +463,7 @@ spurtransform <- function(formula, data, lon = NULL, lat = NULL, coords_euclidea
     isolated_count = length(isolated_rows),
     n_obs = sum(complete),
     n_excluded = nrow(data) - sum(complete),
-    distance_units = if (geographic) "meters" else "coordinate units",
+    distance_units = if (!is.null(tr_res$distance_units)) tr_res$distance_units else if (geographic) "meters" else "input_units",
     execution = execution
   )
   data

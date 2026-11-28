@@ -2,15 +2,14 @@
 
 use crate::stata_spi::{
     active_obs, plugin_var_count, read_f64_bin_file, read_var_matrix, save_macro, save_scalar,
-    save_scalar_or_missing, write_matrix, write_matrix_with_infinity, write_var_matrix,
+    save_scalar_or_missing, write_matrix_with_infinity, write_var_matrix,
 };
 use crate::{format_core_error, parse_bool_flag, parse_nthreads, parse_seed, parse_usize};
 use spatial_core::{
-    run_spur_halflife_point_in_units, run_spur_halflife_v06, run_spur_i0_resid_v06,
-    run_spur_i0_v06, run_spur_i1_resid_v06, run_spur_i1_v06, run_spur_pipeline_v06,
-    run_spur_transform_detailed, HalfLifeDraws, Metric, SpurDraws, SpurHalfLifePointRequest,
-    SpurHalfLifeV06Request, SpurPipelineV06Request, SpurTransformKind, SpurTransformRequest,
-    SpurV06Request,
+    run_spur_halflife, run_spur_halflife_point_in_units, run_spur_i0, run_spur_i0_resid,
+    run_spur_i1, run_spur_i1_resid, run_spur_pipeline, run_spur_transform_detailed, DistanceUnits,
+    HalfLifeDraws, Metric, SpurDraws, SpurHalfLifePointRequest, SpurHalfLifeRequest,
+    SpurPipelineRequest, SpurRequest, SpurTransformKind, SpurTransformRequest,
 };
 use std::collections::HashMap;
 
@@ -125,11 +124,13 @@ fn resolve_stata_spur_draws(
     tune_path: &str,
 ) -> Result<StataSpurDraws, String> {
     let b_tune = if nrep_tune_raw == -1 {
-        nrep
+        100_000
     } else if nrep_tune_raw >= 19 {
         nrep_tune_raw as usize
     } else {
-        return Err(format!("nrep_tune must be -1 or >= 19, got {nrep_tune_raw}"));
+        return Err(format!(
+            "nrep_tune must be -1 or >= 19, got {nrep_tune_raw}"
+        ));
     };
     if emat_path == "_" {
         if tune_path != "_" {
@@ -164,10 +165,7 @@ enum StataHlDraws {
 impl StataHlDraws {
     fn as_core(&self) -> HalfLifeDraws<'_> {
         match self {
-            Self::Seeded { seed, b } => HalfLifeDraws::Seeded {
-                seed: *seed,
-                b: *b,
-            },
+            Self::Seeded { seed, b } => HalfLifeDraws::Seeded { seed: *seed, b: *b },
             Self::Supplied { emat, b } => HalfLifeDraws::Supplied { emat, b: *b },
         }
     }
@@ -258,12 +256,13 @@ struct SpurTestSummary {
     tune_status: &'static str,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diagnostic_info(
     tied: bool,
     all: bool,
     best: Option<f64>,
     adv: u32,
-    exc: usize,
+    exc: Option<usize>,
     r01: bool,
     r05: bool,
     r10: bool,
@@ -273,7 +272,7 @@ fn diagnostic_info(
         f64::from(all),
         best.unwrap_or(f64::INFINITY),
         f64::from(adv),
-        exc as f64,
+        exc.map_or(f64::INFINITY, |c| c as f64),
         f64::from(r01),
         f64::from(r05),
         f64::from(r10),
@@ -291,7 +290,9 @@ fn summarize_i0(out: spatial_core::SpurI0Output) -> SpurTestSummary {
             out.all_directions,
             out.best_tuning_power,
             out.advisory_flags.0,
-            out.max_exceedance_count[0],
+            out.max_exceedance_count
+                .as_deref()
+                .and_then(|v| v.first().copied()),
             out.reject_01[0],
             out.reject_05[0],
             out.reject_10[0],
@@ -312,7 +313,9 @@ fn summarize_i1(out: spatial_core::SpurI1Output) -> SpurTestSummary {
             out.all_directions,
             out.best_tuning_power,
             out.advisory_flags.0,
-            out.exceedance_count[0],
+            out.exceedance_count
+                .as_deref()
+                .and_then(|v| v.first().copied()),
             out.reject_01[0],
             out.reject_05[0],
             out.reject_10[0],
@@ -322,15 +325,51 @@ fn summarize_i1(out: spatial_core::SpurI1Output) -> SpurTestSummary {
     }
 }
 
-pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<(), String> {
-    let ctx = flavor.label();
-    if args.len() != 16 {
+fn check_args<'a>(
+    args: &'a [&'a str],
+    expected: usize,
+    ctx: &str,
+) -> Result<&'a [&'a str], String> {
+    if args.len() != expected {
         return Err(format!(
-            "{ctx} expects 16 arguments after subcommand, got {}",
+            "{ctx} expects {expected} arguments after subcommand, got {}",
             args.len()
         ));
     }
+    Ok(args)
+}
 
+fn check_plugin_vars(expected: usize, ctx: &str) -> Result<Vec<i32>, String> {
+    let actual = plugin_var_count();
+    if actual != expected {
+        return Err(format!(
+            "{ctx} expected {expected} variables in plugin varlist, got {actual}"
+        ));
+    }
+    let obs = active_obs();
+    if obs.len() < 3 {
+        return Err(format!(
+            "too few active observations ({}) for {ctx}",
+            obs.len()
+        ));
+    }
+    Ok(obs)
+}
+
+fn require_non_empty_all(items: &[(&str, &str)], ctx: &str) -> Result<(), String> {
+    for &(val, name) in items {
+        require_non_empty(val, name, ctx)?;
+    }
+    Ok(())
+}
+
+fn save_finite_scalar(name: &str, v: f64) -> Result<(), String> {
+    save_scalar_or_missing(name, v.is_finite().then_some(v))
+}
+
+pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<(), String> {
+    let ctx = flavor.label();
+    let args = check_args(args, 16, ctx)?;
     let d = parse_usize(args[0], "d")?;
     let k_x_raw = parse_usize(args[1], "k_x_raw")?;
     let include_intercept = parse_bool_flag(args[2], "include_intercept")?;
@@ -340,15 +379,7 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
     let nrep_tune_raw = args[6]
         .parse::<isize>()
         .map_err(|_| format!("invalid nrep_tune argument '{}'", args[6]))?;
-    let seed_str = args[7];
     let nthreads = parse_nthreads(args[8])?;
-    let emat_path = args[9];
-    let tune_path = args[10];
-    let cv_mat_name = args[11];
-    let stat_scal_name = args[12];
-    let p_scal_name = args[13];
-    let ha_scal_name = args[14];
-    let info_mat_name = args[15];
 
     let metric = parse_spur_metric(d, latlong)?;
     if q == 0 || nrep == 0 {
@@ -362,44 +393,37 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
             "{ctx} requires at least one regressor or intercept"
         ));
     }
-    require_non_empty(emat_path, "emat_path", ctx)?;
-    require_non_empty(tune_path, "tune_path", ctx)?;
-    require_non_empty(cv_mat_name, "cv_mat_name", ctx)?;
-    require_non_empty(stat_scal_name, "stat_scal_name", ctx)?;
-    require_non_empty(p_scal_name, "p_scal_name", ctx)?;
-    require_non_empty(ha_scal_name, "ha_scal_name", ctx)?;
-    require_non_empty(info_mat_name, "info_mat_name", ctx)?;
+    require_non_empty_all(
+        &[
+            (args[9], "emat_path"),
+            (args[10], "tune_path"),
+            (args[11], "cv_mat_name"),
+            (args[12], "stat_scal_name"),
+            (args[13], "p_scal_name"),
+            (args[14], "ha_scal_name"),
+            (args[15], "info_mat_name"),
+        ],
+        ctx,
+    )?;
 
-    let expected_vars = d + 1 + k_x_raw;
-    let actual_vars = plugin_var_count();
-    if actual_vars != expected_vars {
-        return Err(format!(
-            "{ctx} expected {expected_vars} variables in plugin varlist, got {actual_vars}"
-        ));
-    }
-
-    let obs = active_obs();
+    let obs = check_plugin_vars(d + 1 + k_x_raw, ctx)?;
     let n = obs.len();
-    if n < 3 {
-        return Err(format!("too few active observations ({n}) for {ctx}"));
-    }
-
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
-    let x_raw = if k_x_raw > 0 {
-        read_var_matrix(&obs, 2 + d, k_x_raw, "regressors (X)")?
-    } else {
-        Vec::new()
-    };
     let (x_in_buf, k_x) = if flavor.is_residual() {
+        let x_raw = if k_x_raw > 0 {
+            read_var_matrix(&obs, 2 + d, k_x_raw, "regressors (X)")?
+        } else {
+            Vec::new()
+        };
         let (buf, kx) = build_x_in(&x_raw, n, k_x_raw, include_intercept)?;
         (Some(buf), kx)
     } else {
         (None, 0)
     };
-    let draws = resolve_stata_spur_draws(q, nrep, nrep_tune_raw, seed_str, emat_path, tune_path)?;
+    let draws = resolve_stata_spur_draws(q, nrep, nrep_tune_raw, args[7], args[9], args[10])?;
 
-    let req = SpurV06Request {
+    let req = SpurRequest {
         coords: &coords,
         n,
         d,
@@ -414,57 +438,62 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
     };
 
     let summary = match flavor {
-        SpurTestFlavor::I0 => summarize_i0(run_spur_i0_v06(&req).map_err(format_core_error)?),
-        SpurTestFlavor::I1 => summarize_i1(run_spur_i1_v06(&req).map_err(format_core_error)?),
+        SpurTestFlavor::I0 => summarize_i0(run_spur_i0(&req).map_err(format_core_error)?),
+        SpurTestFlavor::I1 => summarize_i1(run_spur_i1(&req).map_err(format_core_error)?),
         SpurTestFlavor::I0Resid => {
-            summarize_i0(run_spur_i0_resid_v06(&req).map_err(format_core_error)?)
+            summarize_i0(run_spur_i0_resid(&req).map_err(format_core_error)?)
         }
         SpurTestFlavor::I1Resid => {
-            summarize_i1(run_spur_i1_resid_v06(&req).map_err(format_core_error)?)
+            summarize_i1(run_spur_i1_resid(&req).map_err(format_core_error)?)
         }
     };
 
-    write_matrix_with_infinity(info_mat_name, 1, 8, &summary.info)?;
-    write_matrix_with_infinity(cv_mat_name, 3, 1, &summary.cvalue)?;
-    save_scalar(stat_scal_name, summary.lr)?;
-    save_scalar(p_scal_name, summary.pvalue)?;
-    save_scalar(ha_scal_name, summary.ha_param)?;
+    write_matrix_with_infinity(args[15], 1, 8, &summary.info)?;
+    write_matrix_with_infinity(args[11], 3, 1, &summary.cvalue)?;
+    save_finite_scalar(args[12], summary.lr)?;
+    save_finite_scalar(args[13], summary.pvalue)?;
+    save_finite_scalar(args[14], summary.ha_param)?;
     save_macro("_native_cal_status", summary.cal_status)?;
     save_macro("_native_tune_status", summary.tune_status)
 }
 
-pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
-    const CTX: &str = "spur_halflife";
-    if args.len() != 15 {
-        return Err(format!(
-            "{CTX} expects 15 arguments after subcommand, got {}",
-            args.len()
-        ));
-    }
+struct HlCommon {
+    n: usize,
+    d: usize,
+    metric: Metric,
+    q: usize,
+    level_pct: f64,
+    nthreads: Option<usize>,
+    coords: Vec<f64>,
+    y: Vec<f64>,
+    draws: StataHlDraws,
+}
 
-    let d = parse_usize(args[0], "d")?;
-    let latlong = parse_bool_flag(args[1], "latlong")?;
-    let q = parse_usize(args[2], "q")?;
+#[allow(clippy::too_many_arguments)]
+fn parse_hl_common(
+    ctx: &str,
+    d_s: &str,
+    ll_s: &str,
+    q_s: &str,
+    nrep_s: &str,
+    seed_str: &str,
+    level_s: &str,
+    nthreads_s: &str,
+    emat_path: &str,
+) -> Result<HlCommon, String> {
+    let d = parse_usize(d_s, "d")?;
+    let latlong = parse_bool_flag(ll_s, "latlong")?;
+    let q = parse_usize(q_s, "q")?;
     if q > 100 {
         return Err(format!(
             "q={q} exceeds the validated half-life quadrature limit of 100"
         ));
     }
-    let nrep = parse_usize(args[3], "nrep")?;
-    let seed_str = args[4];
-    let level_pct = args[5]
+    let nrep = parse_usize(nrep_s, "nrep")?;
+    let level_pct = level_s
         .parse::<f64>()
-        .map_err(|_| format!("invalid level '{}'", args[5]))?;
-    let nthreads = parse_nthreads(args[6])?;
-    let emat_path = args[7];
-    let ci_l_scal_name = args[8];
-    let ci_u_scal_name = args[9];
-    let max_dist_scal_name = args[10];
-    let info_mat_name = args[11];
-    let components_name = args[12];
-    let n_components_name = args[13];
-    let ep_mat_name = args[14];
-
+        .map_err(|_| format!("invalid level '{level_s}'"))?;
+    let nthreads = parse_nthreads(nthreads_s)?;
     let metric = parse_spur_metric(d, latlong)?;
     if q == 0 || nrep == 0 {
         return Err(format!("invalid simulation dimensions: q={q}, nrep={nrep}"));
@@ -474,41 +503,52 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
             "level must lie strictly in (0, 100), got {level_pct}"
         ));
     }
-    require_non_empty(emat_path, "emat_path", CTX)?;
-    require_non_empty(ci_l_scal_name, "ci_l_scal_name", CTX)?;
-    require_non_empty(ci_u_scal_name, "ci_u_scal_name", CTX)?;
-    require_non_empty(max_dist_scal_name, "max_dist_scal_name", CTX)?;
-    require_non_empty(info_mat_name, "info_mat_name", CTX)?;
-    require_non_empty(ep_mat_name, "ep_mat_name", CTX)?;
-
-    let expected_vars = d + 1;
-    let actual_vars = plugin_var_count();
-    if actual_vars != expected_vars {
-        return Err(format!(
-            "{CTX} expected {expected_vars} variables in plugin varlist, got {actual_vars}"
-        ));
-    }
-
-    let obs = active_obs();
+    require_non_empty(emat_path, "emat_path", ctx)?;
+    let obs = check_plugin_vars(d + 1, ctx)?;
     let n = obs.len();
-    if n < 3 {
-        return Err(format!("too few active observations ({n}) for {CTX}"));
-    }
-
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
     let draws = resolve_stata_hl_draws(q, nrep, seed_str, emat_path)?;
-
-    let out = run_spur_halflife_v06(&SpurHalfLifeV06Request {
-        coords: &coords,
+    Ok(HlCommon {
         n,
         d,
         metric,
-        y: &y,
-        draws: draws.as_core(),
         q,
-        level: level_pct / 100.0,
+        level_pct,
         nthreads,
+        coords,
+        y,
+        draws,
+    })
+}
+
+pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
+    const CTX: &str = "spur_halflife";
+    let args = check_args(args, 15, CTX)?;
+    let hl = parse_hl_common(
+        CTX, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
+    )?;
+    require_non_empty_all(
+        &[
+            (args[8], "ci_l_scal_name"),
+            (args[9], "ci_u_scal_name"),
+            (args[10], "max_dist_scal_name"),
+            (args[11], "info_mat_name"),
+            (args[14], "ep_mat_name"),
+        ],
+        CTX,
+    )?;
+
+    let out = run_spur_halflife(&SpurHalfLifeRequest {
+        coords: &hl.coords,
+        n: hl.n,
+        d: hl.d,
+        metric: hl.metric,
+        y: &hl.y,
+        draws: hl.draws.as_core(),
+        q: hl.q,
+        level: hl.level_pct / 100.0,
+        nthreads: hl.nthreads,
     })
     .map_err(format_core_error)?;
 
@@ -519,7 +559,7 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
         ));
     }
     write_matrix_with_infinity(
-        info_mat_name,
+        args[11],
         1,
         3,
         &[
@@ -528,18 +568,12 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
             f64::from(out.advisory_flags.0),
         ],
     )?;
-    save_scalar(max_dist_scal_name, out.max_dist)?;
-    save_scalar_or_missing(
-        ci_l_scal_name,
-        out.ci_lower.is_finite().then_some(out.ci_lower),
-    )?;
-    save_scalar_or_missing(
-        ci_u_scal_name,
-        out.ci_upper.is_finite().then_some(out.ci_upper),
-    )?;
-    save_scalar(n_components_name, out.components.len() as f64)?;
+    save_scalar(args[10], out.max_dist)?;
+    save_finite_scalar(args[8], out.ci_lower)?;
+    save_finite_scalar(args[9], out.ci_upper)?;
+    save_scalar(args[13], out.components.len() as f64)?;
     write_matrix_with_infinity(
-        ep_mat_name,
+        args[14],
         1,
         9,
         &[
@@ -555,35 +589,25 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
         ],
     )?;
     save_macro("_native_hl_status", out.status.as_str())?;
+    save_macro("_native_dist_units", out.distance_units.as_str())?;
     let mut data = vec![f64::INFINITY; HALF_LIFE_COMPONENT_ROWS * 4];
-    for (row, comp) in data.chunks_exact_mut(4).zip(&out.component_details) {
+    for (row, comp) in data
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(&out.component_details)
+    {
         row[0] = comp.h_lo_norm;
         row[1] = comp.h_hi_norm;
         row[2] = f64::from(comp.lower_closed);
         row[3] = f64::from(comp.upper_closed);
     }
-    write_matrix_with_infinity(components_name, HALF_LIFE_COMPONENT_ROWS, 4, &data)
+    write_matrix_with_infinity(args[12], HALF_LIFE_COMPONENT_ROWS, 4, &data)
 }
 
 pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
     const CTX: &str = "spur_halflife_point";
-    if args.len() != 11 {
-        return Err(format!(
-            "{CTX} expects 11 arguments after subcommand, got {}",
-            args.len()
-        ));
-    }
-
-    let d = parse_usize(args[0], "d")?;
-    let latlong = parse_bool_flag(args[1], "latlong")?;
-    let q = parse_usize(args[2], "q")?;
-    if q > 100 {
-        return Err(format!(
-            "q={q} exceeds the validated half-life quadrature limit of 100"
-        ));
-    }
-    let nrep = parse_usize(args[3], "nrep")?;
-    let seed_str = args[4];
+    let args = check_args(args, 11, CTX)?;
     let normdist = parse_bool_flag(args[5], "normdist")?;
     let h0_raw = args[6].trim().to_ascii_lowercase();
     let h0_val = if matches!(h0_raw.as_str(), "inf" | "+inf" | "infinity" | ".") {
@@ -593,53 +617,24 @@ pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
             .parse::<f64>()
             .map_err(|_| format!("invalid h0 '{}'", args[6]))?
     };
-    let level_pct = args[7]
-        .parse::<f64>()
-        .map_err(|_| format!("invalid level '{}'", args[7]))?;
-    let nthreads = parse_nthreads(args[8])?;
-    let emat_path = args[9];
     let out_mat_name = args[10];
-
-    let metric = parse_spur_metric(d, latlong)?;
-    if q == 0 || nrep == 0 {
-        return Err(format!("invalid simulation dimensions: q={q}, nrep={nrep}"));
-    }
-    if !level_pct.is_finite() || level_pct <= 0.0 || level_pct >= 100.0 {
-        return Err(format!(
-            "level must lie strictly in (0, 100), got {level_pct}"
-        ));
-    }
-    require_non_empty(emat_path, "emat_path", CTX)?;
     require_non_empty(out_mat_name, "out_mat_name", CTX)?;
-
-    let expected_vars = d + 1;
-    let actual_vars = plugin_var_count();
-    if actual_vars != expected_vars {
-        return Err(format!(
-            "{CTX} expected {expected_vars} variables in plugin varlist, got {actual_vars}"
-        ));
-    }
-    let obs = active_obs();
-    let n = obs.len();
-    if n < 3 {
-        return Err(format!("too few active observations ({n}) for {CTX}"));
-    }
-    let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
-    let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
-    let draws = resolve_stata_hl_draws(q, nrep, seed_str, emat_path)?;
+    let hl = parse_hl_common(
+        CTX, args[0], args[1], args[2], args[3], args[4], args[7], args[8], args[9],
+    )?;
 
     let out = run_spur_halflife_point_in_units(
         &SpurHalfLifePointRequest {
-            coords: &coords,
-            n,
-            d,
-            metric,
-            y: &y,
-            draws: draws.as_core(),
-            q,
+            coords: &hl.coords,
+            n: hl.n,
+            d: hl.d,
+            metric: hl.metric,
+            y: &hl.y,
+            draws: hl.draws.as_core(),
+            q: hl.q,
             h0_norm: h0_val,
-            level: level_pct / 100.0,
-            nthreads,
+            level: hl.level_pct / 100.0,
+            nthreads: hl.nthreads,
         },
         normdist,
     )
@@ -661,7 +656,8 @@ pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
             f64::from(out.advisory_flags.0),
         ],
     )?;
-    save_macro("_native_hl_bypass", out.bypass_reason.as_str())
+    save_macro("_native_hl_bypass", out.bypass_reason.as_str())?;
+    save_macro("_native_dist_units", out.distance_units.as_str())
 }
 
 pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
@@ -765,6 +761,15 @@ pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
 
     save_scalar_or_missing("_native_tr_rank", out.whitening_rank.map(|r| r as f64))?;
     save_scalar("_native_tr_iso_cnt", out.isolated_rows.len() as f64)?;
+    save_macro(
+        "_native_dist_units",
+        if latlong {
+            DistanceUnits::Meters
+        } else {
+            DistanceUnits::InputUnits
+        }
+        .as_str(),
+    )?;
     write_var_matrix(
         &obs,
         1 + d + cl_vars + n_y,
@@ -776,13 +781,7 @@ pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
 
 pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
     const CTX: &str = "spur_pipeline";
-    if args.len() != 14 {
-        return Err(format!(
-            "{CTX} expects 14 arguments after subcommand, got {}",
-            args.len()
-        ));
-    }
-
+    let args = check_args(args, 14, CTX)?;
     let d = parse_usize(args[0], "d")?;
     let k_x_raw = parse_usize(args[1], "k_x_raw")?;
     let include_intercept = parse_bool_flag(args[2], "include_intercept")?;
@@ -792,13 +791,7 @@ pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
     let nrep_tune_raw = args[6]
         .parse::<isize>()
         .map_err(|_| format!("invalid nrep_tune argument '{}'", args[6]))?;
-    let seed_str = args[7];
     let nthreads = parse_nthreads(args[8])?;
-    let emat_path = args[9];
-    let tune_path = args[10];
-    let diag_mat_name = args[11];
-    let cvs_mat_name = args[12];
-    let info_mat_name = args[13];
 
     let metric = parse_spur_metric(d, latlong)?;
     if k_x_raw == 0 || q == 0 || nrep == 0 {
@@ -806,36 +799,28 @@ pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
             "invalid pipeline dimensions: k_x_raw={k_x_raw}, q={q}, nrep={nrep}"
         ));
     }
-    require_non_empty(emat_path, "emat_path", CTX)?;
-    require_non_empty(tune_path, "tune_path", CTX)?;
-    require_non_empty(diag_mat_name, "diag_mat_name", CTX)?;
-    require_non_empty(cvs_mat_name, "cvs_mat_name", CTX)?;
-    require_non_empty(info_mat_name, "info_mat_name", CTX)?;
+    require_non_empty_all(
+        &[
+            (args[9], "emat_path"),
+            (args[10], "tune_path"),
+            (args[11], "diag_mat_name"),
+            (args[12], "cvs_mat_name"),
+            (args[13], "info_mat_name"),
+        ],
+        CTX,
+    )?;
 
     let n_vars_tr = 1 + k_x_raw;
-    let expected_vars = d + 2 * n_vars_tr;
-    let actual_vars = plugin_var_count();
-    if actual_vars != expected_vars {
-        return Err(format!(
-            "{CTX} expected {expected_vars} variables in plugin varlist, got {actual_vars}"
-        ));
-    }
-
-    let obs = active_obs();
+    let obs = check_plugin_vars(d + 2 * n_vars_tr, CTX)?;
     let n = obs.len();
-    if n < 3 {
-        return Err(format!("too few active observations ({n}) for {CTX}"));
-    }
-
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let y_and_x = read_var_matrix(&obs, 1 + d, n_vars_tr, "spur variables (depvar indepvars)")?;
-    let draws = resolve_stata_spur_draws(q, nrep, nrep_tune_raw, seed_str, emat_path, tune_path)?;
+    let draws = resolve_stata_spur_draws(q, nrep, nrep_tune_raw, args[7], args[9], args[10])?;
 
     let k_x = k_x_raw + usize::from(include_intercept);
     let mut y = Vec::with_capacity(n);
     let mut x_in = Vec::with_capacity(n * k_x);
-    for i in 0..n {
-        let row = &y_and_x[i * n_vars_tr..(i + 1) * n_vars_tr];
+    for row in y_and_x.chunks_exact(n_vars_tr) {
         y.push(row[0]);
         if include_intercept {
             x_in.push(1.0);
@@ -843,7 +828,7 @@ pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
         x_in.extend_from_slice(&row[1..]);
     }
 
-    let out = run_spur_pipeline_v06(&SpurPipelineV06Request {
+    let out = run_spur_pipeline(&SpurPipelineRequest {
         coords: &coords,
         n,
         d,
@@ -859,35 +844,31 @@ pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
     })
     .map_err(format_core_error)?;
 
-    let s_i0 = summarize_i0(out.i0);
-    let s_i1 = summarize_i1(out.i1);
-    let s_i0r = summarize_i0(out.i0resid);
-    let s_i1r = summarize_i1(out.i1resid);
-    let info = [s_i0.info, s_i1.info, s_i0r.info, s_i1r.info];
-    write_matrix_with_infinity(info_mat_name, 4, 8, info.as_flattened())?;
-
-    let diag = [
-        s_i0.lr,
-        s_i0.pvalue,
-        s_i0.ha_param,
-        s_i1.lr,
-        s_i1.pvalue,
-        s_i1.ha_param,
-        s_i0r.lr,
-        s_i0r.pvalue,
-        s_i0r.ha_param,
-        s_i1r.lr,
-        s_i1r.pvalue,
-        s_i1r.ha_param,
+    let summaries = [
+        summarize_i0(out.i0),
+        summarize_i1(out.i1),
+        summarize_i0(out.i0resid),
+        summarize_i1(out.i1resid),
     ];
-    let mut cvs = Vec::with_capacity(12);
-    cvs.extend_from_slice(&s_i0.cvalue);
-    cvs.extend_from_slice(&s_i1.cvalue);
-    cvs.extend_from_slice(&s_i0r.cvalue);
-    cvs.extend_from_slice(&s_i1r.cvalue);
-
-    write_matrix(diag_mat_name, 4, 3, &diag)?;
-    write_matrix_with_infinity(cvs_mat_name, 4, 3, &cvs)?;
+    let info: Vec<f64> = summaries.iter().flat_map(|s| s.info).collect();
+    let to_storable = |v: f64| if v.is_finite() { v } else { f64::INFINITY };
+    let diag: Vec<f64> = summaries
+        .iter()
+        .flat_map(|s| {
+            [
+                to_storable(s.lr),
+                to_storable(s.pvalue),
+                to_storable(s.ha_param),
+            ]
+        })
+        .collect();
+    let cvs: Vec<f64> = summaries
+        .iter()
+        .flat_map(|s| s.cvalue.iter().copied())
+        .collect();
+    write_matrix_with_infinity(args[13], 4, 8, &info)?;
+    write_matrix_with_infinity(args[11], 4, 3, &diag)?;
+    write_matrix_with_infinity(args[12], 4, 3, &cvs)?;
     save_scalar("_native_pipe_rank", out.whitening_rank as f64)?;
     write_var_matrix(
         &obs,

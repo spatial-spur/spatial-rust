@@ -143,9 +143,10 @@ fn eval_residual_and_slope_from_slice(
     let chunk_pairs: Vec<(f64, f64)> = if !is_serial() && distances.len() >= 4 * CHUNK_SIZE {
         distances
             .par_chunks(CHUNK_SIZE)
-            .map_init(|| (Vec::new(), Vec::new()), |(pos, exp), chunk| {
-                eval_positive_pair_chunk(chunk, c, near_one, pos, exp)
-            })
+            .map_init(
+                || (Vec::new(), Vec::new()),
+                |(pos, exp), chunk| eval_positive_pair_chunk(chunk, c, near_one, pos, exp),
+            )
             .collect()
     } else {
         let cap = distances.len().min(CHUNK_SIZE);
@@ -223,7 +224,13 @@ pub(crate) fn solve_decay_analytic(
                 "equidistant decay calibration failed residual accuracy check",
             ));
         }
-        return Ok((c, res, [c, c], 0, CalibrationCriterion::ClosedFormEquidistant));
+        return Ok((
+            c,
+            res,
+            [c, c],
+            0,
+            CalibrationCriterion::ClosedFormEquidistant,
+        ));
     }
 
     let mut lo = l_const / max_d;
@@ -241,7 +248,13 @@ pub(crate) fn solve_decay_analytic(
         ));
     }
     if f_lo.abs() <= tol_res {
-        return Ok((lo, f_lo, [lo, hi], 0, CalibrationCriterion::ResidualTolerance));
+        return Ok((
+            lo,
+            f_lo,
+            [lo, hi],
+            0,
+            CalibrationCriterion::ResidualTolerance,
+        ));
     }
 
     let (mut f_hi, _) = evaluate(hi, near_one);
@@ -251,7 +264,13 @@ pub(crate) fn solve_decay_analytic(
         ));
     }
     if f_hi.abs() <= tol_res {
-        return Ok((hi, f_hi, [lo, hi], 0, CalibrationCriterion::ResidualTolerance));
+        return Ok((
+            hi,
+            f_hi,
+            [lo, hi],
+            0,
+            CalibrationCriterion::ResidualTolerance,
+        ));
     }
 
     if f_lo < 0.0 || f_hi > 0.0 {
@@ -283,7 +302,13 @@ pub(crate) fn solve_decay_analytic(
             ));
         }
         if f.abs() <= tol_res {
-            return Ok((c, f, [lo, hi], iter, CalibrationCriterion::ResidualTolerance));
+            return Ok((
+                c,
+                f,
+                [lo, hi],
+                iter,
+                CalibrationCriterion::ResidualTolerance,
+            ));
         }
         if f > 0.0 {
             lo = c;
@@ -404,64 +429,64 @@ pub(crate) fn calibrate_geometry(
     CALIBRATE_GEOMETRY_CALLS.with(|c| c.set(c.get() + 1));
     let floor = geom.colocation_fraction;
     let distinct = Some(geom.distinct_locations());
-    let (c_norm, residual, bracket, iterations, criterion) =
-        if let Some(cache) = geom.pair_cache() {
-            solve_decay_analytic(
-                target_avc,
-                floor,
-                geom.d_min_norm,
-                1.0,
-                distinct,
-                |rate, near_one| {
-                    eval_residual_and_slope_from_slice(cache, rate, target_avc, floor, near_one)
-                },
-            )?
-        } else {
-            let n = geom.n();
-            let total_pairs = (n as f64) * ((n - 1) as f64) * 0.5;
-            solve_decay_analytic(
-                target_avc,
-                floor,
-                geom.d_min_norm,
-                1.0,
-                distinct,
-                |rate, near_one| {
-                    let eval_row = |i: usize| {
-                        let mut mass = 0.0_f64;
-                        let mut slope = 0.0_f64;
-                        for j in 0..i {
-                            let d = geom.dist_norm(i, j);
-                            if d > 0.0 {
-                                if near_one {
-                                    let m1 = (-rate * d).exp_m1();
-                                    mass += m1;
-                                    slope += d * (1.0 + m1);
-                                } else {
-                                    let e = (-rate * d).exp();
-                                    mass += e;
-                                    slope += d * e;
-                                }
+    let (c_norm, residual, bracket, iterations, criterion) = if let Some(cache) = geom.pair_cache()
+    {
+        solve_decay_analytic(
+            target_avc,
+            floor,
+            geom.d_min_norm,
+            1.0,
+            distinct,
+            |rate, near_one| {
+                eval_residual_and_slope_from_slice(cache, rate, target_avc, floor, near_one)
+            },
+        )?
+    } else {
+        let n = geom.n();
+        let total_pairs = (n as f64) * ((n - 1) as f64) * 0.5;
+        solve_decay_analytic(
+            target_avc,
+            floor,
+            geom.d_min_norm,
+            1.0,
+            distinct,
+            |rate, near_one| {
+                let eval_row = |i: usize| {
+                    let mut mass = 0.0_f64;
+                    let mut slope = 0.0_f64;
+                    for j in 0..i {
+                        let d = geom.dist_norm(i, j);
+                        if d > 0.0 {
+                            if near_one {
+                                let m1 = (-rate * d).exp_m1();
+                                mass += m1;
+                                slope += d * (1.0 + m1);
+                            } else {
+                                let e = (-rate * d).exp();
+                                mass += e;
+                                slope += d * e;
                             }
                         }
-                        (mass, slope)
-                    };
-                    let sums: Vec<(f64, f64)> = if !is_serial() && n >= 64 {
-                        (1..n).into_par_iter().map(eval_row).collect()
-                    } else {
-                        (1..n).map(eval_row).collect()
-                    };
-                    let (pos_mass, pos_slope) = sums
-                        .into_iter()
-                        .fold((0.0_f64, 0.0_f64), |a, b| (a.0 + b.0, a.1 + b.1));
-                    let residual = if near_one {
-                        (1.0 - target_avc) + pos_mass / total_pairs
-                    } else {
-                        pos_mass / total_pairs - (target_avc - floor)
-                    };
-                    (residual, -pos_slope / total_pairs)
-                },
-            )?
-        };
+                    }
+                    (mass, slope)
+                };
+                let sums: Vec<(f64, f64)> = if !is_serial() && n >= 64 {
+                    (1..n).into_par_iter().map(eval_row).collect()
+                } else {
+                    (1..n).map(eval_row).collect()
+                };
+                let (pos_mass, pos_slope) = sums
+                    .into_iter()
+                    .fold((0.0_f64, 0.0_f64), |a, b| (a.0 + b.0, a.1 + b.1));
+                let residual = if near_one {
+                    (1.0 - target_avc) + pos_mass / total_pairs
+                } else {
+                    pos_mass / total_pairs - (target_avc - floor)
+                };
+                (residual, -pos_slope / total_pairs)
+            },
+        )?
+    };
     let c_phys = geom.rate_to_physical(c_norm);
     if !c_phys.is_finite() {
         return Err(CoreError::numerical_accuracy(
@@ -568,7 +593,8 @@ mod tests {
     #[test]
     fn unit_diameter_calibration_supports_geographic_inverse_meters() {
         let coords = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0];
-        let geom = UnitDiameterGeometry::new(&coords, 3, 2, Metric::GreatCircleLatLon, true).unwrap();
+        let geom =
+            UnitDiameterGeometry::new(&coords, 3, 2, Metric::GreatCircleLatLon, true).unwrap();
         let cal = calibrate_geometry(&geom, 0.03).unwrap();
         assert!((cal.c_phys * geom.diameter - cal.c_norm).abs() < 1e-15);
         assert!(cal.residual.abs() <= 1e-12);

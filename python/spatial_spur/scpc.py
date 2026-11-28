@@ -228,8 +228,6 @@ class SCPCResult:
         )
         if self.tied:
             lines.extend(["", "Note: Leading spatial eigenvalues exhibited a numerical tie."])
-        if "zero_scpc_variance" in self.advisories:
-            lines.extend(["", "Note: One or more coefficients exhibited zero SCPC estimated variance."])
         if self.inference == "conditional_2sls":
             lines.extend(
                 [

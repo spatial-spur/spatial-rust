@@ -29,7 +29,6 @@ program spurhalflife, rclass sortpreserve
     local seed_arg = trim(string(`seed', "%15.0f"))
     local ll = "`latlong'" != ""
     local normal = "`normdist'" != ""
-    local units = cond(`ll', "meters", "coordinate units")
 
     if `"`h0'"' != "" {
         tempname pt_out
@@ -37,6 +36,7 @@ program spurhalflife, rclass sortpreserve
         _spatial_spur invoke, vars("`coords' `varlist'") sample(`touse') ///
             command(`"spur_halflife_point `d' `ll' `q' `nrep' `seed_arg' `normal' "`h0'" `level' "`nthreads'" "`use_file'" `pt_out'"')
         local native_hl_bypass "`r(hl_bypass)'"
+        local units = cond(`"`r(dist_units)'"' != "", `"`r(dist_units)'"', cond(`ll', "meters", "input_units"))
         local h0_show = cond(`normal', `pt_out'[1,1], `pt_out'[1,2])
         local disp_u = cond(`normal', "sample diameters", "`units'")
         di as text "Spatial half-life point test (h0 = " %9.4g `h0_show' " `disp_u'): p = " ///
@@ -72,6 +72,7 @@ program spurhalflife, rclass sortpreserve
     _spatial_spur invoke, vars("`coords' `varlist'") sample(`touse') ///
         command(`"spur_halflife `d' `ll' `q' `nrep' `seed_arg' `level' "`nthreads'" "`use_file'" `lower' `upper' `diameter' `info' `components' `count' `ep_info'"')
     local native_hl_status "`r(hl_status)'"
+    local units = cond(`"`r(dist_units)'"' != "", `"`r(dist_units)'"', cond(`ll', "meters", "input_units"))
     local count_value = scalar(`count')
     if !`normal' {
         scalar `lower' = scalar(`lower') * scalar(`diameter')
@@ -94,8 +95,12 @@ program spurhalflife, rclass sortpreserve
             local right = cond(missing(`components'[`i',2]), "Inf", trim(string(`components'[`i',2], "%12.6g")))
             di as result "`lbr'" %12.6g `components'[`i',1] ", `right'`rbr'"
         }
+        tempname closed
+        matrix `closed' = `components'[1..`count_value',3..4]
+        matrix colnames `closed' = lower_closed upper_closed
         matrix `components' = `components'[1..`count_value',1..2]
         matrix colnames `components' = lower upper
+        return matrix component_closed = `closed'
         return matrix components = `components'
     }
     else di as result "Empty confidence set"

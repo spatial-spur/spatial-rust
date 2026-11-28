@@ -22,18 +22,16 @@
 spatial_build_info <- function() .Call(wrap__rust_build_info)
 
 .handle_native_result <- function(result) {
-  if (inherits(result, "spatial_native_error") || inherits(result, "extendr_error")) {
-    detail <- if (inherits(result, "extendr_error")) result$value else result
-    if (inherits(detail, "condition")) stop(detail)
-    if (is.list(detail) && !is.null(detail$message)) {
-      cls <- detail$class
+  if (inherits(result, "spatial_native_error")) {
+    if (is.list(result) && !is.null(result$message)) {
+      cls <- result$class
       if (!is.null(cls) && nzchar(cls)) {
-        stop(structure(list(message = detail$message, call = NULL),
+        stop(structure(list(message = result$message, call = NULL),
                        class = c(cls, "error", "condition")))
       }
-      stop(detail$message, call. = FALSE)
+      stop(result$message, call. = FALSE)
     }
-    stop(as.character(detail), call. = FALSE)
+    stop(as.character(result), call. = FALSE)
   }
   result
 }
@@ -155,31 +153,45 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   structure(out, class = "scpc")
 }
 
-print.scpc <- function(x, ...) {
-  cat("SCPC ", x$inference, ", ", x$method, ", q = ", x$q, ", avc = ", format(x$avc),
-      ", backend = rust (", x$execution$linalg_provider, ")\n", sep = "")
-  if (identical(x$method, "nystrom") && !is.null(x$approximation)) {
-    cat("Nystrom approximation: seed = ", x$approximation$seed,
-        ", landmarks = ", x$approximation$landmarks,
-        ", samples = ", x$approximation$samples, "\n", sep = "")
+.print_scpc_body <- function(obj, summary_mode = FALSE, ...) {
+  if (summary_mode) {
+    cat("SCPC Inference Summary\n")
+    cat("Inference:", obj$inference, "| Estimator:", obj$estimator, "| Method:", obj$method, "\n")
+    cat("Observations:", obj$n_obs, "| Sites:", obj$n_sites, "| q:", obj$q, "| avc:", obj$avc, "\n")
+    cat("Backend: rust (", obj$execution$linalg_provider, ")\n", sep = "")
+  } else {
+    cat("SCPC ", obj$inference, ", ", obj$method, ", q = ", obj$q, ", avc = ", format(obj$avc),
+        ", backend = rust (", obj$execution$linalg_provider, ")\n", sep = "")
   }
-  print(cbind(x$scpcstats, critical_95 = x$critical_95), ...)
-  if (!is.null(x$scpccvs)) {
+  if (identical(obj$method, "nystrom") && !is.null(obj$approximation)) {
+    cat("Nystrom approximation: seed = ", obj$approximation$seed,
+        ", landmarks = ", obj$approximation$landmarks,
+        ", samples = ", obj$approximation$samples, "\n", sep = "")
+  }
+  if (summary_mode) cat("\n")
+  print(cbind(obj$scpcstats, critical_95 = obj$critical_95), ...)
+  if (!is.null(obj$scpccvs)) {
     cat("\nTwo-sided critical values:\n")
-    print(x$scpccvs, ...)
+    print(obj$scpccvs, ...)
   }
-  cat("\nCalibration: status =", x$calibration_status, ", rate_units =", x$rate_units,
-      ", profile =", x$execution$profile_id, "\n")
-  if (isTRUE(x$diagnostics$tied_eigenvalues)) {
+  if (summary_mode) {
+    cat("\nCalibration: status =", obj$calibration_status, "| Rate units:", obj$rate_units,
+        "| Profile:", obj$execution$profile_id, "\n")
+  } else {
+    cat("\nCalibration: status =", obj$calibration_status, ", rate_units =", obj$rate_units,
+        ", profile =", obj$execution$profile_id, "\n")
+  }
+  if (isTRUE(obj$diagnostics$tied_eigenvalues)) {
     cat("\nNote: Leading spatial eigenvalues exhibited a numerical tie.\n")
   }
-  if ("zero_scpc_variance" %in% x$advisories) {
-    cat("\nNote: One or more coefficients exhibited zero SCPC estimated variance.\n")
-  }
-  if (identical(x$inference, "conditional_2sls")) {
+  if (identical(obj$inference, "conditional_2sls")) {
     cat("\nNote: Conditional 2SLS intervals rely on strong identification; ",
         "for weak IV, use scalar Anderson-Rubin testing.\n", sep = "")
   }
+}
+
+print.scpc <- function(x, ...) {
+  .print_scpc_body(x, summary_mode = FALSE, ...)
   invisible(x)
 }
 
@@ -228,27 +240,6 @@ summary.scpc <- function(object, ...) {
 }
 
 print.summary.scpc <- function(x, ...) {
-  obj <- x$object
-  cat("SCPC Inference Summary\n")
-  cat("Inference:", obj$inference, "| Estimator:", obj$estimator, "| Method:", obj$method, "\n")
-  cat("Observations:", obj$n_obs, "| Sites:", obj$n_sites, "| q:", obj$q, "| avc:", obj$avc, "\n")
-  cat("Backend: rust (", obj$execution$linalg_provider, ")\n\n", sep = "")
-  print(cbind(obj$scpcstats, critical_95 = obj$critical_95), ...)
-  if (!is.null(obj$scpccvs)) {
-    cat("\nTwo-sided critical values:\n")
-    print(obj$scpccvs, ...)
-  }
-  cat("\nCalibration: status =", obj$calibration_status, "| Rate units:", obj$rate_units,
-      "| Profile:", obj$execution$profile_id, "\n")
-  if (isTRUE(obj$diagnostics$tied_eigenvalues)) {
-    cat("\nNote: Leading spatial eigenvalues exhibited a numerical tie.\n")
-  }
-  if ("zero_scpc_variance" %in% obj$advisories) {
-    cat("\nNote: One or more coefficients exhibited zero SCPC estimated variance.\n")
-  }
-  if (identical(obj$inference, "conditional_2sls")) {
-    cat("\nNote: Conditional 2SLS intervals rely on strong identification; ",
-        "for weak IV, use scalar Anderson-Rubin testing.\n", sep = "")
-  }
+  .print_scpc_body(x$object, summary_mode = TRUE, ...)
   invisible(x)
 }

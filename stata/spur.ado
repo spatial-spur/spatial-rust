@@ -93,7 +93,7 @@ program spur, rclass sortpreserve
     matrix rownames `diagnostics' = i0 i1 i0resid i1resid
     matrix colnames `diagnostics' = statistic p ha_param
     matrix rownames `info' = i0 i1 i0resid i1resid
-    matrix colnames `info' = tied all_directions best_tuning_power
+    matrix colnames `info' = tied all_directions best_tuning_power advisory_flags exceedance_count reject_01 reject_05 reject_10
     matrix rownames `cuts' = i0 i1 i0resid i1resid
     matrix colnames `cuts' = cv01 cv05 cv10
     _estimates unhold `prior'
@@ -127,7 +127,7 @@ program spur, rclass sortpreserve
     }
     return scalar q = `q'
     return scalar nrep = `nrep'
-    return scalar tuning_draws = cond(`nrep_tune' > 0, `nrep_tune', `nrep')
+    return scalar tuning_draws = cond(`nrep_tune' > 0, `nrep_tune', cond(`"`drawfile'"' == "", 100000, `nrep'))
     return scalar n_obs = `n'
     return scalar n_excluded = `n_excluded'
     return scalar n_sites = `n'

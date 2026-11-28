@@ -53,7 +53,10 @@ pub(crate) enum Kernel {
     /// Stable constant-annihilating representative `-0.5 * d * phi(c * d)` (= expm1(-c*d)/(2*c)).
     /// Valid ONLY for contrasts R with `R' 1 = 0`.
     ProjectedSmallDecay(f64),
-    /// Stable half-life kernel `-0.5 * d * phi(ln(2) * d / h)` for finite positive `h`.
+    /// Short-scale half-life kernel `exp(-ln(2) * d / h)` with `d == 0 -> 1.0`, avoiding
+    /// subnormal underflow of `0.5 * h / ln(2)` when `h` is tiny.
+    HalfLifeShort(f64),
+    /// Long-scale half-life kernel `-0.5 * d * phi(ln(2) * d / h)` for finite positive `h`.
     HalfLifeDirect(f64),
     Brownian,
 }
@@ -67,10 +70,23 @@ impl Kernel {
                     *value = -0.5 * d * phi_neg_exp(rate * d);
                 }
             }
+            Self::HalfLifeShort(half_life) => {
+                let ln2 = std::f64::consts::LN_2;
+                for (value, &d) in out.iter_mut().zip(distance) {
+                    if d == 0.0 {
+                        *value = 1.0;
+                    } else {
+                        let x = ln2 * (d / half_life);
+                        *value = if !x.is_finite() || x > 745.0 {
+                            0.0
+                        } else {
+                            (-x).exp()
+                        };
+                    }
+                }
+            }
             Self::HalfLifeDirect(half_life) => {
                 // Target: -0.5 * d * phi(ln(2) * d / h) = (h / (2 ln 2)) * expm1(-ln(2) * d / h).
-                // For very small h (large x = ln(2)*d/h > 700 on d > 0), expm1 saturates at -1.0,
-                // giving exact limit -0.5 * h / ln(2) without dividing d by overflowed ratio.
                 let ln2 = std::f64::consts::LN_2;
                 let asymp_scale = 0.5 * half_life / ln2;
                 for (value, &d) in out.iter_mut().zip(distance) {

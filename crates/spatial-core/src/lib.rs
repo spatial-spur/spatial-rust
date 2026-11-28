@@ -26,21 +26,19 @@ pub use distance::Metric;
 pub use preparation::{
     run_fitted_scpc, run_model_scpc, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
 };
-pub use rng::{DrawSource, RngStream, RNG_ID};
+pub use rng::{RngStream, RNG_ID};
 pub use scpc_op::{Residualize, ScpcOutput};
 pub use spur_op::halflife::{
-    run_spur_halflife_point, run_spur_halflife_point_in_units, run_spur_halflife_v06,
-    HalfLifeBracket, HalfLifeComponent, HalfLifeDraws, HalfLifeEndpointState, HalfLifeTraceEntry,
-    HalfLifeTraceStage, PreparedHalfLife, SpurHalfLifePointOutput, SpurHalfLifePointRequest,
-    SpurHalfLifeV06Request,
+    run_spur_halflife, run_spur_halflife_point, run_spur_halflife_point_in_units, HalfLifeBracket,
+    HalfLifeComponent, HalfLifeDraws, HalfLifeEndpointState, HalfLifeTraceEntry,
+    HalfLifeTraceStage, PreparedHalfLife, SpurHalfLifeOutput, SpurHalfLifePointOutput,
+    SpurHalfLifePointRequest, SpurHalfLifeRequest,
 };
 pub use spur_op::transform::{run_spur_transform_detailed, SpurTransformOutput};
 pub use spur_op::{
-    run_spur_halflife, run_spur_i0, run_spur_i0_resid, run_spur_i0_resid_v06, run_spur_i0_v06,
-    run_spur_i1, run_spur_i1_resid, run_spur_i1_resid_v06, run_spur_i1_v06, run_spur_pipeline,
-    run_spur_pipeline_v06, run_spur_transform, SpurDraws, SpurHalfLifeOutput, SpurHalfLifeRequest,
-    SpurI0Output, SpurI1Output, SpurPipelineOutput, SpurPipelineRequest, SpurPipelineV06Request,
-    SpurTestRequest, SpurTransformKind, SpurTransformRequest, SpurV06Request,
+    run_spur_i0, run_spur_i0_resid, run_spur_i1, run_spur_i1_resid, run_spur_pipeline,
+    run_spur_transform, SpurDraws, SpurI0Output, SpurI1Output, SpurPipelineOutput,
+    SpurPipelineRequest, SpurRequest, SpurTransformKind, SpurTransformRequest,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

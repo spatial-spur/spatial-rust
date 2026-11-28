@@ -1,7 +1,7 @@
 //! 0.6.0 Landmark Nyström basis construction with shared `ChaCha20Rng` subsets
 //! and actual symmetric `A_r^{-1/2}` weighting (`spec/0.6.0/scpc.md` §7).
 
-use crate::basis::{self, dense_eigenpairs, positive_blocks, PositiveBlocks};
+use crate::basis::{self, positive_blocks, PositiveBlocks};
 use crate::contract::{BasisKind, BasisMetadata};
 use crate::distance::{Distances, Metric, UnitDiameterGeometry};
 use crate::rng::{rng_for_stream, sample_without_replacement, RngStream};
@@ -51,7 +51,12 @@ pub fn normalize_coords(
 
 /// Generate `samples` independent without-replacement landmark subsets of size `size`
 /// from `0..n` using core-owned `ChaCha20Rng` (`RngStream::NystromSubsets`).
-pub(crate) fn generate_landmarks(n: usize, size: usize, samples: usize, seed: u32) -> Vec<Vec<usize>> {
+pub(crate) fn generate_landmarks(
+    n: usize,
+    size: usize,
+    samples: usize,
+    seed: u32,
+) -> Vec<Vec<usize>> {
     if size >= n {
         return vec![(0..n).collect()];
     }
@@ -95,7 +100,14 @@ pub fn landmark_basis(
     let cal = crate::calibration::calibrate_geometry(&geom, request.avc)?;
     let l = request.landmarks.min(n);
     let subsets = generate_landmarks(n, l, request.samples, request.seed);
-    landmark_basis_prepared(&geom, &subsets, cal.c_norm, cal.c_phys, request.components, true)
+    landmark_basis_prepared(
+        &geom,
+        &subsets,
+        cal.c_norm,
+        cal.c_phys,
+        request.components,
+        true,
+    )
 }
 
 /// Compute Nyström basis using precomputed full-site geometry, `c0_norm`, and landmark subsets
@@ -110,7 +122,9 @@ pub(crate) fn landmark_basis_prepared(
 ) -> Result<LandmarkBasis, CoreError> {
     let n = geom.n();
     if subsets.is_empty() || q == 0 {
-        return Err(CoreError::invalid_input("invalid Nystrom landmark parameters"));
+        return Err(CoreError::invalid_input(
+            "invalid Nystrom landmark parameters",
+        ));
     }
     let m = subsets[0].len();
     if q >= m || m > n || m < 2 || n > i32::MAX as usize {
@@ -188,20 +202,20 @@ pub(crate) fn landmark_basis_prepared(
                     continue;
                 }
                 let Some(&retained) = local.candidates.last() else {
+                    let lmax = local.eigenvalues.first().copied().unwrap_or(0.0);
+                    let tau = basis::tau_floor(m);
                     return Err(CoreError::calibration("unusable Nyström landmark subset").with_message(format!(
-                        "Landmark sample {idx} (l={m}) yielded no complete positive spatial block; increase landmarks or use exact SCPC geometry."
+                        "Landmark sample {idx} (l={m}) yielded no complete positive spatial block (lambda_max={lmax:.3e}, tau_floor={tau:.3e}); increase landmarks or use exact SCPC geometry."
                     )));
                 };
                 break (local, retained);
             };
 
-            // Build A_r = U_r' H_r U_r explicitly and compute symmetric A_r^{-1/2}
-            // using the actual retained eigenvalues (no tie-block averaging!).
-            let weights = symmetric_ar_inv_sqrt_weights(
-                &dense,
+            // Compute U_r A_r^{-1/2} directly from the local eigenbasis (`A_r = diag(lambda_r)`).
+            let weights = scale_local_eigenvectors(
                 m,
-                c0_norm,
                 &local.weights,
+                &local.eigenvalues,
                 requested + 1,
                 retained,
             )?;
@@ -255,70 +269,34 @@ pub(crate) fn landmark_basis_prepared(
     })
 }
 
-/// Compute `U_r A_r^{-1/2}` where `A_r = U_r^T H_r U_r` and `H_r = C_m K_r(c0) C_m`,
-/// guaranteeing exact invariance under orthogonal rotation `U_r -> U_r O`.
-fn symmetric_ar_inv_sqrt_weights(
-    dense_d: &[f64],
+/// Scale local orthonormal eigenvectors `U_r` by `A_r^{-1/2} = diag(lambda_r^{-1/2})`,
+/// preserving exact invariance under orthogonal rotations of complete tied blocks.
+fn scale_local_eigenvectors(
     m: usize,
-    c0_norm: f64,
     local_weights: &[f64],
+    local_eigenvalues: &[f64],
     local_stride: usize,
     r: usize,
 ) -> Result<Vec<f64>, CoreError> {
-    let mut ur = crate::zeroed(&[m, r], "local Nystrom eigenvectors")?;
-    for i in 0..m {
-        ur[i * r..(i + 1) * r]
-            .copy_from_slice(&local_weights[i * local_stride + 1..i * local_stride + 1 + r]);
-    }
-    // Since U_r^T 1 = 0, U_r^T H_r U_r == U_r^T K(c0) U_r (and with expm1 stabilization when c0 < 0.01).
-    let mut k_mat = crate::zeroed(&[m, m], "local Nystrom kernel")?;
-    if c0_norm < 0.01 {
-        for (o, &d) in k_mat.iter_mut().zip(dense_d) {
-            *o = (-c0_norm * d).exp_m1();
+    let threshold = basis::positive_eigen_threshold(local_eigenvalues[0], m);
+    let mut inv_sqrt = Vec::with_capacity(r);
+    for &lam in &local_eigenvalues[..r] {
+        if !lam.is_finite() || lam <= threshold {
+            return Err(CoreError::calibration(
+                "local Nyström operator A_r is not strictly positive definite",
+            ));
         }
-    } else {
-        linalg::exp_scaled(dense_d, -c0_norm, &mut k_mat);
+        inv_sqrt.push(lam.sqrt().recip());
     }
-    let mut k_ur = crate::zeroed(&[m, r], "local Nystrom K U_r")?;
-    linalg::multiply(&k_mat, &ur, &mut k_ur, m, m, r, false);
-    drop(k_mat);
-
-    let mut ar = crate::zeroed(&[r, r], "local Nystrom A_r")?;
-    linalg::multiply(&ur, &k_ur, &mut ar, r, m, r, true);
-    drop(k_ur);
-    for i in 0..r {
-        for j in 0..i {
-            let v = ar[i * r + j].midpoint(ar[j * r + i]);
-            ar[i * r + j] = v;
-            ar[j * r + i] = v;
-        }
-    }
-
-    let ar_pairs = dense_eigenpairs(&mut ar, r, r)?;
-    let threshold = basis::positive_eigen_threshold(ar_pairs.values[0], m);
-    if ar_pairs.values.iter().any(|&v| !v.is_finite() || v <= threshold) {
-        return Err(CoreError::calibration(
-            "local Nyström operator A_r is not strictly positive definite",
-        ));
-    }
-
-    // A_r^{-1/2} = sum_k lambda_k^{-1/2} v_k v_k^T (note ar_pairs.vectors has eigenvectors row-by-row).
-    let mut ar_inv_sqrt = crate::zeroed(&[r, r], "A_r^{-1/2}")?;
-    for (k, &lam) in ar_pairs.values.iter().enumerate() {
-        let inv_s = lam.sqrt().recip();
-        let vk = &ar_pairs.vectors[k * r..(k + 1) * r];
-        for i in 0..r {
-            let s = vk[i] * inv_s;
-            for j in 0..=i {
-                let v = ar_inv_sqrt[i * r + j] + s * vk[j];
-                ar_inv_sqrt[i * r + j] = v;
-                ar_inv_sqrt[j * r + i] = v;
-            }
-        }
-    }
-
     let mut weights = crate::zeroed(&[m, r], "A_r^{-1/2} weighted eigenvectors")?;
-    linalg::multiply(&ur, &ar_inv_sqrt, &mut weights, m, r, r, false);
+    for (src_row, dst_row) in local_weights
+        .chunks_exact(local_stride)
+        .zip(weights.chunks_exact_mut(r))
+    {
+        for (k, &scale) in inv_sqrt.iter().enumerate() {
+            dst_row[k] = src_row[1 + k] * scale;
+        }
+    }
     Ok(weights)
 }
 
@@ -349,7 +327,14 @@ fn project_landmarks(
                 *value = dij;
             }
         }
-        linalg::exp_scaled(&d[..rows * m], -decay, &mut kernel[..rows * m]);
+        if decay < 0.01 {
+            // Since U_r' 1 = 0, K_r - 1 has the exact same embedded column space without 1 - exp cancellation.
+            for (dst, &dist) in kernel[..rows * m].iter_mut().zip(&d[..rows * m]) {
+                *dst = (-decay * dist).exp_m1();
+            }
+        } else {
+            linalg::exp_scaled(&d[..rows * m], -decay, &mut kernel[..rows * m]);
+        }
         linalg::multiply(&kernel[..rows * m], weights, output, rows, m, q, false);
     }
     // Center and apply one Frobenius scale per landmark sample (preserves tied-block rotation invariance).
@@ -397,9 +382,23 @@ pub(crate) fn combine_landmarks(
         row[1..].fill(0.0);
     }
     if rank == 0 {
-        return Err(CoreError::calibration(
-            "pooled Nyström operator has no complete positive spatial block; increase landmarks or use exact geometry",
-        ));
+        if blocks.cutoff_tied {
+            let meta = BasisMetadata {
+                kind: BasisKind::Nystrom,
+                q_requested: q,
+                q_effective: 0,
+                positive_rank_lower_bound: 1,
+                total_positive_rank: None,
+                all_positive_directions_used: Some(false),
+                retained_tie_count: usize::from(blocks.tied),
+            };
+            return Ok((weights, blocks, meta));
+        }
+        let lmax = eigen.values.first().copied().unwrap_or(0.0);
+        let tau = basis::tau_floor(n);
+        return Err(CoreError::calibration("pooled Nyström operator has no complete positive spatial block").with_message(format!(
+            "Pooled Nyström operator has no complete positive spatial block (lambda_max={lmax:.3e}, tau_floor={tau:.3e}); increase landmarks or use exact geometry."
+        )));
     }
 
     let mut right = crate::zeroed(&[columns, rank], "right landmark directions")?;
@@ -451,22 +450,28 @@ pub(crate) fn combine_landmarks(
         ortho_cols[kept] = col;
         kept += 1;
     }
-    let final_rank;
-    if kept < rank {
+    let final_rank = if kept < rank {
         blocks.ends.retain(|&end| end <= kept);
         blocks.cutoff_tied = blocks.ends.is_empty();
         blocks.more_positive = false;
-        final_rank = blocks.ends.last().copied().unwrap_or(0);
+        blocks.ends.last().copied().unwrap_or(0)
     } else {
         if rank == q && any_local_more_positive {
             blocks.more_positive = true;
         }
-        final_rank = rank;
-    }
+        rank
+    };
     if final_rank == 0 && blocks.cutoff_tied {
-        return Err(CoreError::tied(
-            "Nyström pooled operator splits the leading eigenspace; increase landmarks or request exact SCPC",
-        ));
+        let meta = BasisMetadata {
+            kind: BasisKind::Nystrom,
+            q_requested: q,
+            q_effective: 0,
+            positive_rank_lower_bound: 1,
+            total_positive_rank: None,
+            all_positive_directions_used: Some(false),
+            retained_tie_count: usize::from(blocks.tied),
+        };
+        return Ok((weights, blocks, meta));
     }
     for (i, row) in weights.chunks_exact_mut(q + 1).enumerate() {
         for (c, col) in ortho_cols[..final_rank].iter().enumerate() {
@@ -484,7 +489,11 @@ pub(crate) fn combine_landmarks(
         } else {
             max_pos
         },
-        total_positive_rank: if blocks.more_positive { None } else { Some(max_pos) },
+        total_positive_rank: if blocks.more_positive {
+            None
+        } else {
+            Some(max_pos)
+        },
         all_positive_directions_used: Some(!blocks.more_positive && final_rank == max_pos),
         retained_tie_count: usize::from(blocks.tied),
     };
@@ -523,7 +532,9 @@ mod tests {
         let small = [1. / 2.0_f64.sqrt(), -1. / 2.0_f64.sqrt(), 0., 0., 0.];
         for (column, expected) in [(1, large), (2, small)] {
             let dot: f64 = out
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .zip(expected)
                 .map(|(r, e)| r[column] * e)
                 .sum();
@@ -540,22 +551,28 @@ mod tests {
             coords.push(-170.0 + (fi * 37.3).rem_euclid(340.0));
             coords.push(-65.0 + (fi * 19.7).rem_euclid(130.0));
         }
-        let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::GreatCircleLonLat, true).unwrap();
+        let geom =
+            UnitDiameterGeometry::new(&coords, n, 2, Metric::GreatCircleLonLat, true).unwrap();
         let cal = crate::calibration::calibrate_geometry(&geom, 0.1).unwrap();
         let subsets = generate_landmarks(n, n, 1, 7);
-        let lb = landmark_basis_prepared(&geom, &subsets, cal.c_norm, cal.c_phys, 3, false).unwrap();
+        let lb =
+            landmark_basis_prepared(&geom, &subsets, cal.c_norm, cal.c_phys, 3, false).unwrap();
         let dm = geom.dense_norm_matrix().unwrap();
         let exact = basis::scpc_basis(&dm, n, lb.c0_norm, 3).unwrap();
         let mut p_approx = vec![0.0; n * n];
         let mut p_exact = vec![0.0; n * n];
         let a_sub: Vec<f64> = lb
             .weights
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|r| r[1..].iter().copied())
             .collect();
         let e_sub: Vec<f64> = exact
             .weights
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|r| r[1..].iter().copied())
             .collect();
         let mut a_sub_t = vec![0.0; 3 * n];
@@ -635,7 +652,9 @@ mod tests {
         let (norm_lonlat, perm_lonlat, _) =
             normalize_coords(&lonlat, n, 2, Metric::GreatCircleLonLat).unwrap();
         let latlon: Vec<f64> = lonlat
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|pair| [pair[1], pair[0]])
             .collect();
         let (norm_latlon, perm_latlon, _) =
@@ -655,5 +674,30 @@ mod tests {
         for (a, b) in b1.weights.iter().zip(&b2.weights) {
             assert!((a - b).abs() < 1e-12, "a={a}, b={b}");
         }
+    }
+
+    #[test]
+    fn combine_landmarks_returns_cutoff_tied_zero_rank_so_scpc_can_double() {
+        let n = 8usize;
+        // Two orthonormal centered columns -> Gram matrix = I_2 (tied eigenvalues [1.0, 1.0]).
+        let mut wall = vec![0.0_f64; n * 2];
+        let s = (n as f64).sqrt().recip();
+        for i in 0..n {
+            let sign0 = if i < n / 2 { 1.0 } else { -1.0 };
+            let sign1 = if (i % 2) == 0 { 1.0 } else { -1.0 };
+            wall[i * 2] = sign0 * s;
+            wall[i * 2 + 1] = sign1 * s;
+        }
+        // Request q=1 when next eigenvalue ties at 1.0 -> zero complete block, cutoff_tied=true, Ok(...) returned.
+        let (_, blocks, meta) = combine_landmarks(&wall, n, 1, 2, true).unwrap();
+        assert!(blocks.ends.is_empty());
+        assert!(blocks.cutoff_tied);
+        assert_eq!(meta.q_effective, 0);
+
+        // Expanding to q=2 retains the complete tied block.
+        let (_, blocks2, meta2) = combine_landmarks(&wall, n, 2, 2, false).unwrap();
+        assert_eq!(blocks2.ends, vec![2]);
+        assert!(!blocks2.cutoff_tied);
+        assert_eq!(meta2.q_effective, 2);
     }
 }

@@ -73,7 +73,7 @@ By default, endpoints are expressed in coordinate units (or meters with {opt lat
 
 {p2col 5 22 26 2: Macros}{p_end}
 {synopt:{cmd:r(status)}, {cmd:r(bypass_reason)}}half-life search status or point-null bypass label{p_end}
-{synopt:{cmd:r(distance_units)}}{cmd:meters} or {cmd:coordinate units}{p_end}
+{synopt:{cmd:r(distance_units)}}{cmd:meters} or {cmd:input_units}{p_end}
 {synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(profile_id)}, {cmd:r(rng_id)}, {cmd:r(provider)}}Rust runtime and 0.6.0 metadata{p_end}
 
 {p2col 5 22 26 2: Matrices}{p_end}

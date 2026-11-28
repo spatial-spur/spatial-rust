@@ -53,7 +53,7 @@ drop const
 spurhalflife y, q(4) nrep(200) normdist backend(rust) nthreads(1)
 assert r(normdist) == 1
 assert r(n_components) > 0
-assert "`r(distance_units)'" == "coordinate units"
+assert "`r(distance_units)'" == "input_units"
 assert "`r(status)'" != ""
 assert `"`c(rngstate)'"' == `"`state'"'
 
@@ -261,7 +261,7 @@ gen double y = 0
 replace y = 1 in 2
 replace y = 4 in 3
 spurtransform y, prefix(h_) transformation(nn) nthreads(1)
-assert h_y[1] == -1
+assert h_y[1] == -1 & h_y[2] == 1 & h_y[3] == 3
 restore
 
 capture quietly spur y x, q(4) nrep(200) replace method(bogus)

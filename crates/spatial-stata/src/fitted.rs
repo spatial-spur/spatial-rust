@@ -48,9 +48,7 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let cv_tolerance = tolerance
         .parse()
         .map_err(|_| "invalid critical-value tolerance")?;
-    let y_scale_hint: f64 = y_scale_hint
-        .parse()
-        .map_err(|_| "invalid outcome scale")?;
+    let y_scale_hint: f64 = y_scale_hint.parse().map_err(|_| "invalid outcome scale")?;
     if !y_scale_hint.is_finite() || y_scale_hint < 0.0 {
         return Err("invalid outcome scale".into());
     }
@@ -192,6 +190,7 @@ fn write_f64(path: &str, values: &[f64]) -> std::io::Result<()> {
 }
 
 /// Confirm the supplied observations still satisfy `direction' * u == 0`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_normal_equations(
     scores: &[f64],
     residuals: &[f64],
@@ -240,7 +239,9 @@ pub(crate) fn verify_normal_equations(
         let mean_abs_score = l1 / d_l1;
         let tol = 1e-6 * mean_abs_score + 64.0 * f64::EPSILON * y_scale;
         if mean_score > tol {
-            return Err("current observations no longer satisfy the fitted normal equations".into());
+            return Err(
+                "current observations no longer satisfy the fitted normal equations".into(),
+            );
         }
     }
     Ok(())

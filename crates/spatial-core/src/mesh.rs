@@ -41,10 +41,14 @@ impl DecayMesh {
         }
         let c_end = c0.max(c_tail);
         if !c_end.is_finite() || !geom.rate_to_physical(c_end).is_finite() {
-            return Err(CoreError::resource_limit("mesh endpoint rate is non-finite").with_message(format!(
+            return Err(
+                CoreError::resource_limit("mesh endpoint rate is non-finite").with_message(
+                    format!(
                 "Upper mesh rate c_end={c_end:.6e} (d_min_norm={:.6e}) is not representable.",
                 geom.d_min_norm
-            )));
+            ),
+                ),
+            );
         }
 
         let rates_norm = if c_end <= c0 {
@@ -100,7 +104,7 @@ impl DecayMesh {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut achieved_avc = if compute_achieved_avc {
+        let achieved_avc = if compute_achieved_avc {
             let mut vals: Vec<f64> = if !is_serial() && rates_norm.len() >= 4 {
                 rates_norm
                     .par_iter()
@@ -117,10 +121,6 @@ impl DecayMesh {
         } else {
             Vec::new()
         };
-        if !compute_achieved_avc {
-            // Preserve invariant: if empty, callers only access summary; fill when requested.
-            achieved_avc.clear();
-        }
 
         let summary = DecayMeshSummary {
             calibration_status: CalibrationStatus::FiniteGrid,
@@ -192,14 +192,12 @@ mod tests {
         let coords = [0.0, 1e-23, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
         let geom = UnitDiameterGeometry::new(&coords, 12, 1, Metric::Euclidean, true).unwrap();
         let err = DecayMesh::build(&geom, 0.03, false)
-            .err()
-            .expect("d_min = 1e-23 should exceed 512 mesh steps");
+            .expect_err("d_min = 1e-23 should exceed 512 mesh steps");
         assert_eq!(err.kind(), ErrorKind::ResourceLimit);
 
         // Moderately close pair (1e-18): 36/1e-18 = 3.6e19, c0 ~ 1.15 -> ratio ~ 3.1e19 < 1.10^512
         let ok_coords = [0.0, 1e-18, 1.0];
-        let ok_geom =
-            UnitDiameterGeometry::new(&ok_coords, 3, 1, Metric::Euclidean, true).unwrap();
+        let ok_geom = UnitDiameterGeometry::new(&ok_coords, 3, 1, Metric::Euclidean, true).unwrap();
         let mesh = DecayMesh::build(&ok_geom, 0.03, true).unwrap();
         assert!(mesh.rates_norm.len() <= MESH_MAX_STEPS + 1);
         assert_eq!(mesh.rates_norm[0], mesh.summary.c0_norm.unwrap());

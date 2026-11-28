@@ -179,6 +179,11 @@ stopifnot(identical(u32$pvalue, u32_b$pvalue),
           identical(u32$draw_provenance$b_tuning, 31L),
           identical(before_null, .Random.seed))
 
+dbl_10 <- do.call(spurtest_i0, list("x", d, lon = "lon", lat = "lat", q = 4, nrep = 10, seed = 42, nthreads = 1))
+dbl_200 <- do.call(spurtest_i0, list("x", d, lon = "lon", lat = "lat", q = 4, nrep = 200, seed = 42, nthreads = 1))
+stopifnot(identical(dbl_10$simulation$inference_draws, 10L),
+          identical(dbl_200$simulation$inference_draws, 200L))
+
 hl_set <- do.call(spurhalflife, c(list("x", d), opts))
 hl_pt <- do.call(spurhalflife_point, c(list("x", d, h0 = hl_set$trace$h_phys[2L]), opts))
 stopifnot(identical(hl_pt$exceedance_count, hl_set$trace$exceedance_count[2L]),
@@ -199,8 +204,8 @@ assert_error(do.call(spur, c(list(y ~ 0 + g_fac + x, d_sep), opts)), "separable 
 
 base_1d <- data.frame(s = c(0, 1, 17 / 8), y = c(0, 1, 4))
 shift_1d <- transform(base_1d, s = s + 1e15)
-stopifnot(spurtransform("y", base_1d, coords_euclidean = "s", transformation = "nn", nthreads = 1L)$h_y[1L] == -1,
-          spurtransform("y", shift_1d, coords_euclidean = "s", transformation = "nn", nthreads = 1L)$h_y[1L] == -1)
+stopifnot(isTRUE(all.equal(spurtransform("y", base_1d, coords_euclidean = "s", transformation = "nn", nthreads = 1L)$h_y, c(-1, 1, 3), tolerance = 1e-12)),
+          isTRUE(all.equal(spurtransform("y", shift_1d, coords_euclidean = "s", transformation = "nn", nthreads = 1L)$h_y, c(-1, 1, 3), tolerance = 1e-12)))
 tr_meta <- attr(spurtransform("y", d, lon = "lon", lat = "lat", transformation = "lbmgls", nthreads = 1L), "spatial_spur")
 stopifnot(is.numeric(tr_meta$whitening_rank), tr_meta$whitening_rank >= 2L, identical(tr_meta$distance_units, "meters"))
 

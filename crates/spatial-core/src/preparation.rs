@@ -747,6 +747,7 @@ pub fn run_fitted_scpc(
             prep.instruments = None;
             prep.instrument_cols = 0;
             prep.direction_design = None;
+            prep.fixed_effects = None;
         }
         ScpcInference::ConditionalOls if prep.design.is_some() && prep.instruments.is_none() => {}
         ScpcInference::ConditionalTwoStageLeastSquares
@@ -850,6 +851,15 @@ pub fn run_fitted_scpc(
         }
         if let Some(ref mut cep) = out.mesh_summary.c_end_phys {
             *cep /= scale;
+        }
+        if !out.c0.is_finite()
+            || !out.cmax.is_finite()
+            || !out.diameter.is_finite()
+            || out.mesh_rates_phys.iter().any(|r| !r.is_finite())
+        {
+            return Err(CoreError::numerical_accuracy(
+                "physical Nyström decay rates or diameter exceeded floating-point range",
+            ));
         }
     }
     let width = out.q + 1;

@@ -100,7 +100,9 @@ pub struct RealMatrixView<'a> {
 
 pub unsafe fn as_f64_matrix<'a>(sexp: SEXP, name: &str) -> Result<RealMatrixView<'a>, String> {
     if TYPEOF(sexp) != REALSXP as c_int || Rf_isMatrix(sexp) == 0 {
-        return Err(format!("`{name}` must be a double-precision numeric matrix"));
+        return Err(format!(
+            "`{name}` must be a double-precision numeric matrix"
+        ));
     }
     let nrows = Rf_nrows(sexp);
     let ncols = Rf_ncols(sexp);
@@ -235,17 +237,23 @@ pub unsafe fn as_opt_uint32(sexp: SEXP, name: &str) -> Result<Option<u32>, Strin
     }
     if TYPEOF(sexp) == INTSXP as c_int {
         if Rf_xlength(sexp) != 1 {
-            return Err(format!("`{name}` must be a scalar integer in [0, 2^32 - 1]"));
+            return Err(format!(
+                "`{name}` must be a scalar integer in [0, 2^32 - 1]"
+            ));
         }
         let val = *INTEGER_RO(sexp);
         if val == i32::MIN || val < 0 {
-            return Err(format!("`{name}` must be a non-NA integer in [0, 2^32 - 1]"));
+            return Err(format!(
+                "`{name}` must be a non-NA integer in [0, 2^32 - 1]"
+            ));
         }
         return Ok(Some(val as u32));
     }
     if TYPEOF(sexp) == REALSXP as c_int {
         if Rf_xlength(sexp) != 1 {
-            return Err(format!("`{name}` must be a scalar numeric integer in [0, 2^32 - 1]"));
+            return Err(format!(
+                "`{name}` must be a scalar numeric integer in [0, 2^32 - 1]"
+            ));
         }
         let val = *REAL_RO(sexp);
         if !val.is_finite() || val.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&val) {
@@ -253,7 +261,9 @@ pub unsafe fn as_opt_uint32(sexp: SEXP, name: &str) -> Result<Option<u32>, Strin
         }
         return Ok(Some(val as u32));
     }
-    Err(format!("`{name}` must be a scalar integer in [0, 2^32 - 1]"))
+    Err(format!(
+        "`{name}` must be a scalar integer in [0, 2^32 - 1]"
+    ))
 }
 
 pub unsafe fn as_str<'a>(sexp: SEXP, name: &str) -> Result<&'a str, String> {
@@ -328,8 +338,8 @@ pub unsafe fn make_scalar_bool(v: bool) -> SEXP {
 }
 
 pub unsafe fn make_real_vec(values: &[f64]) -> Result<SEXP, String> {
-    let len =
-        R_xlen_t::try_from(values.len()).map_err(|_| "vector length exceeds R limit".to_string())?;
+    let len = R_xlen_t::try_from(values.len())
+        .map_err(|_| "vector length exceeds R limit".to_string())?;
     let mut guard = ProtectGuard::new();
     let vec = guard.protect(Rf_allocVector(REALSXP, len));
     if !values.is_empty() {
@@ -339,8 +349,8 @@ pub unsafe fn make_real_vec(values: &[f64]) -> Result<SEXP, String> {
 }
 
 pub unsafe fn make_int_vec(values: &[i32]) -> Result<SEXP, String> {
-    let len =
-        R_xlen_t::try_from(values.len()).map_err(|_| "vector length exceeds R limit".to_string())?;
+    let len = R_xlen_t::try_from(values.len())
+        .map_err(|_| "vector length exceeds R limit".to_string())?;
     let mut guard = ProtectGuard::new();
     let vec = guard.protect(Rf_allocVector(INTSXP, len));
     if !values.is_empty() {
@@ -350,8 +360,8 @@ pub unsafe fn make_int_vec(values: &[i32]) -> Result<SEXP, String> {
 }
 
 pub unsafe fn make_bool_vec(values: &[bool]) -> Result<SEXP, String> {
-    let len =
-        R_xlen_t::try_from(values.len()).map_err(|_| "vector length exceeds R limit".to_string())?;
+    let len = R_xlen_t::try_from(values.len())
+        .map_err(|_| "vector length exceeds R limit".to_string())?;
     let mut guard = ProtectGuard::new();
     let vec = guard.protect(Rf_allocVector(LGLSXP, len));
     if !values.is_empty() {
@@ -448,7 +458,7 @@ pub unsafe fn make_str_vec(items: &[&str]) -> Result<SEXP, String> {
     let mut guard = ProtectGuard::new();
     let vec = guard.protect(Rf_allocVector(STRSXP, len));
     for (idx, item) in items.iter().enumerate() {
-        let ch = guard.protect(mk_charsxp(item)?);
+        let ch = mk_charsxp(item)?;
         SET_STRING_ELT(vec, idx as R_xlen_t, ch);
     }
     Ok(vec)
@@ -464,8 +474,8 @@ pub unsafe fn set_class(obj: SEXP, classes: &[&str]) -> Result<(), String> {
 /// Build an R named list. Caller is responsible for protecting elements passed inside `entries` if
 /// constructed prior to this call, or better yet build entries inside a single `ProtectGuard` before assembling.
 pub unsafe fn make_named_list(entries: &[(&str, SEXP)]) -> Result<SEXP, String> {
-    let len = R_xlen_t::try_from(entries.len())
-        .map_err(|_| "list length exceeds R limit".to_string())?;
+    let len =
+        R_xlen_t::try_from(entries.len()).map_err(|_| "list length exceeds R limit".to_string())?;
     let mut guard = ProtectGuard::new();
     let list = guard.protect(Rf_allocVector(VECSXP, len));
     let names = guard.protect(Rf_allocVector(STRSXP, len));

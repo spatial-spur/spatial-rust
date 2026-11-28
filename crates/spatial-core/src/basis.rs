@@ -90,30 +90,15 @@ pub struct ScpcBasis {
     pub cutoff_tied: bool,
     /// There are additional positive directions beyond the prefix.
     pub more_positive: bool,
-    /// True if the leading eigenvectors were computed via certified partial Lanczos/Arnoldi.
-    pub used_partial_solver: bool,
 }
 
 impl ScpcBasis {
     pub(crate) fn metadata(&self, q_requested: usize, q_effective: usize) -> BasisMetadata {
         let max_pos = self.candidates.last().copied().unwrap_or(0);
-        let (lb, total, all_used) = if self.used_partial_solver {
-            if self.more_positive {
-                (max_pos + 1, None, Some(false))
-            } else {
-                (max_pos, Some(max_pos), Some(q_effective == max_pos))
-            }
+        let (lb, total, all_used) = if self.more_positive {
+            (max_pos + 1, None, Some(false))
         } else {
-            let total = if self.more_positive {
-                max_pos + 1
-            } else {
-                max_pos
-            };
-            (
-                total,
-                if self.more_positive { None } else { Some(max_pos) },
-                Some(!self.more_positive && q_effective == max_pos),
-            )
+            (max_pos, Some(max_pos), Some(q_effective == max_pos))
         };
         BasisMetadata {
             kind: BasisKind::Exact,
@@ -184,7 +169,6 @@ pub(crate) fn scpc_basis_with_op_size(
         candidates: blocks.ends,
         cutoff_tied: blocks.cutoff_tied,
         more_positive: blocks.more_positive,
-        used_partial_solver: eigen.used_partial_solver,
     })
 }
 
@@ -192,9 +176,7 @@ pub struct SymmetricEigen {
     pub values: Vec<f64>,
     pub vectors: Vec<f64>,
     pub tied: bool,
-    pub cutoff_tied: bool,
     pub next_value: Option<f64>,
-    pub used_partial_solver: bool,
 }
 
 #[cfg(test)]
@@ -234,15 +216,11 @@ fn leading_eigenpairs(
                 values: pairs.values,
                 vectors: pairs.vectors,
                 tied: false,
-                cutoff_tied: false,
-                used_partial_solver: true,
             });
         }
     }
     let mut pairs = dense_eigenpairs(covariance.to_mut(), n, (q + 1).min(n))?;
     let tied = has_tied_values(&pairs.values, m_op);
-    let cutoff_tied = q < n
-        && pairs.values[q - 1] - pairs.values[q] <= eigen_gap_tolerance(pairs.values[0], m_op);
     let next_value = pairs.values.get(q).copied();
     pairs.values.truncate(q);
     pairs.vectors.truncate(q * n);
@@ -250,9 +228,7 @@ fn leading_eigenpairs(
         values: pairs.values,
         vectors: pairs.vectors,
         tied,
-        cutoff_tied,
         next_value,
-        used_partial_solver: false,
     })
 }
 
@@ -368,8 +344,8 @@ pub(crate) fn positive_blocks(values: &[f64], next: Option<f64>, m_op: usize) ->
     let mut tied = false;
     let mut cutoff_tied = false;
     for (i, &value) in values.iter().take_while(|&&v| v > threshold).enumerate() {
-        let following = values.get(i + 1).copied().or(next).unwrap_or(0.0);
-        if following <= threshold || value - following > tolerance {
+        let following = values.get(i + 1).copied().or(next);
+        if following.is_none_or(|f| value - f > tolerance) {
             ends.push(i + 1);
         } else {
             tied = true;
@@ -937,5 +913,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn positive_blocks_keeps_ties_straddling_threshold_intact() {
+        let m_op = 100usize;
+        let lmax = 1.0_f64;
+        let tol = 64.0 * f64::EPSILON * (m_op as f64) * lmax;
+        // Second eigenvalue is slightly above `tol`, followed by `next_value` slightly below `tol`
+        // inside the tie tolerance: the incomplete tie straddling `tol` must not be split.
+        let blocks = positive_blocks(
+            &[lmax, tol + 5.0 * f64::EPSILON],
+            Some(tol - 5.0 * f64::EPSILON),
+            m_op,
+        );
+        assert_eq!(blocks.ends, vec![1]);
+        assert!(blocks.tied);
+        assert!(blocks.cutoff_tied);
+        assert!(!blocks.more_positive);
+
+        // When all retained eigenvalues tie across `next_value`, zero complete blocks exist and `cutoff_tied` stays true.
+        let zero_tied = positive_blocks(&[1.0], Some(1.0 - 1e-15), 10);
+        assert!(zero_tied.ends.is_empty());
+        assert!(zero_tied.cutoff_tied);
+        assert!(zero_tied.more_positive);
     }
 }

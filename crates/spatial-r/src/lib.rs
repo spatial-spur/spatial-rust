@@ -1,9 +1,9 @@
 //! Native bindings for the spatialSpur R distribution using direct official R C-API entrypoints.
 
 #[cfg(not(test))]
-mod r_ffi;
-#[cfg(not(test))]
 mod exports;
+#[cfg(not(test))]
+mod r_ffi;
 
 use spatial_core::{CoreError, ErrorKind};
 
@@ -58,7 +58,11 @@ impl From<CoreError> for ScpcError {
 }
 
 /// Convert an R column-major matrix buffer (`nrows x ncols`) into a contiguous row-major `Vec<f64>`.
-pub fn col_major_to_row_major(data: &[f64], nrows: usize, ncols: usize) -> Result<Vec<f64>, String> {
+pub fn col_major_to_row_major(
+    data: &[f64],
+    nrows: usize,
+    ncols: usize,
+) -> Result<Vec<f64>, String> {
     let expected = nrows
         .checked_mul(ncols)
         .ok_or_else(|| "matrix dimensions overflow usize".to_string())?;
@@ -145,6 +149,14 @@ mod tests {
             (
                 CoreError::degenerate("zero var"),
                 "degenerate variance: zero var",
+            ),
+            (
+                CoreError::resource_limit("too large"),
+                "resource limit: too large",
+            ),
+            (
+                CoreError::numerical_accuracy("non-psd"),
+                "numerical accuracy: non-psd",
             ),
             (CoreError::internal("lapack"), "internal failure: lapack"),
         ];

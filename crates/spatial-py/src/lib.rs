@@ -1,3 +1,7 @@
+// PyO3 0.22's exception/pyfunction macros trigger `unexpected_cfgs` (`gil-refs`) and
+// `useless_conversion` (`PyErr -> PyErr`) on newer Rust clippy versions.
+#![allow(clippy::useless_conversion)]
+
 use numpy::ndarray::{Array1, Array2, Dimension};
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray, PyReadonlyArray1,
@@ -8,13 +12,10 @@ use pyo3::marker::Ungil;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 use spatial_core::{
-    run_spur_halflife_point_in_units, run_spur_halflife_v06, run_spur_i0_resid_v06,
-    run_spur_i0_v06, run_spur_i1_resid_v06, run_spur_i1_v06, run_spur_pipeline_v06,
-    run_spur_transform_detailed, BasisMetadata, CoreError, DecayMeshSummary, DrawProvenance,
-    ErrorKind, HalfLifeDraws, HalfLifeEndpointState, Metric, ScpcOutput, SpurDraws,
-    SpurHalfLifeOutput, SpurHalfLifePointOutput, SpurHalfLifePointRequest, SpurHalfLifeV06Request,
-    SpurI0Output, SpurI1Output, SpurPipelineV06Request, SpurTransformKind, SpurTransformRequest,
-    SpurV06Request,
+    BasisMetadata, CoreError, DecayMeshSummary, DistanceUnits, DrawProvenance, ErrorKind,
+    HalfLifeDraws, HalfLifeEndpointState, Metric, ScpcOutput, SpurDraws, SpurHalfLifeOutput,
+    SpurHalfLifePointOutput, SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurI0Output,
+    SpurI1Output, SpurPipelineRequest, SpurRequest, SpurTransformKind, SpurTransformRequest,
 };
 use std::mem::align_of;
 
@@ -40,6 +41,15 @@ fn map_core_err(err: CoreError) -> PyErr {
     }
 }
 
+fn check_rows(actual: usize, expected: usize, subject: &str) -> PyResult<()> {
+    if actual != expected {
+        return Err(PyValueError::new_err(format!(
+            "{subject} {actual} does not match coords rows {expected}"
+        )));
+    }
+    Ok(())
+}
+
 fn require_c_aligned_f64<'py>(
     require_fn: &Bound<'py, PyAny>,
     kwargs: &Bound<'py, PyDict>,
@@ -59,7 +69,7 @@ fn copy_finite_f64<D: Dimension>(
     if arr.is_empty() {
         return Ok(Vec::new());
     }
-    if !arr.is_c_contiguous() || (arr.data() as usize) % align_of::<f64>() != 0 {
+    if !arr.is_c_contiguous() || !(arr.data() as usize).is_multiple_of(align_of::<f64>()) {
         return Err(PyValueError::new_err(format!(
             "{name} must be aligned and C-contiguous"
         )));
@@ -139,74 +149,79 @@ fn usize_vec_to_pyarray2<'py>(
     Ok(array.into_pyarray_bound(py))
 }
 
+macro_rules! py_dict_set {
+    ($d:expr; $($k:expr => $v:expr),* $(,)?) => {{
+        $( $d.set_item($k, $v)?; )*
+    }};
+}
+
+macro_rules! py_dict {
+    ($py:expr; $($k:expr => $v:expr),* $(,)?) => {{
+        let d = PyDict::new_bound($py);
+        py_dict_set!(d; $($k => $v),*);
+        Ok::<Bound<'_, PyDict>, PyErr>(d)
+    }};
+}
+
 fn basis_metadata_dict<'py>(py: Python<'py>, meta: &BasisMetadata) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new_bound(py);
-    d.set_item("kind", meta.kind.as_str())?;
-    d.set_item("q_requested", meta.q_requested)?;
-    d.set_item("q_effective", meta.q_effective)?;
-    d.set_item("positive_rank_lower_bound", meta.positive_rank_lower_bound)?;
-    d.set_item("total_positive_rank", meta.total_positive_rank)?;
-    d.set_item(
-        "all_positive_directions_used",
-        meta.all_positive_directions_used,
-    )?;
-    d.set_item("retained_tie_count", meta.retained_tie_count)?;
-    Ok(d)
+    py_dict!(py;
+        "kind" => meta.kind.as_str(),
+        "q_requested" => meta.q_requested,
+        "q_effective" => meta.q_effective,
+        "positive_rank_lower_bound" => meta.positive_rank_lower_bound,
+        "total_positive_rank" => meta.total_positive_rank,
+        "all_positive_directions_used" => meta.all_positive_directions_used,
+        "retained_tie_count" => meta.retained_tie_count,
+    )
 }
 
 fn draw_provenance_dict<'py>(
     py: Python<'py>,
     prov: &DrawProvenance,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new_bound(py);
-    d.set_item("source_is_seeded", prov.source_is_seeded)?;
-    d.set_item("seed", prov.seed)?;
-    d.set_item("b_inference", prov.b_inference)?;
-    d.set_item("b_tuning", prov.b_tuning)?;
-    d.set_item(
-        "rng_id",
-        prov.source_is_seeded.then_some(spatial_core::RNG_ID),
-    )?;
-    Ok(d)
+    py_dict!(py;
+        "source_is_seeded" => prov.source_is_seeded,
+        "seed" => prov.seed,
+        "b_inference" => prov.b_inference,
+        "b_tuning" => prov.b_tuning,
+        "rng_id" => prov.source_is_seeded.then_some(spatial_core::RNG_ID),
+    )
 }
 
-fn mesh_summary_dict<'py>(
-    py: Python<'py>,
-    summary: &DecayMeshSummary,
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new_bound(py);
-    d.set_item("calibration_status", summary.calibration_status.as_str())?;
-    d.set_item("target_correlation", summary.target_correlation)?;
-    d.set_item("colocation_fraction", summary.colocation_fraction)?;
-    d.set_item("d_min_norm", summary.d_min_norm)?;
-    d.set_item("diameter", summary.diameter)?;
-    d.set_item("distance_units", summary.distance_units.as_str())?;
-    d.set_item("rate_units", summary.rate_units.as_str())?;
-    d.set_item("c0_norm", summary.c0_norm)?;
-    d.set_item("c0_phys", summary.c0_phys)?;
-    d.set_item("c_end_norm", summary.c_end_norm)?;
-    d.set_item("c_end_phys", summary.c_end_phys)?;
-    d.set_item("n_finite_points", summary.n_finite_points)?;
-    d.set_item("include_exact_limit", summary.include_exact_limit)?;
-    Ok(d)
+fn mesh_summary_dict<'py>(py: Python<'py>, s: &DecayMeshSummary) -> PyResult<Bound<'py, PyDict>> {
+    py_dict!(py;
+        "calibration_status" => s.calibration_status.as_str(),
+        "target_correlation" => s.target_correlation,
+        "colocation_fraction" => s.colocation_fraction,
+        "d_min_norm" => s.d_min_norm,
+        "diameter" => s.diameter,
+        "distance_units" => s.distance_units.as_str(),
+        "rate_units" => s.rate_units.as_str(),
+        "c0_norm" => s.c0_norm,
+        "c0_phys" => s.c0_phys,
+        "c_end_norm" => s.c_end_norm,
+        "c_end_phys" => s.c_end_phys,
+        "n_finite_points" => s.n_finite_points,
+        "include_exact_limit" => s.include_exact_limit,
+    )
 }
 
 fn endpoint_state_dict<'py>(
     py: Python<'py>,
     ep: &HalfLifeEndpointState,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new_bound(py);
-    d.set_item("evaluated", ep.evaluated)?;
-    d.set_item("bypass_reason", ep.bypass_reason.as_str())?;
-    d.set_item("has_count", ep.has_count)?;
-    d.set_item("exceedance_count", ep.exceedance_count)?;
-    d.set_item("b_draws", ep.b_draws)?;
-    d.set_item("pvalue", ep.pvalue)?;
-    d.set_item("accepted", ep.accepted)?;
-    d.set_item("bound_is_extreme", ep.bound_is_extreme)?;
-    d.set_item("inf_from_overflow", ep.inf_from_overflow)?;
-    d.set_item("endpoint_closed", ep.endpoint_closed)?;
-    Ok(d)
+    py_dict!(py;
+        "evaluated" => ep.evaluated,
+        "bypass_reason" => ep.bypass_reason.as_str(),
+        "has_count" => ep.has_count,
+        "exceedance_count" => ep.exceedance_count,
+        "b_draws" => ep.b_draws,
+        "pvalue" => ep.pvalue,
+        "accepted" => ep.accepted,
+        "bound_is_extreme" => ep.bound_is_extreme,
+        "inf_from_overflow" => ep.inf_from_overflow,
+        "endpoint_closed" => ep.endpoint_closed,
+    )
 }
 
 #[cfg(unix)]
@@ -317,7 +332,8 @@ fn extract_1d_index_id<'py>(
     kwargs.set_item("requirements", reqs)?;
     let aligned = require_fn.call((raw_arr,), Some(&kwargs))?;
     let arr: PyReadonlyArray1<'py, i64> = aligned.extract()?;
-    if !arr.is_empty() && (!arr.is_c_contiguous() || (arr.data() as usize) % align_of::<i64>() != 0)
+    if !arr.is_empty()
+        && (!arr.is_c_contiguous() || !(arr.data() as usize).is_multiple_of(align_of::<i64>()))
     {
         return Err(PyValueError::new_err(format!(
             "{name} must be aligned and C-contiguous"
@@ -340,60 +356,45 @@ fn extract_1d_index_id<'py>(
 
 fn build_scpc_result_dict<'py>(
     py: Python<'py>,
-    output: ScpcOutput,
+    o: ScpcOutput,
     n: usize,
     k_use: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let result = PyDict::new_bound(py);
-    result.set_item(
-        "scpcstats",
-        vec_to_pyarray2(py, output.scpcstats, k_use, 6)?,
-    )?;
-    match output.scpccvs {
-        Some(cvs_data) => {
-            result.set_item("scpccvs", vec_to_pyarray2(py, cvs_data, k_use, 4)?)?;
-        }
-        None => {
-            result.set_item("scpccvs", py.None())?;
-        }
-    }
-    result.set_item("wfin", vec_to_pyarray2(py, output.wfin, n, output.q + 1)?)?;
-    result.set_item("critical_95", vec_to_pyarray1(py, output.critical_95))?;
-    result.set_item("distance_scale", output.distance_scale)?;
-    result.set_item("c0", output.c0)?;
-    result.set_item("cmax", output.cmax)?;
-    result.set_item("c_end", output.cmax)?;
-    result.set_item("cv", output.cvfin)?;
-    result.set_item("q", output.q)?;
-    result.set_item("tied", output.tied)?;
-    result.set_item("diameter", output.diameter)?;
-    result.set_item("c0_norm", output.c0_norm)?;
-    result.set_item("c_end_norm", output.c_end_norm)?;
-    result.set_item("colocation_fraction", output.colocation_fraction)?;
-    result.set_item("d_min_norm", output.d_min_norm)?;
-    result.set_item("distance_units", output.distance_units.as_str())?;
-    result.set_item("rate_units", output.rate_units.as_str())?;
-    result.set_item(
-        "mesh_rates_norm",
-        vec_to_pyarray1(py, output.mesh_rates_norm),
-    )?;
-    result.set_item(
-        "mesh_rates_phys",
-        vec_to_pyarray1(py, output.mesh_rates_phys),
-    )?;
-    result.set_item("calibration_status", output.calibration_status.as_str())?;
-    result.set_item(
-        "basis_metadata",
-        basis_metadata_dict(py, &output.basis_metadata)?,
-    )?;
-    result.set_item("mesh_summary", mesh_summary_dict(py, &output.mesh_summary)?)?;
-    result.set_item("advisory_flags", output.advisory_flags.0)?;
-    result.set_item("advisories", output.advisory_flags.labels())?;
-    result.set_item("reject_95", output.reject_95)?;
-    result.set_item("cv_loc_bracket", output.cv_loc_bracket.to_vec())?;
-    result.set_item("worst_mesh_index_loc", output.worst_mesh_index_loc)?;
-    result.set_item("worst_mesh_index_coef", output.worst_mesh_index_coef)?;
-    Ok(result)
+    let scpccvs = match o.scpccvs {
+        Some(cvs) => vec_to_pyarray2(py, cvs, k_use, 4)?.into_any(),
+        None => py.None().into_bound(py),
+    };
+    py_dict!(py;
+        "scpcstats" => vec_to_pyarray2(py, o.scpcstats, k_use, 6)?,
+        "scpccvs" => scpccvs,
+        "wfin" => vec_to_pyarray2(py, o.wfin, n, o.q + 1)?,
+        "critical_95" => vec_to_pyarray1(py, o.critical_95),
+        "distance_scale" => o.distance_scale,
+        "c0" => o.c0,
+        "cmax" => o.cmax,
+        "c_end" => o.cmax,
+        "cv" => o.cvfin,
+        "q" => o.q,
+        "tied" => o.tied,
+        "diameter" => o.diameter,
+        "c0_norm" => o.c0_norm,
+        "c_end_norm" => o.c_end_norm,
+        "colocation_fraction" => o.colocation_fraction,
+        "d_min_norm" => o.d_min_norm,
+        "distance_units" => o.distance_units.as_str(),
+        "rate_units" => o.rate_units.as_str(),
+        "mesh_rates_norm" => vec_to_pyarray1(py, o.mesh_rates_norm),
+        "mesh_rates_phys" => vec_to_pyarray1(py, o.mesh_rates_phys),
+        "calibration_status" => o.calibration_status.as_str(),
+        "basis_metadata" => basis_metadata_dict(py, &o.basis_metadata)?,
+        "mesh_summary" => mesh_summary_dict(py, &o.mesh_summary)?,
+        "advisory_flags" => o.advisory_flags.0,
+        "advisories" => o.advisory_flags.labels(),
+        "reject_95" => o.reject_95,
+        "cv_loc_bracket" => o.cv_loc_bracket.to_vec(),
+        "worst_mesh_index_loc" => o.worst_mesh_index_loc,
+        "worst_mesh_index_coef" => o.worst_mesh_index_coef,
+    )
 }
 
 /// Run SCPC on fitted-model inputs. All numerical preparation and row permutations
@@ -649,230 +650,199 @@ fn parse_coords<'py>(
     Ok((coords_vec, n, d, metric))
 }
 
+macro_rules! py_spur_common_dict {
+    ($py:expr, $out:expr, $diameter:expr, $du:expr, $ru:expr) => {
+        py_dict!($py;
+            "lr" => vec_to_pyarray1($py, $out.lr),
+            "pvalue" => vec_to_pyarray1($py, $out.pvalue),
+            "cvalue" => vec_to_pyarray1($py, $out.cvalue),
+            "best_tuning_power" => $out.best_tuning_power,
+            "reference_tuning_power" => $out.best_tuning_power,
+            "ha_param" => $out.ha_param,
+            "all_directions" => $out.all_directions,
+            "tied" => $out.tied,
+            "reject_10" => $out.reject_10,
+            "reject_05" => $out.reject_05,
+            "reject_01" => $out.reject_01,
+            "alternative_strength" => $out.alternative_strength,
+            "calibration_status" => $out.calibration_status.as_str(),
+            "tuning_status" => $out.tuning_status.as_str(),
+            "tuning_candidates_evaluated" => $out.tuning_candidates_evaluated,
+            "tuning_evaluations" => $out.tuning_evaluations,
+            "basis_metadata" => basis_metadata_dict($py, &$out.basis_metadata)?,
+            "draw_provenance" => draw_provenance_dict($py, &$out.draw_provenance)?,
+            "diameter" => $diameter,
+            "distance_units" => $du.as_str(),
+            "rate_units" => $ru.as_str(),
+            "advisory_flags" => $out.advisory_flags.0,
+            "advisories" => $out.advisory_flags.labels(),
+        )
+    };
+}
+
 fn build_spur_i0_dict<'py>(
     py: Python<'py>,
     out: SpurI0Output,
     n_y: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let result = PyDict::new_bound(py);
-    result.set_item("lr", vec_to_pyarray1(py, out.lr))?;
-    result.set_item("pvalue", vec_to_pyarray1(py, out.pvalue))?;
-    result.set_item("cvalue", vec_to_pyarray1(py, out.cvalue))?;
-    result.set_item("best_tuning_power", out.best_tuning_power)?;
-    result.set_item("reference_tuning_power", out.best_tuning_power)?;
-    result.set_item("ha_param", out.ha_param)?;
     let n_rho = out.rho_grid.len();
-    result.set_item(
-        "pvalue_mat",
-        vec_to_pyarray2(py, out.pvalue_mat, n_rho, n_y)?,
-    )?;
-    result.set_item("cvalue_mat", vec_to_pyarray2(py, out.cvalue_mat, n_rho, 3)?)?;
-    result.set_item("rho_grid", vec_to_pyarray1(py, out.rho_grid))?;
-    result.set_item("all_directions", out.all_directions)?;
-    result.set_item("tied", out.tied)?;
-    result.set_item("mesh_rates_norm", vec_to_pyarray1(py, out.mesh_rates_norm))?;
-    result.set_item("mesh_rates_phys", vec_to_pyarray1(py, out.mesh_rates_phys))?;
-    result.set_item("mesh_is_exact_limit", out.mesh_is_exact_limit)?;
-    result.set_item(
-        "mesh_exceedances",
-        usize_vec_to_pyarray2(py, &out.mesh_exceedances, n_rho, n_y)?,
-    )?;
-    result.set_item(
-        "max_exceedance_count",
-        usize_vec_to_pyarray1(py, &out.max_exceedance_count)?,
-    )?;
-    result.set_item("reject_10", out.reject_10)?;
-    result.set_item("reject_05", out.reject_05)?;
-    result.set_item("reject_01", out.reject_01)?;
-    result.set_item("worst_mesh_index", out.worst_mesh_index)?;
-    result.set_item("alternative_strength", out.alternative_strength)?;
-    result.set_item("reference_c_star_norm", out.reference_c_star_norm)?;
-    result.set_item("reference_c_star_phys", out.reference_c_star_phys)?;
-    result.set_item("reference_is_exact_limit", out.reference_is_exact_limit)?;
-    result.set_item("calibration_status", out.calibration_status.as_str())?;
-    result.set_item("tuning_status", out.tuning_status.as_str())?;
-    result.set_item(
-        "tuning_candidates_evaluated",
-        out.tuning_candidates_evaluated,
-    )?;
-    result.set_item(
-        "basis_metadata",
-        basis_metadata_dict(py, &out.basis_metadata)?,
-    )?;
-    result.set_item(
-        "draw_provenance",
-        draw_provenance_dict(py, &out.draw_provenance)?,
-    )?;
-    result.set_item("diameter", out.mesh_summary.diameter)?;
-    result.set_item("distance_units", out.mesh_summary.distance_units.as_str())?;
-    result.set_item("rate_units", out.mesh_summary.rate_units.as_str())?;
-    result.set_item("mesh_summary", mesh_summary_dict(py, &out.mesh_summary)?)?;
-    result.set_item("advisory_flags", out.advisory_flags.0)?;
-    result.set_item("advisories", out.advisory_flags.labels())?;
-    Ok(result)
+    let mesh_exc = match out.mesh_exceedances.as_deref() {
+        Some(v) => usize_vec_to_pyarray2(py, v, n_rho, n_y)?.into_any(),
+        None => py.None().into_bound(py),
+    };
+    let max_exc = match out.max_exceedance_count.as_deref() {
+        Some(v) => usize_vec_to_pyarray1(py, v)?.into_any(),
+        None => py.None().into_bound(py),
+    };
+    let pv_mat = vec_to_pyarray2(py, out.pvalue_mat, n_rho, n_y)?;
+    let cv_mat = vec_to_pyarray2(py, out.cvalue_mat, n_rho, 3)?;
+    let rho_grid = vec_to_pyarray1(py, out.rho_grid);
+    let mr_norm = vec_to_pyarray1(py, out.mesh_rates_norm);
+    let mr_phys = vec_to_pyarray1(py, out.mesh_rates_phys);
+    let mr_exact = out.mesh_is_exact_limit;
+    let worst = out.worst_mesh_index;
+    let (cstar_n, cstar_p, ref_inf) = (
+        out.reference_c_star_norm,
+        out.reference_c_star_phys,
+        out.reference_is_exact_limit,
+    );
+    let ms_dict = mesh_summary_dict(py, &out.mesh_summary)?;
+    let (diam, du, ru) = (
+        out.mesh_summary.diameter,
+        out.mesh_summary.distance_units,
+        out.mesh_summary.rate_units,
+    );
+    let d = py_spur_common_dict!(py, out, diam, du, ru)?;
+    py_dict_set!(d;
+        "pvalue_mat" => pv_mat,
+        "cvalue_mat" => cv_mat,
+        "rho_grid" => rho_grid,
+        "mesh_rates_norm" => mr_norm,
+        "mesh_rates_phys" => mr_phys,
+        "mesh_is_exact_limit" => mr_exact,
+        "mesh_exceedances" => mesh_exc,
+        "max_exceedance_count" => max_exc,
+        "worst_mesh_index" => worst,
+        "reference_c_star_norm" => cstar_n,
+        "reference_c_star_phys" => cstar_p,
+        "reference_is_exact_limit" => ref_inf,
+        "mesh_summary" => ms_dict,
+    );
+    Ok(d)
 }
 
 fn build_spur_i1_dict<'py>(py: Python<'py>, out: SpurI1Output) -> PyResult<Bound<'py, PyDict>> {
-    let result = PyDict::new_bound(py);
-    result.set_item("lr", vec_to_pyarray1(py, out.lr))?;
-    result.set_item("pvalue", vec_to_pyarray1(py, out.pvalue))?;
-    result.set_item("cvalue", vec_to_pyarray1(py, out.cvalue))?;
-    result.set_item("best_tuning_power", out.best_tuning_power)?;
-    result.set_item("reference_tuning_power", out.best_tuning_power)?;
-    result.set_item("ha_param", out.ha_param)?;
-    result.set_item("all_directions", out.all_directions)?;
-    result.set_item("tied", out.tied)?;
-    result.set_item(
-        "exceedance_count",
-        usize_vec_to_pyarray1(py, &out.exceedance_count)?,
-    )?;
-    result.set_item("reject_10", out.reject_10)?;
-    result.set_item("reject_05", out.reject_05)?;
-    result.set_item("reject_01", out.reject_01)?;
-    result.set_item("alternative_strength", out.alternative_strength)?;
-    result.set_item("c_ref_norm", out.c_ref_norm)?;
-    result.set_item("c_ref_phys", out.c_ref_phys)?;
-    result.set_item("c_a_norm", out.c_a_norm)?;
-    result.set_item("c_a_phys", out.c_a_phys)?;
-    result.set_item("achieved_avc", out.achieved_avc)?;
-    result.set_item("alternative_is_exact_limit", out.alternative_is_exact_limit)?;
-    result.set_item("calibration_status", out.calibration_status.as_str())?;
-    result.set_item("tuning_status", out.tuning_status.as_str())?;
-    result.set_item(
-        "tuning_candidates_evaluated",
-        out.tuning_candidates_evaluated,
-    )?;
-    result.set_item(
-        "basis_metadata",
-        basis_metadata_dict(py, &out.basis_metadata)?,
-    )?;
-    result.set_item(
-        "draw_provenance",
-        draw_provenance_dict(py, &out.draw_provenance)?,
-    )?;
-    result.set_item("diameter", out.diameter)?;
-    result.set_item("distance_units", out.distance_units.as_str())?;
-    result.set_item("rate_units", out.rate_units.as_str())?;
-    result.set_item("advisory_flags", out.advisory_flags.0)?;
-    result.set_item("advisories", out.advisory_flags.labels())?;
-    Ok(result)
+    let exc = match out.exceedance_count.as_deref() {
+        Some(v) => usize_vec_to_pyarray1(py, v)?.into_any(),
+        None => py.None().into_bound(py),
+    };
+    let (c_ref_n, c_ref_p, c_a_n, c_a_p, avc, alt_inf) = (
+        out.c_ref_norm,
+        out.c_ref_phys,
+        out.c_a_norm,
+        out.c_a_phys,
+        out.achieved_avc,
+        out.alternative_is_exact_limit,
+    );
+    let (diam, du, ru) = (out.diameter, out.distance_units, out.rate_units);
+    let d = py_spur_common_dict!(py, out, diam, du, ru)?;
+    py_dict_set!(d;
+        "exceedance_count" => exc,
+        "c_ref_norm" => c_ref_n,
+        "c_ref_phys" => c_ref_p,
+        "c_a_norm" => c_a_n,
+        "c_a_phys" => c_a_p,
+        "achieved_avc" => avc,
+        "alternative_is_exact_limit" => alt_inf,
+    );
+    Ok(d)
 }
 
 fn build_spur_halflife_dict<'py>(
     py: Python<'py>,
     out: SpurHalfLifeOutput,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let result = PyDict::new_bound(py);
-    result.set_item("ci_lower", out.ci_lower)?;
-    result.set_item("ci_upper", out.ci_upper)?;
-    result.set_item("max_dist", out.max_dist)?;
-    result.set_item("pv_mat", vec_to_pyarray1(py, out.pv_mat))?;
-    result.set_item("hl_grid_ho", vec_to_pyarray1(py, out.hl_grid_ho))?;
-    result.set_item("components", out.components)?;
-    result.set_item("all_directions", out.all_directions)?;
-    result.set_item("tied", out.tied)?;
-    result.set_item("status", out.status.as_str())?;
-    result.set_item("level", out.level)?;
-    result.set_item("distance_units", out.distance_units.as_str())?;
-    result.set_item("quadrature_panels", out.quadrature_panels)?;
-    result.set_item("quadrature_nodes", out.quadrature_nodes)?;
-    result.set_item(
-        "basis_metadata",
-        basis_metadata_dict(py, &out.basis_metadata)?,
-    )?;
-    result.set_item(
-        "draw_provenance",
-        draw_provenance_dict(py, &out.draw_provenance)?,
-    )?;
-    result.set_item("exact_zero", endpoint_state_dict(py, &out.exact_zero)?)?;
-    result.set_item("exact_inf", endpoint_state_dict(py, &out.exact_inf)?)?;
-    result.set_item("exact_inf_accepted", out.exact_inf.accepted)?;
-    result.set_item("upper_bound_is_inf", out.exact_inf.bound_is_extreme)?;
-
     let comp_list = PyList::empty_bound(py);
-    for comp in &out.component_details {
-        let d = PyDict::new_bound(py);
-        d.set_item("t_lo", comp.t_lo)?;
-        d.set_item("t_hi", comp.t_hi)?;
-        d.set_item("h_lo_norm", comp.h_lo_norm)?;
-        d.set_item("h_hi_norm", comp.h_hi_norm)?;
-        d.set_item("h_lo_phys", comp.h_lo_phys)?;
-        d.set_item("h_hi_phys", comp.h_hi_phys)?;
-        d.set_item("lower_is_zero", comp.lower_is_zero)?;
-        d.set_item("lower_closed", comp.lower_closed)?;
-        d.set_item("upper_is_inf", comp.upper_is_inf)?;
-        d.set_item("upper_inf_from_overflow", comp.upper_inf_from_overflow)?;
-        d.set_item("upper_closed", comp.upper_closed)?;
-        comp_list.append(d)?;
+    for c in &out.component_details {
+        comp_list.append(py_dict!(py;
+            "t_lo" => c.t_lo, "t_hi" => c.t_hi,
+            "h_lo_norm" => c.h_lo_norm, "h_hi_norm" => c.h_hi_norm,
+            "h_lo_phys" => c.h_lo_phys, "h_hi_phys" => c.h_hi_phys,
+            "lower_is_zero" => c.lower_is_zero, "lower_closed" => c.lower_closed,
+            "upper_is_inf" => c.upper_is_inf, "upper_inf_from_overflow" => c.upper_inf_from_overflow,
+            "upper_closed" => c.upper_closed,
+        )?)?;
     }
-    result.set_item("component_details", comp_list)?;
-
     let trace_list = PyList::empty_bound(py);
-    for entry in &out.trace {
-        let d = PyDict::new_bound(py);
-        d.set_item("t", entry.t)?;
-        d.set_item("h_norm", entry.h_norm)?;
-        d.set_item("h_phys", entry.h_phys)?;
-        d.set_item("exceedance_count", entry.exceedance_count)?;
-        d.set_item("b_draws", entry.b_draws)?;
-        d.set_item("pvalue", entry.pvalue)?;
-        d.set_item("accepted", entry.accepted)?;
-        d.set_item("stage", entry.stage.as_str())?;
-        trace_list.append(d)?;
+    for e in &out.trace {
+        trace_list.append(py_dict!(py;
+            "t" => e.t, "h_norm" => e.h_norm, "h_phys" => e.h_phys,
+            "exceedance_count" => e.exceedance_count, "b_draws" => e.b_draws,
+            "pvalue" => e.pvalue, "accepted" => e.accepted, "stage" => e.stage.as_str(),
+        )?)?;
     }
-    result.set_item("trace", trace_list)?;
-
     let bracket_list = PyList::empty_bound(py);
     for br in &out.brackets {
-        let d = PyDict::new_bound(py);
-        d.set_item("initial_t_lo", br.initial_t_lo)?;
-        d.set_item("initial_t_hi", br.initial_t_hi)?;
-        d.set_item("final_t_lo", br.final_t_lo)?;
-        d.set_item("final_t_hi", br.final_t_hi)?;
-        d.set_item("h_lo_norm", br.h_lo_norm)?;
-        d.set_item("h_hi_norm", br.h_hi_norm)?;
-        d.set_item("h_lo_phys", br.h_lo_phys)?;
-        d.set_item("h_hi_phys", br.h_hi_phys)?;
-        d.set_item("left_accepted", br.left_accepted)?;
-        d.set_item("bisection_steps", br.bisection_steps)?;
-        bracket_list.append(d)?;
+        bracket_list.append(py_dict!(py;
+            "initial_t_lo" => br.initial_t_lo, "initial_t_hi" => br.initial_t_hi,
+            "final_t_lo" => br.final_t_lo, "final_t_hi" => br.final_t_hi,
+            "h_lo_norm" => br.h_lo_norm, "h_hi_norm" => br.h_hi_norm,
+            "h_lo_phys" => br.h_lo_phys, "h_hi_phys" => br.h_hi_phys,
+            "left_accepted" => br.left_accepted, "bisection_steps" => br.bisection_steps,
+        )?)?;
     }
-    result.set_item("brackets", bracket_list)?;
-    result.set_item("advisory_flags", out.advisory_flags.0)?;
-    result.set_item("advisories", out.advisory_flags.labels())?;
-    Ok(result)
+    py_dict!(py;
+        "ci_lower" => out.ci_lower,
+        "ci_upper" => out.ci_upper,
+        "max_dist" => out.max_dist,
+        "pv_mat" => vec_to_pyarray1(py, out.pv_mat),
+        "hl_grid_ho" => vec_to_pyarray1(py, out.hl_grid_ho),
+        "components" => out.components,
+        "all_directions" => out.all_directions,
+        "tied" => out.tied,
+        "status" => out.status.as_str(),
+        "level" => out.level,
+        "distance_units" => out.distance_units.as_str(),
+        "quadrature_panels" => out.quadrature_panels,
+        "quadrature_nodes" => out.quadrature_nodes,
+        "basis_metadata" => basis_metadata_dict(py, &out.basis_metadata)?,
+        "draw_provenance" => draw_provenance_dict(py, &out.draw_provenance)?,
+        "exact_zero" => endpoint_state_dict(py, &out.exact_zero)?,
+        "exact_inf" => endpoint_state_dict(py, &out.exact_inf)?,
+        "exact_inf_accepted" => out.exact_inf.accepted,
+        "upper_bound_is_inf" => out.exact_inf.bound_is_extreme,
+        "component_details" => comp_list,
+        "trace" => trace_list,
+        "brackets" => bracket_list,
+        "advisory_flags" => out.advisory_flags.0,
+        "advisories" => out.advisory_flags.labels(),
+    )
 }
 
 fn build_spur_halflife_point_dict<'py>(
     py: Python<'py>,
     out: SpurHalfLifePointOutput,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let result = PyDict::new_bound(py);
-    result.set_item("h0_norm", out.h0_norm)?;
-    result.set_item("h0_phys", out.h0_phys)?;
-    result.set_item("t0", out.t0)?;
-    result.set_item("has_count", out.has_count)?;
-    result.set_item("exceedance_count", out.exceedance_count)?;
-    result.set_item("b_draws", out.b_draws)?;
-    result.set_item("pvalue", out.pvalue)?;
-    result.set_item("accepted", out.accepted)?;
-    result.set_item("level", out.level)?;
-    result.set_item("diameter", out.diameter)?;
-    result.set_item("distance_units", out.distance_units.as_str())?;
-    result.set_item("quadrature_panels", out.quadrature_panels)?;
-    result.set_item("quadrature_nodes", out.quadrature_nodes)?;
-    result.set_item(
-        "basis_metadata",
-        basis_metadata_dict(py, &out.basis_metadata)?,
-    )?;
-    result.set_item(
-        "draw_provenance",
-        draw_provenance_dict(py, &out.draw_provenance)?,
-    )?;
-    result.set_item("bypass_reason", out.bypass_reason.as_str())?;
-    result.set_item("advisory_flags", out.advisory_flags.0)?;
-    result.set_item("advisories", out.advisory_flags.labels())?;
-    Ok(result)
+    py_dict!(py;
+        "h0_norm" => out.h0_norm,
+        "h0_phys" => out.h0_phys,
+        "t0" => out.t0,
+        "has_count" => out.has_count,
+        "exceedance_count" => out.exceedance_count,
+        "b_draws" => out.b_draws,
+        "pvalue" => out.pvalue,
+        "accepted" => out.accepted,
+        "level" => out.level,
+        "diameter" => out.diameter,
+        "distance_units" => out.distance_units.as_str(),
+        "quadrature_panels" => out.quadrature_panels,
+        "quadrature_nodes" => out.quadrature_nodes,
+        "basis_metadata" => basis_metadata_dict(py, &out.basis_metadata)?,
+        "draw_provenance" => draw_provenance_dict(py, &out.draw_provenance)?,
+        "bypass_reason" => out.bypass_reason.as_str(),
+        "advisory_flags" => out.advisory_flags.0,
+        "advisories" => out.advisory_flags.labels(),
+    )
 }
 
 enum PySpurDraws {
@@ -916,6 +886,7 @@ impl PySpurDraws {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_py_spur_draws<'py>(
     require_fn: &Bound<'py, PyAny>,
     kwargs: &Bound<'py, PyDict>,
@@ -938,7 +909,7 @@ fn resolve_py_spur_draws<'py>(
                 PyValueError::new_err("Supply a uint32 seed or explicit draws and tuning_draws")
             })?;
             let b_inf = nrep.unwrap_or(100_000);
-            let b_tune = nrep_tune.unwrap_or(b_inf);
+            let b_tune = nrep_tune.unwrap_or(100_000);
             Ok(PySpurDraws::Seeded {
                 seed,
                 b_inf,
@@ -946,7 +917,8 @@ fn resolve_py_spur_draws<'py>(
             })
         }
         (Some(d_obj), Some(t_obj)) => {
-            let (inf, d_rows, b_inf) = extract_2d_row_major_f64(require_fn, kwargs, d_obj, "draws")?;
+            let (inf, d_rows, b_inf) =
+                extract_2d_row_major_f64(require_fn, kwargs, d_obj, "draws")?;
             if d_rows != q {
                 return Err(PyValueError::new_err(format!(
                     "draws shape ({d_rows}, {b_inf}) does not match expected ({q}, nrep)"
@@ -991,10 +963,7 @@ enum PyHalfLifeDraws {
 impl PyHalfLifeDraws {
     fn as_core(&self) -> HalfLifeDraws<'_> {
         match self {
-            Self::Seeded { seed, b } => HalfLifeDraws::Seeded {
-                seed: *seed,
-                b: *b,
-            },
+            Self::Seeded { seed, b } => HalfLifeDraws::Seeded { seed: *seed, b: *b },
             Self::Supplied { emat, b } => HalfLifeDraws::Supplied { emat, b: *b },
         }
     }
@@ -1010,9 +979,8 @@ fn resolve_py_halflife_draws<'py>(
 ) -> PyResult<PyHalfLifeDraws> {
     match draws {
         None => {
-            let seed = seed.ok_or_else(|| {
-                PyValueError::new_err("Supply a uint32 seed or explicit draws")
-            })?;
+            let seed = seed
+                .ok_or_else(|| PyValueError::new_err("Supply a uint32 seed or explicit draws"))?;
             Ok(PyHalfLifeDraws::Seeded {
                 seed,
                 b: nrep.unwrap_or(100_000),
@@ -1070,11 +1038,7 @@ fn run_spur_test_impl<'py>(
     let (x_vec, k_x) = match x_in {
         Some(x_obj) => {
             let (xv, xr, xc) = extract_2d_row_major_f64(&require_fn, &kwargs, x_obj, "x_in")?;
-            if xr != n {
-                return Err(PyValueError::new_err(format!(
-                    "x_in rows {xr} does not match coords rows {n}"
-                )));
-            }
+            check_rows(xr, n, "x_in rows")?;
             (Some(xv), xc)
         }
         None => (None, 0),
@@ -1082,7 +1046,7 @@ fn run_spur_test_impl<'py>(
 
     if is_i0 {
         let output = allow_threads_checked(py, || {
-            let req = SpurV06Request {
+            let req = SpurRequest {
                 coords: &coords_vec,
                 n,
                 d,
@@ -1096,16 +1060,16 @@ fn run_spur_test_impl<'py>(
                 nthreads: nthreads_usize,
             };
             if req.x_in.is_some() {
-                run_spur_i0_resid_v06(&req)
+                spatial_core::run_spur_i0_resid(&req)
             } else {
-                run_spur_i0_v06(&req)
+                spatial_core::run_spur_i0(&req)
             }
         })?
         .map_err(map_core_err)?;
         build_spur_i0_dict(py, output, n_y)
     } else {
         let output = allow_threads_checked(py, || {
-            let req = SpurV06Request {
+            let req = SpurRequest {
                 coords: &coords_vec,
                 n,
                 d,
@@ -1119,9 +1083,9 @@ fn run_spur_test_impl<'py>(
                 nthreads: nthreads_usize,
             };
             if req.x_in.is_some() {
-                run_spur_i1_resid_v06(&req)
+                spatial_core::run_spur_i1_resid(&req)
             } else {
-                run_spur_i1_v06(&req)
+                spatial_core::run_spur_i1(&req)
             }
         })?
         .map_err(map_core_err)?;
@@ -1129,138 +1093,112 @@ fn run_spur_test_impl<'py>(
     }
 }
 
-#[pyfunction]
-#[pyo3(signature = (coords, y, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
-#[allow(clippy::too_many_arguments)]
-fn run_spur_i0<'py>(
-    py: Python<'py>,
-    coords: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
-    #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
-    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
-    draws: Option<Bound<'py, PyAny>>,
-    tuning_draws: Option<Bound<'py, PyAny>>,
-    latlong: bool,
-    nthreads: Option<Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    run_spur_test_impl(
-        py,
-        coords,
-        y,
-        q,
-        nrep,
-        nrep_tune,
-        seed,
-        draws.as_ref(),
-        tuning_draws.as_ref(),
-        latlong,
-        nthreads,
-        None,
-        true,
-    )
+macro_rules! py_spur_test_fn {
+    ($fn_name:ident, no_x, $is_i0:expr) => {
+        #[pyfunction]
+        #[pyo3(signature = (coords, y, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
+        #[allow(clippy::too_many_arguments)]
+        fn $fn_name<'py>(
+            py: Python<'py>,
+            coords: &Bound<'py, PyAny>,
+            y: &Bound<'py, PyAny>,
+            #[pyo3(from_py_with = "extract_integer")] q: usize,
+            #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
+            #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
+            #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+            draws: Option<Bound<'py, PyAny>>,
+            tuning_draws: Option<Bound<'py, PyAny>>,
+            latlong: bool,
+            nthreads: Option<Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            run_spur_test_impl(
+                py,
+                coords,
+                y,
+                q,
+                nrep,
+                nrep_tune,
+                seed,
+                draws.as_ref(),
+                tuning_draws.as_ref(),
+                latlong,
+                nthreads,
+                None,
+                $is_i0,
+            )
+        }
+    };
+    ($fn_name:ident, with_x, $is_i0:expr) => {
+        #[pyfunction]
+        #[pyo3(signature = (coords, y, x_in, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
+        #[allow(clippy::too_many_arguments)]
+        fn $fn_name<'py>(
+            py: Python<'py>,
+            coords: &Bound<'py, PyAny>,
+            y: &Bound<'py, PyAny>,
+            x_in: &Bound<'py, PyAny>,
+            #[pyo3(from_py_with = "extract_integer")] q: usize,
+            #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
+            #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
+            #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+            draws: Option<Bound<'py, PyAny>>,
+            tuning_draws: Option<Bound<'py, PyAny>>,
+            latlong: bool,
+            nthreads: Option<Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            run_spur_test_impl(
+                py,
+                coords,
+                y,
+                q,
+                nrep,
+                nrep_tune,
+                seed,
+                draws.as_ref(),
+                tuning_draws.as_ref(),
+                latlong,
+                nthreads,
+                Some(x_in),
+                $is_i0,
+            )
+        }
+    };
 }
 
-#[pyfunction]
-#[pyo3(signature = (coords, y, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
-#[allow(clippy::too_many_arguments)]
-fn run_spur_i1<'py>(
-    py: Python<'py>,
-    coords: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
-    #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
-    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
-    draws: Option<Bound<'py, PyAny>>,
-    tuning_draws: Option<Bound<'py, PyAny>>,
-    latlong: bool,
-    nthreads: Option<Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    run_spur_test_impl(
-        py,
-        coords,
-        y,
-        q,
-        nrep,
-        nrep_tune,
-        seed,
-        draws.as_ref(),
-        tuning_draws.as_ref(),
-        latlong,
-        nthreads,
-        None,
-        false,
-    )
-}
+py_spur_test_fn!(run_spur_i0, no_x, true);
+py_spur_test_fn!(run_spur_i1, no_x, false);
+py_spur_test_fn!(run_spur_i0_resid, with_x, true);
+py_spur_test_fn!(run_spur_i1_resid, with_x, false);
 
-#[pyfunction]
-#[pyo3(signature = (coords, y, x_in, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
-#[allow(clippy::too_many_arguments)]
-fn run_spur_i0_resid<'py>(
-    py: Python<'py>,
-    coords: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    x_in: &Bound<'py, PyAny>,
-    #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
-    #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
-    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
-    draws: Option<Bound<'py, PyAny>>,
-    tuning_draws: Option<Bound<'py, PyAny>>,
-    latlong: bool,
-    nthreads: Option<Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    run_spur_test_impl(
-        py,
-        coords,
-        y,
-        q,
-        nrep,
-        nrep_tune,
-        seed,
-        draws.as_ref(),
-        tuning_draws.as_ref(),
-        latlong,
-        nthreads,
-        Some(x_in),
-        true,
-    )
-}
+type HlParsedInputs = (
+    Vec<f64>,
+    usize,
+    usize,
+    Metric,
+    Vec<f64>,
+    PyHalfLifeDraws,
+    Option<usize>,
+);
 
-#[pyfunction]
-#[pyo3(signature = (coords, y, x_in, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
 #[allow(clippy::too_many_arguments)]
-fn run_spur_i1_resid<'py>(
+fn parse_hl_inputs<'py>(
     py: Python<'py>,
     coords: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
-    x_in: &Bound<'py, PyAny>,
-    #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
-    #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
-    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+    q: usize,
+    nrep: Option<usize>,
+    seed: Option<u32>,
     draws: Option<Bound<'py, PyAny>>,
-    tuning_draws: Option<Bound<'py, PyAny>>,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    run_spur_test_impl(
-        py,
-        coords,
-        y,
-        q,
-        nrep,
-        nrep_tune,
-        seed,
-        draws.as_ref(),
-        tuning_draws.as_ref(),
-        latlong,
-        nthreads,
-        Some(x_in),
-        false,
-    )
+) -> PyResult<HlParsedInputs> {
+    let nthreads_usize = parse_nthreads(nthreads)?;
+    let (require_fn, kwargs) = make_float64_kwargs(py)?;
+    let (coords_vec, n, d, metric) = parse_coords(&require_fn, &kwargs, coords, latlong)?;
+    let y_vec = extract_1d_f64(&require_fn, &kwargs, y, "y")?;
+    check_rows(y_vec.len(), n, "y length")?;
+    let py_draws = resolve_py_halflife_draws(&require_fn, &kwargs, q, nrep, seed, draws.as_ref())?;
+    Ok((coords_vec, n, d, metric, y_vec, py_draws, nthreads_usize))
 }
 
 #[pyfunction]
@@ -1278,20 +1216,10 @@ fn run_spur_halflife<'py>(
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let nthreads_usize = parse_nthreads(nthreads)?;
-    let (require_fn, kwargs) = make_float64_kwargs(py)?;
-    let (coords_vec, n, d, metric) = parse_coords(&require_fn, &kwargs, coords, latlong)?;
-    let y_vec = extract_1d_f64(&require_fn, &kwargs, y, "y")?;
-    if y_vec.len() != n {
-        return Err(PyValueError::new_err(format!(
-            "y length {} does not match coords rows {n}",
-            y_vec.len()
-        )));
-    }
-    let py_draws =
-        resolve_py_halflife_draws(&require_fn, &kwargs, q, nrep, seed, draws.as_ref())?;
+    let (coords_vec, n, d, metric, y_vec, py_draws, nthreads_usize) =
+        parse_hl_inputs(py, coords, y, q, nrep, seed, draws, latlong, nthreads)?;
     let output = allow_threads_checked(py, || {
-        run_spur_halflife_v06(&SpurHalfLifeV06Request {
+        spatial_core::run_spur_halflife(&SpurHalfLifeRequest {
             coords: &coords_vec,
             n,
             d,
@@ -1324,20 +1252,10 @@ fn run_spur_halflife_point<'py>(
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let nthreads_usize = parse_nthreads(nthreads)?;
-    let (require_fn, kwargs) = make_float64_kwargs(py)?;
-    let (coords_vec, n, d, metric) = parse_coords(&require_fn, &kwargs, coords, latlong)?;
-    let y_vec = extract_1d_f64(&require_fn, &kwargs, y, "y")?;
-    if y_vec.len() != n {
-        return Err(PyValueError::new_err(format!(
-            "y length {} does not match coords rows {n}",
-            y_vec.len()
-        )));
-    }
-    let py_draws =
-        resolve_py_halflife_draws(&require_fn, &kwargs, q, nrep, seed, draws.as_ref())?;
+    let (coords_vec, n, d, metric, y_vec, py_draws, nthreads_usize) =
+        parse_hl_inputs(py, coords, y, q, nrep, seed, draws, latlong, nthreads)?;
     let output = allow_threads_checked(py, || {
-        run_spur_halflife_point_in_units(
+        spatial_core::run_spur_halflife_point_in_units(
             &SpurHalfLifePointRequest {
                 coords: &coords_vec,
                 n,
@@ -1429,7 +1347,7 @@ fn run_spur_transform<'py>(
     let (y_vec, n_y, y_was_1d) = extract_y_matrix_f64(&require_fn, &kwargs, y, n, "y")?;
 
     let output = allow_threads_checked(py, || {
-        run_spur_transform_detailed(&SpurTransformRequest {
+        spatial_core::run_spur_transform_detailed(&SpurTransformRequest {
             coords: coords_opt.as_deref(),
             n,
             d,
@@ -1443,15 +1361,17 @@ fn run_spur_transform<'py>(
     })?
     .map_err(map_core_err)?;
 
-    let result = PyDict::new_bound(py);
-    if y_was_1d {
-        result.set_item("transformed", vec_to_pyarray1(py, output.values))?;
+    let transformed = if y_was_1d {
+        vec_to_pyarray1(py, output.values).into_any()
     } else {
-        result.set_item("transformed", vec_to_pyarray2(py, output.values, n, n_y)?)?;
-    }
-    result.set_item("whitening_rank", output.whitening_rank)?;
-    result.set_item("isolated_rows", output.isolated_rows)?;
-    Ok(result)
+        vec_to_pyarray2(py, output.values, n, n_y)?.into_any()
+    };
+    py_dict!(py;
+        "transformed" => transformed,
+        "whitening_rank" => output.whitening_rank,
+        "isolated_rows" => output.isolated_rows,
+        "distance_units" => if latlong { DistanceUnits::Meters } else { DistanceUnits::InputUnits }.as_str(),
+    )
 }
 
 #[pyfunction]
@@ -1489,18 +1409,9 @@ fn run_spur_pipeline<'py>(
     let (require_fn, kwargs) = make_float64_kwargs(py)?;
     let (coords_vec, n, d, metric) = parse_coords(&require_fn, &kwargs, coords, latlong)?;
     let y_vec = extract_1d_f64(&require_fn, &kwargs, y, "y")?;
-    if y_vec.len() != n {
-        return Err(PyValueError::new_err(format!(
-            "y length {} does not match coords rows {n}",
-            y_vec.len()
-        )));
-    }
+    check_rows(y_vec.len(), n, "y length")?;
     let (x_vec, xr, k_x) = extract_2d_row_major_f64(&require_fn, &kwargs, x_in, "x_in")?;
-    if xr != n {
-        return Err(PyValueError::new_err(format!(
-            "x_in rows {xr} does not match coords rows {n}"
-        )));
-    }
+    check_rows(xr, n, "x_in rows")?;
     let py_draws = resolve_py_spur_draws(
         &require_fn,
         &kwargs,
@@ -1513,14 +1424,10 @@ fn run_spur_pipeline<'py>(
     )?;
     let (tr_vec, tr_rows, n_tr) =
         extract_2d_row_major_f64(&require_fn, &kwargs, transform_vars, "transform_vars")?;
-    if tr_rows != n {
-        return Err(PyValueError::new_err(format!(
-            "transform_vars rows {tr_rows} does not match coords rows {n}"
-        )));
-    }
+    check_rows(tr_rows, n, "transform_vars rows")?;
 
     let output = allow_threads_checked(py, || {
-        run_spur_pipeline_v06(&SpurPipelineV06Request {
+        spatial_core::run_spur_pipeline(&SpurPipelineRequest {
             coords: &coords_vec,
             n,
             d,
@@ -1537,35 +1444,32 @@ fn run_spur_pipeline<'py>(
     })?
     .map_err(map_core_err)?;
 
-    let result = PyDict::new_bound(py);
-    result.set_item("i0", build_spur_i0_dict(py, output.i0, 1)?)?;
-    result.set_item("i1", build_spur_i1_dict(py, output.i1)?)?;
-    result.set_item("i0resid", build_spur_i0_dict(py, output.i0resid, 1)?)?;
-    result.set_item("i1resid", build_spur_i1_dict(py, output.i1resid)?)?;
-    result.set_item(
-        "transformed_vars",
-        vec_to_pyarray2(py, output.transformed_vars, n, n_tr)?,
-    )?;
-    result.set_item("whitening_rank", output.whitening_rank)?;
-    Ok(result)
+    py_dict!(py;
+        "i0" => build_spur_i0_dict(py, output.i0, 1)?,
+        "i1" => build_spur_i1_dict(py, output.i1)?,
+        "i0resid" => build_spur_i0_dict(py, output.i0resid, 1)?,
+        "i1resid" => build_spur_i1_dict(py, output.i1resid)?,
+        "transformed_vars" => vec_to_pyarray2(py, output.transformed_vars, n, n_tr)?,
+        "whitening_rank" => output.whitening_rank,
+    )
 }
 
 #[pyfunction]
 fn build_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-    let info = PyDict::new_bound(py);
-    info.set_item("version", spatial_core::VERSION)?;
-    info.set_item("package_version", env!("CARGO_PKG_VERSION"))?;
-    info.set_item("spec_version", spatial_core::SPEC_VERSION)?;
-    info.set_item("profile_id", spatial_core::PROFILE_ID)?;
-    info.set_item("rng_id", spatial_core::RNG_ID)?;
-    info.set_item("precision", "f64")?;
-    info.set_item("earth_circumference_m", spatial_core::EARTH_CIRCUMFERENCE_M)?;
-    info.set_item("os", std::env::consts::OS)?;
-    info.set_item("arch", std::env::consts::ARCH)?;
-    info.set_item("linalg_provider", spatial_core::linalg_provider())?;
-    info.set_item("api_version", spatial_core::SCPC_API_VERSION)?;
-    info.set_item("spur_api_version", spatial_core::SPUR_API_VERSION)?;
-    Ok(info)
+    py_dict!(py;
+        "version" => spatial_core::VERSION,
+        "package_version" => env!("CARGO_PKG_VERSION"),
+        "spec_version" => spatial_core::SPEC_VERSION,
+        "profile_id" => spatial_core::PROFILE_ID,
+        "rng_id" => spatial_core::RNG_ID,
+        "precision" => "f64",
+        "earth_circumference_m" => spatial_core::EARTH_CIRCUMFERENCE_M,
+        "os" => std::env::consts::OS,
+        "arch" => std::env::consts::ARCH,
+        "linalg_provider" => spatial_core::linalg_provider(),
+        "api_version" => spatial_core::SCPC_API_VERSION,
+        "spur_api_version" => spatial_core::SPUR_API_VERSION,
+    )
 }
 
 #[pymodule]

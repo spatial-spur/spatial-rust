@@ -37,7 +37,7 @@
       x != trunc(x) || x < min || x > max) {
     stop(name, " must be an integer in the supported range", call. = FALSE)
   }
-  x
+  as.integer(x)
 }
 
 .uint32_option <- function(x, name) {

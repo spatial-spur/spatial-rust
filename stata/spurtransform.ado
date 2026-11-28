@@ -57,6 +57,12 @@ program spurtransform, rclass sortpreserve
             }
         }
         else {
+            capture unab coord_vars : s_*
+            if !_rc {
+                foreach cv of local coord_vars {
+                    quietly replace `touse' = 0 if missing(`cv')
+                }
+            }
             _spatial_spur coords, sample(`touse') `latlong'
             local coords `r(coords)'
             local d = r(d)
@@ -84,6 +90,12 @@ program spurtransform, rclass sortpreserve
                 }
             }
             else {
+                capture unab coord_vars : s_*
+                if !_rc {
+                    foreach cv of local coord_vars {
+                        quietly replace `touse' = 0 if missing(`cv')
+                    }
+                }
                 _spatial_spur coords, sample(`touse') `latlong'
                 local coords `r(coords)'
                 local d = r(d)
@@ -93,6 +105,7 @@ program spurtransform, rclass sortpreserve
                 command(`"spur_transform `d' `transformation' `ll' "`radius'" `cluster' 1 "`nthreads'""')
         }
     }
+    local native_dist_units "`r(dist_units)'"
     _spatial_spur commit, outputs("`outputs'") source("`source'") `replace'
     if !missing(scalar(_native_tr_rank)) return scalar whitening_rank = scalar(_native_tr_rank)
     return scalar isolated_count = scalar(_native_tr_iso_cnt)
@@ -102,7 +115,7 @@ program spurtransform, rclass sortpreserve
     }
     return local outputs "`outputs'"
     return local transformation "`transformation'"
-    return local distance_units = cond(`ll', "meters", "coordinate units")
+    return local distance_units = cond(`"`native_dist_units'"' != "", `"`native_dist_units'"', cond(`ll', "meters", "input_units"))
     return local backend "rust"
     return local specification "`specification'"
     return local profile_id "`profile_id'"

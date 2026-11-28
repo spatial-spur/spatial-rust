@@ -6,7 +6,7 @@ use super::halflife::{
 use super::*;
 use crate::contract::accept_halflife_level;
 use crate::distance::distance_matrix;
-use crate::ErrorKind;
+use crate::{ErrorKind, HalfLifeDraws};
 
 fn load_bench_200_spur() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let text = std::fs::read_to_string(concat!(
@@ -251,8 +251,7 @@ fn spur_decay_brackets_large_roots_and_checks_the_colocation_floor() {
                 < 1e-12
         );
     }
-    let colocated =
-        SpurGeometry::from_coords(&[0.0, 0.0, 1.0], 3, 1, Metric::Euclidean).unwrap();
+    let colocated = SpurGeometry::from_coords(&[0.0, 0.0, 1.0], 3, 1, Metric::Euclidean).unwrap();
     let err = crate::calibration::calibrate_geometry(&colocated.inner, 1.0 / 3.0).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::CalibrationFailed);
     assert!(crate::calibration::calibrate_geometry(&colocated.inner, 0.5).is_ok());
@@ -315,9 +314,8 @@ fn spur_cbar_and_diagnostics_are_deterministic_and_thread_invariant() {
         y: &y,
         x_in: &x_in,
         k_x: 3,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
-        nrep,
         transform_vars: &x_in,
         n_transform_vars: 3,
         nthreads: Some(1),
@@ -331,15 +329,14 @@ fn spur_cbar_and_diagnostics_are_deterministic_and_thread_invariant() {
         y: &y,
         x_in: &x_in,
         k_x: 3,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
-        nrep,
         transform_vars: &x_in,
         n_transform_vars: 3,
         nthreads: Some(4),
     })
     .unwrap();
-    let i0_ind = run_spur_i0(&SpurTestRequest {
+    let i0_ind = run_spur_i0(&SpurRequest {
         coords: &coords,
         n,
         d: 2,
@@ -348,13 +345,12 @@ fn spur_cbar_and_diagnostics_are_deterministic_and_thread_invariant() {
         n_y: 1,
         x_in: None,
         k_x: 0,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
-        nrep,
         nthreads: Some(2),
     })
     .unwrap();
-    let i0r_ind = run_spur_i0_resid(&SpurTestRequest {
+    let i0r_ind = run_spur_i0_resid(&SpurRequest {
         coords: &coords,
         n,
         d: 2,
@@ -363,9 +359,8 @@ fn spur_cbar_and_diagnostics_are_deterministic_and_thread_invariant() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x: 3,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
-        nrep,
         nthreads: Some(2),
     })
     .unwrap();
@@ -429,9 +424,11 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
-        emat: &emat,
+        draws: HalfLifeDraws::Supplied {
+            emat: &emat,
+            b: nrep,
+        },
         q,
-        nrep,
         level: 0.95,
         nthreads: Some(1),
     })
@@ -442,9 +439,11 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
-        emat: &emat,
+        draws: HalfLifeDraws::Supplied {
+            emat: &emat,
+            b: nrep,
+        },
         q,
-        nrep,
         level: 0.95,
         nthreads: Some(2),
     })
@@ -466,9 +465,11 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y_aff,
-        emat: &emat,
+        draws: HalfLifeDraws::Supplied {
+            emat: &emat,
+            b: nrep,
+        },
         q,
-        nrep,
         level: 0.95,
         nthreads: Some(2),
     })
@@ -501,7 +502,7 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
     let pairs = basis::dense_eigenpairs(&mut sigma, 5, 5).unwrap();
     let mut h = [0.0; 25];
     let mut rank = 0;
-    for (vector, &val) in pairs.vectors.chunks_exact(5).zip(&pairs.values) {
+    for (vector, &val) in pairs.vectors.as_chunks::<5>().0.iter().zip(&pairs.values) {
         if val > 1e-10 {
             rank += 1;
             for i in 0..5 {
@@ -518,11 +519,19 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
     for (&actual, expected) in lbm.iter().zip(expected) {
         assert!((actual - expected).abs() < 1e-12);
     }
-    for row in lbm.chunks_exact(2) {
+    for row in lbm.as_chunks::<2>().0 {
         assert!(row[1].abs() < 1e-12);
     }
     assert!((lbm[0] - lbm[2]).abs() < 1e-12);
-    assert!(lbm.chunks_exact(2).map(|r| r[0]).sum::<f64>().abs() < 1e-12);
+    assert!(
+        lbm.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|r| r[0])
+            .sum::<f64>()
+            .abs()
+            < 1e-12
+    );
 
     let iso = run_spur_transform(&SpurTransformRequest {
         kind: SpurTransformKind::Iso { radius: 0.5 },
@@ -556,7 +565,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
     // Finding 3a: q > n - k_x is rejected cleanly (q=10, 11 for n=12, k_x=3 -> dof=9).
     for q_bad in [n - k_x + 1, n - 1] {
         let emat_bad = make_deterministic_emat(2 * q_bad, 50);
-        let err0 = run_spur_i0_resid(&SpurTestRequest {
+        let err0 = run_spur_i0_resid(&SpurRequest {
             coords: &coords,
             n,
             d: 2,
@@ -565,14 +574,16 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
             n_y: 1,
             x_in: Some(&x_in),
             k_x,
-            emat: &emat_bad,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &emat_bad,
+                nrep: 50,
+            },
             q: q_bad,
-            nrep: 50,
             nthreads: Some(1),
         })
         .unwrap_err();
         assert_eq!(err0.kind(), ErrorKind::InvalidInput);
-        let err1 = run_spur_i1_resid(&SpurTestRequest {
+        let err1 = run_spur_i1_resid(&SpurRequest {
             coords: &coords,
             n,
             d: 2,
@@ -581,9 +592,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
             n_y: 1,
             x_in: Some(&x_in),
             k_x,
-            emat: &emat_bad,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &emat_bad,
+                nrep: 50,
+            },
             q: q_bad,
-            nrep: 50,
             nthreads: Some(1),
         })
         .unwrap_err();
@@ -593,7 +606,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
     // Legal boundary q == n - k_x succeeds cleanly.
     let q_legal = n - k_x;
     let emat_legal = make_deterministic_emat(2 * q_legal, 60);
-    let ok_res = run_spur_i0_resid(&SpurTestRequest {
+    let ok_res = run_spur_i0_resid(&SpurRequest {
         coords: &coords,
         n,
         d: 2,
@@ -602,9 +615,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x,
-        emat: &emat_legal,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &emat_legal,
+            nrep: 60,
+        },
         q: q_legal,
-        nrep: 60,
         nthreads: Some(1),
     })
     .unwrap();
@@ -617,7 +632,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         coords_col.extend_from_slice(&[site, (site * 1.3).sin()]);
     }
     let emat_rank = make_deterministic_emat(2 * 7, 40);
-    let err_rank = run_spur_i0_resid(&SpurTestRequest {
+    let err_rank = run_spur_i0_resid(&SpurRequest {
         coords: &coords_col,
         n,
         d: 2,
@@ -626,9 +641,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x,
-        emat: &emat_rank,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &emat_rank,
+            nrep: 40,
+        },
         q: 7,
-        nrep: 40,
         nthreads: Some(1),
     })
     .unwrap_err();
@@ -642,15 +659,17 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
-        emat: &emat_1,
+        draws: HalfLifeDraws::Supplied {
+            emat: &emat_1,
+            b: 50,
+        },
         q: 1,
-        nrep: 50,
         level: 0.95,
         nthreads: Some(1),
     })
     .unwrap_err();
     assert_eq!(err_q1.kind(), ErrorKind::InvalidInput);
-    let q1_test = SpurTestRequest {
+    let q1_test = SpurRequest {
         coords: &coords,
         n,
         d: 2,
@@ -659,9 +678,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x,
-        emat: &emat_1,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &emat_1,
+            nrep: 50,
+        },
         q: 1,
-        nrep: 50,
         nthreads: Some(1),
     };
     assert_eq!(
@@ -691,9 +712,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         d: 2,
         metric: Metric::Euclidean,
         y: &[0.0, 1.0, -0.5],
-        emat: &emat_2,
+        draws: HalfLifeDraws::Supplied {
+            emat: &emat_2,
+            b: 50,
+        },
         q: 2,
-        nrep: 50,
         level: 0.95,
         nthreads: Some(1),
     })
@@ -708,7 +731,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
     let equilateral_y = [0.0, 1.0, -0.5];
     let intercept = [1.0, 1.0, 1.0];
     let diagnostic_draws = make_deterministic_emat(4, 50);
-    let equilateral_test = SpurTestRequest {
+    let equilateral_test = SpurRequest {
         coords: &equilateral,
         n: 3,
         d: 2,
@@ -717,9 +740,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         n_y: 1,
         x_in: Some(&intercept),
         k_x: 1,
-        emat: &diagnostic_draws,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &diagnostic_draws,
+            nrep: 50,
+        },
         q: 2,
-        nrep: 50,
         nthreads: Some(1),
     };
     for out_i0 in [
@@ -751,9 +776,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         d: 2,
         metric: Metric::Euclidean,
         y: &const_y,
-        emat: &emat_2,
+        draws: HalfLifeDraws::Supplied {
+            emat: &emat_2,
+            b: 50,
+        },
         q: 2,
-        nrep: 50,
         level: 0.95,
         nthreads: Some(1),
     })
@@ -769,9 +796,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y_3,
-        emat: &emat_2,
+        draws: HalfLifeDraws::Supplied {
+            emat: &emat_2,
+            b: 50,
+        },
         q: 2,
-        nrep: 50,
         level: 0.95,
         nthreads: Some(1),
     })
@@ -795,7 +824,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
     }
     let emat_s = make_deterministic_emat(2 * 8, 200);
     let run_scaled = |xm: &[f64]| {
-        run_spur_i0_resid(&SpurTestRequest {
+        run_spur_i0_resid(&SpurRequest {
             coords: coords_sub,
             n: n200,
             d: 2,
@@ -804,9 +833,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
             n_y: 1,
             x_in: Some(xm),
             k_x: 2,
-            emat: &emat_s,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &emat_s,
+                nrep: 200,
+            },
             q: 8,
-            nrep: 200,
             nthreads: Some(1),
         })
         .unwrap()
@@ -857,8 +888,8 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
     // 1. projected_omega_grid parity for n < 256 and n > 256 (serial & parallel)
     let (_, _, coords_200) = load_bench_200_spur();
     let geom_200 = SpurGeometry::from_coords(&coords_200, 200, 2, Metric::Euclidean).unwrap();
-    let (basis_200, _, _, mr_200, _) =
-        prepare_lbm_basis(&geom_200.sigma_lbm_dm().unwrap(), &geom_200, 8).unwrap();
+    let lbm_200 = prepare_lbm_basis(&geom_200.sigma_lbm_dm().unwrap(), &geom_200, 8).unwrap();
+    let mr_200 = lbm_200.mr;
     let c_vals = [0.25, 1.5, 8.0, 42.0, 120.0];
     let grid_serial = run_with_threads(Some(1), || {
         geom_200.projected_omega_grid(&c_vals, &mr_200, 8).unwrap()
@@ -879,7 +910,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
             assert_eq!(grid_serial[idx][k].to_bits(), grid_par[idx][k].to_bits());
         }
     }
-    let _ = basis_200;
+    let _ = lbm_200.basis_r;
 
     let n_big = 513usize;
     let coords_big: Vec<f64> = (0..n_big)
@@ -889,8 +920,8 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         })
         .collect();
     let geom_big = SpurGeometry::from_coords(&coords_big, n_big, 2, Metric::Euclidean).unwrap();
-    let (_, _, _, mr_big, _) =
-        prepare_lbm_basis(&geom_big.sigma_lbm_dm().unwrap(), &geom_big, 6).unwrap();
+    let lbm_big = prepare_lbm_basis(&geom_big.sigma_lbm_dm().unwrap(), &geom_big, 6).unwrap();
+    let mr_big = lbm_big.mr;
     let big_serial = run_with_threads(Some(1), || {
         geom_big.projected_omega_grid(&c_vals, &mr_big, 6).unwrap()
     })
@@ -929,9 +960,11 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
             d: 2,
             metric: Metric::Euclidean,
             y: &y_hl,
-            emat: &emat_hl,
+            draws: HalfLifeDraws::Supplied {
+                emat: &emat_hl,
+                b: nrep_hl,
+            },
             q: q_hl,
-            nrep: nrep_hl,
             level: 0.80,
             nthreads: Some(1),
         })
@@ -964,8 +997,8 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
             }
             let mut xc_obs = vec![0.0_f64; q_hl];
             linalg::multiply(&ho.sym_inv_sqrt, &p_vec, &mut xc_obs, q_hl, q_hl, 1, false);
-            let log_ho_obs = ho.log_inv_sqrt_det
-                - 0.5 * q_f * xc_obs.iter().map(|v| v * v).sum::<f64>().ln();
+            let log_ho_obs =
+                ho.log_inv_sqrt_det - 0.5 * q_f * xc_obs.iter().map(|v| v * v).sum::<f64>().ln();
             let lr_obs: f64 = ha_f
                 .iter()
                 .zip(&masses)
@@ -984,8 +1017,8 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
                 linalg::multiply(&ho.sym_sqrt, &e_col, &mut x, q_hl, q_hl, 1, false);
                 let mut z0 = vec![0.0_f64; q_hl];
                 linalg::multiply(&ho.sym_inv_sqrt, &x, &mut z0, q_hl, q_hl, 1, false);
-                let log_ho = ho.log_inv_sqrt_det
-                    - 0.5 * q_f * z0.iter().map(|v| v * v).sum::<f64>().ln();
+                let log_ho =
+                    ho.log_inv_sqrt_det - 0.5 * q_f * z0.iter().map(|v| v * v).sum::<f64>().ln();
                 let avg: f64 = ha_f
                     .iter()
                     .zip(&masses)
@@ -1019,9 +1052,11 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y_hl,
-        emat: &emat_tiny,
+        draws: HalfLifeDraws::Supplied {
+            emat: &emat_tiny,
+            b: 100,
+        },
         q: 6,
-        nrep: 100,
         level: 0.95,
         nthreads: Some(1),
     })
@@ -1032,9 +1067,11 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y_hl,
-        emat: &emat_tiny,
+        draws: HalfLifeDraws::Supplied {
+            emat: &emat_tiny,
+            b: 100,
+        },
         q: 6,
-        nrep: 100,
         level: 0.95,
         nthreads: Some(1),
     })
@@ -1092,7 +1129,9 @@ fn residual_design_constant_span_enforces_projector_accuracy_bound() {
         })
         .collect();
     assert_eq!(
-        prepare_resid_design(&x_bad, n, 2, 6).err().map(|e| e.kind()),
+        prepare_resid_design(&x_bad, n, 2, 6)
+            .err()
+            .map(|e| e.kind()),
         Some(ErrorKind::InvalidInput)
     );
 }
@@ -1115,7 +1154,7 @@ fn residual_tests_require_constant_span_and_are_invariant_to_x_beta_shifts() {
         .map(|k| (((k * 31 + 7) % 97) as f64 - 48.0) / 25.0)
         .collect();
 
-    let req = SpurTestRequest {
+    let req = SpurRequest {
         coords: &coords,
         n,
         d: 2,
@@ -1124,9 +1163,8 @@ fn residual_tests_require_constant_span_and_are_invariant_to_x_beta_shifts() {
         n_y: 1,
         x_in: Some(&x),
         k_x: 1,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
-        nrep,
         nthreads: Some(1),
     };
     for err in [
@@ -1140,9 +1178,8 @@ fn residual_tests_require_constant_span_and_are_invariant_to_x_beta_shifts() {
             y: &eps,
             x_in: &x,
             k_x: 1,
-            emat: &emat,
+            draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
             q,
-            nrep,
             transform_vars: &x,
             n_transform_vars: 1,
             nthreads: Some(1),
@@ -1156,13 +1193,13 @@ fn residual_tests_require_constant_span_and_are_invariant_to_x_beta_shifts() {
         );
     }
 
-    let req = SpurTestRequest {
+    let req = SpurRequest {
         x_in: Some(&x_in),
         k_x: 2,
         ..req
     };
     let base_i0 = run_spur_i0_resid(&req).unwrap();
-    let shift_i0 = run_spur_i0_resid(&SpurTestRequest {
+    let shift_i0 = run_spur_i0_resid(&SpurRequest {
         y: &shifted_y,
         ..req
     })
@@ -1176,7 +1213,7 @@ fn residual_tests_require_constant_span_and_are_invariant_to_x_beta_shifts() {
     assert!((base_i0.pvalue[0] - shift_i0.pvalue[0]).abs() < 1e-12);
 
     let base_i1 = run_spur_i1_resid(&req).unwrap();
-    let shift_i1 = run_spur_i1_resid(&SpurTestRequest {
+    let shift_i1 = run_spur_i1_resid(&SpurRequest {
         y: &shifted_y,
         ..req
     })
@@ -1190,14 +1227,14 @@ fn residual_tests_require_constant_span_and_are_invariant_to_x_beta_shifts() {
     assert!((base_i1.pvalue[0] - shift_i1.pvalue[0]).abs() < 1e-12);
 
     // Response strictly inside span(X) must be rejected cleanly.
-    let err = run_spur_i0_resid(&SpurTestRequest { y: &x, ..req }).unwrap_err();
+    let err = run_spur_i0_resid(&SpurRequest { y: &x, ..req }).unwrap_err();
     assert!(err.message().contains("zero variation"));
 }
 
 #[test]
 fn half_life_mixture_has_exact_mean_and_weights() {
     let (half_lives, weights, panels) = half_life_mixture_checked(1e-8, 1.0).unwrap();
-    assert!(panels >= 1 && panels <= 64);
+    assert!((1..=64).contains(&panels));
     assert!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-15);
     let mean = half_lives
         .iter()
@@ -1256,7 +1293,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
 
     let zero_draws = vec![0.0_f64; 2 * q * nrep];
     for err in [
-        run_spur_i0(&SpurTestRequest {
+        run_spur_i0(&SpurRequest {
             coords: &coords,
             n,
             d: 1,
@@ -1265,13 +1302,15 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
             n_y: 1,
             x_in: None,
             k_x: 0,
-            emat: &zero_draws,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &zero_draws,
+                nrep,
+            },
             q,
-            nrep,
             nthreads: Some(1),
         })
         .unwrap_err(),
-        run_spur_i1(&SpurTestRequest {
+        run_spur_i1(&SpurRequest {
             coords: &coords,
             n,
             d: 1,
@@ -1280,9 +1319,11 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
             n_y: 1,
             x_in: None,
             k_x: 0,
-            emat: &zero_draws,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &zero_draws,
+                nrep,
+            },
             q,
-            nrep,
             nthreads: Some(1),
         })
         .unwrap_err(),
@@ -1292,9 +1333,11 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
             d: 1,
             metric: Metric::Euclidean,
             y: &y,
-            emat: &zero_draws[..q * nrep],
+            draws: HalfLifeDraws::Supplied {
+                emat: &zero_draws[..q * nrep],
+                b: nrep,
+            },
             q,
-            nrep,
             level: 0.95,
             nthreads: Some(1),
         })
@@ -1307,7 +1350,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
     let emat: Vec<f64> = (0..2 * q * nrep)
         .map(|k| (((k * 37 + 11) % 89) as f64 - 44.0) / 20.0)
         .collect();
-    let out_orig_i0 = run_spur_i0(&SpurTestRequest {
+    let out_orig_i0 = run_spur_i0(&SpurRequest {
         coords: &coords,
         n,
         d: 1,
@@ -1316,13 +1359,12 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
         n_y: 1,
         x_in: None,
         k_x: 0,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
-        nrep,
         nthreads: Some(1),
     })
     .unwrap();
-    let out_orig_i1 = run_spur_i1(&SpurTestRequest {
+    let out_orig_i1 = run_spur_i1(&SpurRequest {
         coords: &coords,
         n,
         d: 1,
@@ -1331,9 +1373,8 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
         n_y: 1,
         x_in: None,
         k_x: 0,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
-        nrep,
         nthreads: Some(1),
     })
     .unwrap();
@@ -1343,7 +1384,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
     // Reverse row order and verify fixed-draw diagnostics remain identical.
     let coords_rev: Vec<f64> = coords.iter().copied().rev().collect();
     let y_rev: Vec<f64> = y.iter().copied().rev().collect();
-    let out_rev_i0 = run_spur_i0(&SpurTestRequest {
+    let out_rev_i0 = run_spur_i0(&SpurRequest {
         coords: &coords_rev,
         n,
         d: 1,
@@ -1352,13 +1393,12 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
         n_y: 1,
         x_in: None,
         k_x: 0,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
-        nrep,
         nthreads: Some(1),
     })
     .unwrap();
-    let out_rev_i1 = run_spur_i1(&SpurTestRequest {
+    let out_rev_i1 = run_spur_i1(&SpurRequest {
         coords: &coords_rev,
         n,
         d: 1,
@@ -1367,9 +1407,8 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
         n_y: 1,
         x_in: None,
         k_x: 0,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
-        nrep,
         nthreads: Some(1),
     })
     .unwrap();
@@ -1413,7 +1452,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
     let nrep = 100usize;
     let base_emat = make_deterministic_emat(2 * q, nrep);
 
-    let ref_i0 = run_spur_i0(&SpurTestRequest {
+    let ref_i0 = run_spur_i0(&SpurRequest {
         coords: &coords,
         n,
         d: 2,
@@ -1422,13 +1461,15 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         n_y: 1,
         x_in: None,
         k_x: 0,
-        emat: &base_emat,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &base_emat,
+            nrep,
+        },
         q,
-        nrep,
         nthreads: Some(1),
     })
     .unwrap();
-    let ref_i1 = run_spur_i1(&SpurTestRequest {
+    let ref_i1 = run_spur_i1(&SpurRequest {
         coords: &coords,
         n,
         d: 2,
@@ -1437,13 +1478,15 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         n_y: 1,
         x_in: None,
         k_x: 0,
-        emat: &base_emat,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &base_emat,
+            nrep,
+        },
         q,
-        nrep,
         nthreads: Some(1),
     })
     .unwrap();
-    let ref_i0r = run_spur_i0_resid(&SpurTestRequest {
+    let ref_i0r = run_spur_i0_resid(&SpurRequest {
         coords: &coords,
         n,
         d: 2,
@@ -1452,13 +1495,15 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x: 2,
-        emat: &base_emat,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &base_emat,
+            nrep,
+        },
         q,
-        nrep,
         nthreads: Some(1),
     })
     .unwrap();
-    let ref_i1r = run_spur_i1_resid(&SpurTestRequest {
+    let ref_i1r = run_spur_i1_resid(&SpurRequest {
         coords: &coords,
         n,
         d: 2,
@@ -1467,9 +1512,11 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x: 2,
-        emat: &base_emat,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &base_emat,
+            nrep,
+        },
         q,
-        nrep,
         nthreads: Some(1),
     })
     .unwrap();
@@ -1481,9 +1528,11 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         y: &y,
         x_in: &x_in,
         k_x: 2,
-        emat: &base_emat,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &base_emat,
+            nrep,
+        },
         q,
-        nrep,
         transform_vars: &y,
         n_transform_vars: 1,
         nthreads: Some(1),
@@ -1495,9 +1544,11 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
-        emat: &base_emat[..q * nrep],
+        draws: HalfLifeDraws::Supplied {
+            emat: &base_emat[..q * nrep],
+            b: nrep,
+        },
         q,
-        nrep,
         level: 0.95,
         nthreads: Some(1),
     })
@@ -1505,7 +1556,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
 
     for scale in [1e170_f64, 1e-170_f64, 1e-300_f64] {
         let scaled: Vec<f64> = base_emat.iter().map(|&v| v * scale).collect();
-        let i0 = run_spur_i0(&SpurTestRequest {
+        let i0 = run_spur_i0(&SpurRequest {
             coords: &coords,
             n,
             d: 2,
@@ -1514,13 +1565,15 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             n_y: 1,
             x_in: None,
             k_x: 0,
-            emat: &scaled,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &scaled,
+                nrep,
+            },
             q,
-            nrep,
             nthreads: Some(1),
         })
         .unwrap();
-        let i1 = run_spur_i1(&SpurTestRequest {
+        let i1 = run_spur_i1(&SpurRequest {
             coords: &coords,
             n,
             d: 2,
@@ -1529,13 +1582,15 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             n_y: 1,
             x_in: None,
             k_x: 0,
-            emat: &scaled,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &scaled,
+                nrep,
+            },
             q,
-            nrep,
             nthreads: Some(1),
         })
         .unwrap();
-        let i0r = run_spur_i0_resid(&SpurTestRequest {
+        let i0r = run_spur_i0_resid(&SpurRequest {
             coords: &coords,
             n,
             d: 2,
@@ -1544,13 +1599,15 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             n_y: 1,
             x_in: Some(&x_in),
             k_x: 2,
-            emat: &scaled,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &scaled,
+                nrep,
+            },
             q,
-            nrep,
             nthreads: Some(1),
         })
         .unwrap();
-        let i1r = run_spur_i1_resid(&SpurTestRequest {
+        let i1r = run_spur_i1_resid(&SpurRequest {
             coords: &coords,
             n,
             d: 2,
@@ -1559,9 +1616,11 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             n_y: 1,
             x_in: Some(&x_in),
             k_x: 2,
-            emat: &scaled,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &scaled,
+                nrep,
+            },
             q,
-            nrep,
             nthreads: Some(1),
         })
         .unwrap();
@@ -1573,9 +1632,11 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             y: &y,
             x_in: &x_in,
             k_x: 2,
-            emat: &scaled,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &scaled,
+                nrep,
+            },
             q,
-            nrep,
             transform_vars: &y,
             n_transform_vars: 1,
             nthreads: Some(1),
@@ -1587,9 +1648,11 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             d: 2,
             metric: Metric::Euclidean,
             y: &y,
-            emat: &scaled[..q * nrep],
+            draws: HalfLifeDraws::Supplied {
+                emat: &scaled[..q * nrep],
+                b: nrep,
+            },
             q,
-            nrep,
             level: 0.95,
             nthreads: Some(1),
         })
@@ -1644,7 +1707,7 @@ fn i0_resid_covers_small_correlation_tail_below_1e4_and_adaptive_halflife_refine
     }
     let y: Vec<f64> = (0..n).map(|i| (i as f64 * 0.63).sin()).collect();
     let emat = make_deterministic_emat(4, 100);
-    let out = run_spur_i0_resid(&SpurTestRequest {
+    let out = run_spur_i0_resid(&SpurRequest {
         coords: &coords,
         n,
         d: 1,
@@ -1653,9 +1716,11 @@ fn i0_resid_covers_small_correlation_tail_below_1e4_and_adaptive_halflife_refine
         n_y: 1,
         x_in: Some(&x_in),
         k_x,
-        emat: &emat,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &emat,
+            nrep: 100,
+        },
         q: 2,
-        nrep: 100,
         nthreads: Some(1),
     })
     .unwrap();
@@ -1702,11 +1767,23 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
     let mut o_mat = vec![0.0_f64; q * q];
     linalg::multiply(&ra, &rb, &mut o_mat, q, n, q, true);
     let mut o_tr = vec![0.0_f64; q * q];
+    let mut oto = vec![0.0_f64; q * q];
+    linalg::multiply(&o_mat, &o_mat, &mut oto, q, q, q, true);
+    let mut max_off = 0.0_f64;
     for r in 0..q {
         for c in 0..q {
+            let err = (oto[r * q + c] - if r == c { 1.0 } else { 0.0 }).abs();
+            assert!(err < 1e-12, "O is not orthogonal at ({r},{c}): err={err}");
+            if r != c {
+                max_off = max_off.max(o_mat[r * q + c].abs());
+            }
             o_tr[c * q + r] = o_mat[r * q + c];
         }
     }
+    assert!(
+        max_off > 0.1,
+        "rotation O must be non-trivial, max_off={max_off}"
+    );
 
     let b_inf = 99usize;
     let b_tune = 39usize;
@@ -1721,7 +1798,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
     linalg::multiply(&o_tr, &e_inf_a, &mut e_inf_b, q, q, b_inf, false);
     linalg::multiply(&o_tr, &e_tune_a, &mut e_tune_b, q, q, b_tune, false);
 
-    let i1_a = run_spur_i1_v06(&SpurV06Request {
+    let i1_a = run_spur_i1(&SpurRequest {
         coords: &coords_a,
         n,
         d: 2,
@@ -1740,7 +1817,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         nthreads: Some(1),
     })
     .unwrap();
-    let i1_b = run_spur_i1_v06(&SpurV06Request {
+    let i1_b = run_spur_i1(&SpurRequest {
         coords: &coords_b,
         n,
         d: 2,
@@ -1763,7 +1840,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
     assert_eq!(i1_a.exceedance_count, i1_b.exceedance_count);
     assert!((i1_a.alternative_strength - i1_b.alternative_strength).abs() < 1e-11);
 
-    let i0_a = run_spur_i0_v06(&SpurV06Request {
+    let i0_a = run_spur_i0(&SpurRequest {
         coords: &coords_a,
         n,
         d: 2,
@@ -1782,7 +1859,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         nthreads: Some(1),
     })
     .unwrap();
-    let i0_b = run_spur_i0_v06(&SpurV06Request {
+    let i0_b = run_spur_i0(&SpurRequest {
         coords: &coords_b,
         n,
         d: 2,
@@ -1801,12 +1878,15 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         nthreads: Some(1),
     })
     .unwrap();
-    assert_eq!(i0_a.calibration_status, crate::CalibrationStatus::FiniteGrid);
+    assert_eq!(
+        i0_a.calibration_status,
+        crate::CalibrationStatus::FiniteGrid
+    );
     assert!((i0_a.lr[0] - i0_b.lr[0]).abs() < 1e-11);
     assert_eq!(i0_a.max_exceedance_count, i0_b.max_exceedance_count);
     assert!((i0_a.alternative_strength - i0_b.alternative_strength).abs() < 1e-11);
 
-    let hl_a = crate::run_spur_halflife_v06(&crate::SpurHalfLifeV06Request {
+    let hl_a = crate::run_spur_halflife(&crate::SpurHalfLifeRequest {
         coords: &coords_a,
         n,
         d: 2,
@@ -1821,7 +1901,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         nthreads: Some(1),
     })
     .unwrap();
-    let hl_b = crate::run_spur_halflife_v06(&crate::SpurHalfLifeV06Request {
+    let hl_b = crate::run_spur_halflife(&crate::SpurHalfLifeRequest {
         coords: &coords_b,
         n,
         d: 2,

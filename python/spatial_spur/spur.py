@@ -57,7 +57,7 @@ class TestResult:
     null_pvalues: FloatMatrix | None = None
     cvalue_mat: FloatMatrix | None = None
     reference_tuning_power: float | None = None
-    exceedance_count: int = 0
+    exceedance_count: int | None = None
     reject_10: bool = False
     reject_05: bool = False
     reject_01: bool = False
@@ -271,7 +271,11 @@ def _draw_blocks(q, nrep, nrep_tune, seed, draws, tuning_draws, *, tune, rng_id=
             )
         seed = integer(seed, "seed", 0, 2**32 - 1)
         nrep = 100_000 if nrep is None else integer(nrep, "nrep", 1)
-        b_tune = (nrep if nrep_tune is None else integer(nrep_tune, "nrep_tune", 19)) if tune else 0
+        b_tune = (
+            (100_000 if nrep_tune is None else integer(nrep_tune, "nrep_tune", 19))
+            if tune
+            else 0
+        )
         return None, None, Simulation(q, nrep, nrep, b_tune, seed, rng_id)
 
     inference = numeric_matrix(draws, "Inference draws")
@@ -390,6 +394,8 @@ def _warn_spur_inference(
 
 
 def _diagnostic(test, native, sim, rows, geographic, execution):
+    raw_exc = native.get("max_exceedance_count", native.get("exceedance_count"))
+    raw_mesh_exc = native.get("mesh_exceedances")
     return TestResult(
         test,
         float(native["lr"][0]),
@@ -408,9 +414,7 @@ def _diagnostic(test, native, sim, rows, geographic, execution):
         native.get("pvalue_mat"),
         native.get("cvalue_mat"),
         reference_tuning_power=native.get("reference_tuning_power"),
-        exceedance_count=int(
-            native.get("max_exceedance_count", native.get("exceedance_count", [0]))[0]
-        ),
+        exceedance_count=None if raw_exc is None else int(raw_exc[0]),
         reject_10=bool(native["reject_10"][0]),
         reject_05=bool(native["reject_05"][0]),
         reject_01=bool(native["reject_01"][0]),
@@ -429,8 +433,8 @@ def _diagnostic(test, native, sim, rows, geographic, execution):
         mesh_rates_phys=native.get("mesh_rates_phys"),
         mesh_is_exact_limit=tuple(bool(v) for v in native.get("mesh_is_exact_limit", ())),
         mesh_exceedances=(
-            tuple(int(v) for v in native["mesh_exceedances"][:, 0])
-            if "mesh_exceedances" in native
+            tuple(int(v) for v in raw_mesh_exc[:, 0])
+            if raw_mesh_exc is not None
             else ()
         ),
         worst_mesh_index=(
@@ -631,7 +635,7 @@ def spurhalflife(
         diameter,
         level,
         normdist,
-        "meters" if geographic else "coordinate units",
+        out["distance_units"],
         out["pv_mat"],
         out["hl_grid_ho"] * factor,
         np.asarray(out["components"], dtype=float).reshape(-1, 2) * factor,
@@ -890,7 +894,9 @@ def spurtransform(
         "isolated_count": len(isolated),
         "n_obs": len(valid_rows),
         "n_excluded": len(data) - len(valid_rows),
-        "distance_units": "meters" if geographic else "coordinate units",
+        "distance_units": native.get(
+            "distance_units", "meters" if geographic else "input_units"
+        ),
         "execution": execution,
     }
     return out

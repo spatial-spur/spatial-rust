@@ -121,7 +121,7 @@ program _spatial_spur, rclass
                 local minp = trim(string(1 / (`nrep' + 1), "%8.4g"))
                 di as text "Note: With nrep=`nrep', minimum p-value is `minp'. Rejection is unattainable at `unatt'."
             }
-            if (`flag_lowpow' == 1 | (`power' >= 0 & `power' < 0.45)) & `power' < . {
+            if `flag_lowpow' == 1 & `power' < . {
                 local pct = trim(string(100 * `power', "%5.1f"))
                 di as text "Note: `testname' did not reach the 50% tuning target (best estimated power `pct'%)."
             }

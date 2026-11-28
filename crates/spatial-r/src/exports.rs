@@ -1,13 +1,13 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use spatial_core::{
-    run_fitted_scpc, run_spur_halflife_point_in_units, run_spur_halflife_v06,
-    run_spur_i0_resid_v06, run_spur_i0_v06, run_spur_i1_resid_v06, run_spur_i1_v06,
-    run_spur_pipeline_v06, run_spur_transform_detailed, BasisMetadata, DecayMeshSummary,
-    DrawProvenance, HalfLifeDraws, HalfLifeEndpointState, Metric, ScpcGeometry, ScpcInference,
-    ScpcOptions, ScpcOutput, ScpcPreparation, SpurDraws, SpurHalfLifeOutput,
-    SpurHalfLifePointOutput, SpurHalfLifePointRequest, SpurHalfLifeV06Request, SpurI0Output,
-    SpurI1Output, SpurPipelineV06Request, SpurTransformKind, SpurTransformRequest, SpurV06Request,
+    run_fitted_scpc, run_spur_halflife, run_spur_halflife_point_in_units, run_spur_i0,
+    run_spur_i0_resid, run_spur_i1, run_spur_i1_resid, run_spur_pipeline,
+    run_spur_transform_detailed, BasisMetadata, DecayMeshSummary, DistanceUnits, DrawProvenance,
+    HalfLifeBracket, HalfLifeComponent, HalfLifeDraws, HalfLifeEndpointState, Metric, ScpcGeometry,
+    ScpcInference, ScpcOptions, ScpcOutput, ScpcPreparation, SpurDraws, SpurHalfLifeOutput,
+    SpurHalfLifePointOutput, SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurI0Output,
+    SpurI1Output, SpurPipelineRequest, SpurRequest, SpurTransformKind, SpurTransformRequest,
 };
 
 use crate::r_ffi::{
@@ -28,6 +28,23 @@ unsafe fn wrap_call(body: impl FnOnce() -> Result<SEXP, ScpcError>) -> SEXP {
     }
 }
 
+fn metric_from_latlong(latlong: bool) -> Metric {
+    if latlong {
+        Metric::GreatCircleLonLat
+    } else {
+        Metric::Euclidean
+    }
+}
+
+fn distance_units_from_latlong(latlong: bool) -> &'static str {
+    if latlong {
+        DistanceUnits::Meters
+    } else {
+        DistanceUnits::InputUnits
+    }
+    .as_str()
+}
+
 fn usize_to_i32(v: usize, label: &str) -> Result<i32, String> {
     i32::try_from(v).map_err(|_| format!("{label} exceeds 32-bit R integer"))
 }
@@ -39,613 +56,452 @@ fn usize_slice_to_i32(values: &[usize], label: &str, one_based: bool) -> Result<
         .collect()
 }
 
-unsafe fn opt_usize_sexp(
-    guard: &mut ProtectGuard,
-    v: Option<usize>,
+fn opt_usize_slice_to_i32(
+    values: &Option<Vec<usize>>,
+    len_if_none: usize,
     label: &str,
-) -> Result<SEXP, String> {
-    match v {
-        Some(n) => Ok(guard.protect(make_scalar_int(usize_to_i32(n, label)?))),
-        None => Ok(r_nil()),
+) -> Result<Vec<i32>, String> {
+    match values {
+        Some(v) => usize_slice_to_i32(v, label, false),
+        None => Ok(vec![i32::MIN; len_if_none]),
     }
 }
 
-unsafe fn opt_bool_sexp(guard: &mut ProtectGuard, v: Option<bool>) -> SEXP {
-    match v {
-        Some(b) => guard.protect(make_scalar_bool(b)),
-        None => r_nil(),
-    }
+struct RListBuilder {
+    guard: ProtectGuard,
+    items: Vec<(&'static str, SEXP)>,
 }
 
-unsafe fn opt_f64_sexp(guard: &mut ProtectGuard, v: Option<f64>) -> SEXP {
-    match v {
-        Some(x) => guard.protect(make_scalar_real(x)),
-        None => r_nil(),
+impl RListBuilder {
+    unsafe fn new() -> Self {
+        Self {
+            guard: ProtectGuard::new(),
+            items: Vec::new(),
+        }
+    }
+    unsafe fn push(&mut self, key: &'static str, sexp: SEXP) -> SEXP {
+        let p = self.guard.protect(sexp);
+        self.items.push((key, p));
+        p
+    }
+    unsafe fn real(&mut self, key: &'static str, v: f64) -> SEXP {
+        self.push(key, make_scalar_real(v))
+    }
+    unsafe fn bool(&mut self, key: &'static str, v: bool) {
+        self.push(key, make_scalar_bool(v));
+    }
+    unsafe fn int(&mut self, key: &'static str, v: i32) {
+        self.push(key, make_scalar_int(v));
+    }
+    unsafe fn usize(&mut self, key: &'static str, v: usize) -> Result<(), String> {
+        self.int(key, usize_to_i32(v, key)?);
+        Ok(())
+    }
+    unsafe fn str(&mut self, key: &'static str, v: &str) -> Result<(), String> {
+        self.push(key, make_scalar_str(v)?);
+        Ok(())
+    }
+    unsafe fn real_vec(&mut self, key: &'static str, v: &[f64]) -> Result<(), String> {
+        self.push(key, make_real_vec(v)?);
+        Ok(())
+    }
+    unsafe fn bool_vec(&mut self, key: &'static str, v: &[bool]) -> Result<(), String> {
+        self.push(key, make_bool_vec(v)?);
+        Ok(())
+    }
+    unsafe fn int_vec(&mut self, key: &'static str, v: &[i32]) -> Result<(), String> {
+        self.push(key, make_int_vec(v)?);
+        Ok(())
+    }
+    unsafe fn str_vec(&mut self, key: &'static str, v: &[&str]) -> Result<(), String> {
+        self.push(key, make_str_vec(v)?);
+        Ok(())
+    }
+    unsafe fn real_mat(
+        &mut self,
+        key: &'static str,
+        v: &[f64],
+        r: usize,
+        c: usize,
+    ) -> Result<(), String> {
+        self.push(key, make_real_matrix_col_major_from_row_major(v, r, c)?);
+        Ok(())
+    }
+    unsafe fn opt_usize(&mut self, key: &'static str, v: Option<usize>) -> Result<(), String> {
+        if let Some(n) = v {
+            self.usize(key, n)?;
+        } else {
+            self.items.push((key, r_nil()));
+        }
+        Ok(())
+    }
+    unsafe fn opt_f64(&mut self, key: &'static str, v: Option<f64>) -> SEXP {
+        if let Some(x) = v {
+            self.real(key, x)
+        } else {
+            self.items.push((key, r_nil()));
+            r_nil()
+        }
+    }
+    unsafe fn opt_bool(&mut self, key: &'static str, v: Option<bool>) {
+        if let Some(b) = v {
+            self.bool(key, b);
+        } else {
+            self.items.push((key, r_nil()));
+        }
+    }
+    unsafe fn finish(self) -> Result<SEXP, String> {
+        make_named_list(&self.items)
     }
 }
 
 unsafe fn build_r_basis_metadata(meta: &BasisMetadata) -> Result<SEXP, String> {
-    let mut guard = ProtectGuard::new();
-    let kind = guard.protect(make_scalar_str(meta.kind.as_str())?);
-    let q_req = guard.protect(make_scalar_int(usize_to_i32(meta.q_requested, "q_requested")?));
-    let q_eff = guard.protect(make_scalar_int(usize_to_i32(meta.q_effective, "q_effective")?));
-    let lb = guard.protect(make_scalar_int(usize_to_i32(
-        meta.positive_rank_lower_bound,
-        "positive_rank_lower_bound",
-    )?));
-    let total = opt_usize_sexp(&mut guard, meta.total_positive_rank, "total_positive_rank")?;
-    let all_used = opt_bool_sexp(&mut guard, meta.all_positive_directions_used);
-    let ties = guard.protect(make_scalar_int(usize_to_i32(
-        meta.retained_tie_count,
-        "retained_tie_count",
-    )?));
-    make_named_list(&[
-        ("kind", kind),
-        ("q_requested", q_req),
-        ("q_effective", q_eff),
-        ("positive_rank_lower_bound", lb),
-        ("total_positive_rank", total),
-        ("all_positive_directions_used", all_used),
-        ("retained_tie_count", ties),
-    ])
+    let mut b = RListBuilder::new();
+    b.str("kind", meta.kind.as_str())?;
+    b.usize("q_requested", meta.q_requested)?;
+    b.usize("q_effective", meta.q_effective)?;
+    b.usize("positive_rank_lower_bound", meta.positive_rank_lower_bound)?;
+    b.opt_usize("total_positive_rank", meta.total_positive_rank)?;
+    b.opt_bool(
+        "all_positive_directions_used",
+        meta.all_positive_directions_used,
+    );
+    b.usize("retained_tie_count", meta.retained_tie_count)?;
+    b.finish()
 }
 
 unsafe fn build_r_draw_provenance(prov: &DrawProvenance) -> Result<SEXP, String> {
-    let mut guard = ProtectGuard::new();
-    let seeded = guard.protect(make_scalar_bool(prov.source_is_seeded));
-    let seed = match prov.seed {
-        Some(s) => guard.protect(make_scalar_real(f64::from(s))),
-        None => r_nil(),
-    };
-    let b_inf = guard.protect(make_scalar_int(usize_to_i32(prov.b_inference, "b_inference")?));
-    let b_tune = opt_usize_sexp(&mut guard, prov.b_tuning, "b_tuning")?;
-    let rng_id = if prov.source_is_seeded {
-        guard.protect(make_scalar_str(spatial_core::RNG_ID)?)
+    let mut b = RListBuilder::new();
+    b.bool("source_is_seeded", prov.source_is_seeded);
+    b.opt_f64("seed", prov.seed.map(f64::from));
+    b.usize("b_inference", prov.b_inference)?;
+    b.opt_usize("b_tuning", prov.b_tuning)?;
+    if prov.source_is_seeded {
+        b.str("rng_id", spatial_core::RNG_ID)?;
     } else {
-        r_nil()
-    };
-    make_named_list(&[
-        ("source_is_seeded", seeded),
-        ("seed", seed),
-        ("b_inference", b_inf),
-        ("b_tuning", b_tune),
-        ("rng_id", rng_id),
-    ])
+        b.items.push(("rng_id", r_nil()));
+    }
+    b.finish()
 }
 
 unsafe fn build_r_mesh_summary(s: &DecayMeshSummary) -> Result<SEXP, String> {
-    let mut guard = ProtectGuard::new();
-    let cal = guard.protect(make_scalar_str(s.calibration_status.as_str())?);
-    let target = guard.protect(make_scalar_real(s.target_correlation));
-    let col = guard.protect(make_scalar_real(s.colocation_fraction));
-    let dmin = guard.protect(make_scalar_real(s.d_min_norm));
-    let diam = guard.protect(make_scalar_real(s.diameter));
-    let du = guard.protect(make_scalar_str(s.distance_units.as_str())?);
-    let ru = guard.protect(make_scalar_str(s.rate_units.as_str())?);
-    let c0_n = opt_f64_sexp(&mut guard, s.c0_norm);
-    let c0_p = opt_f64_sexp(&mut guard, s.c0_phys);
-    let cend_n = opt_f64_sexp(&mut guard, s.c_end_norm);
-    let cend_p = opt_f64_sexp(&mut guard, s.c_end_phys);
-    let npts = guard.protect(make_scalar_int(usize_to_i32(s.n_finite_points, "n_finite_points")?));
-    let inc = guard.protect(make_scalar_bool(s.include_exact_limit));
-    make_named_list(&[
-        ("calibration_status", cal),
-        ("target_correlation", target),
-        ("colocation_fraction", col),
-        ("d_min_norm", dmin),
-        ("diameter", diam),
-        ("distance_units", du),
-        ("rate_units", ru),
-        ("c0_norm", c0_n),
-        ("c0_phys", c0_p),
-        ("c_end_norm", cend_n),
-        ("c_end_phys", cend_p),
-        ("n_finite_points", npts),
-        ("include_exact_limit", inc),
-    ])
+    let mut b = RListBuilder::new();
+    b.str("calibration_status", s.calibration_status.as_str())?;
+    b.real("target_correlation", s.target_correlation);
+    b.real("colocation_fraction", s.colocation_fraction);
+    b.real("d_min_norm", s.d_min_norm);
+    b.real("diameter", s.diameter);
+    b.str("distance_units", s.distance_units.as_str())?;
+    b.str("rate_units", s.rate_units.as_str())?;
+    b.opt_f64("c0_norm", s.c0_norm);
+    b.opt_f64("c0_phys", s.c0_phys);
+    b.opt_f64("c_end_norm", s.c_end_norm);
+    b.opt_f64("c_end_phys", s.c_end_phys);
+    b.usize("n_finite_points", s.n_finite_points)?;
+    b.bool("include_exact_limit", s.include_exact_limit);
+    b.finish()
 }
 
 unsafe fn build_r_endpoint_state(ep: &HalfLifeEndpointState) -> Result<SEXP, String> {
-    let mut guard = ProtectGuard::new();
-    let evaluated = guard.protect(make_scalar_bool(ep.evaluated));
-    let bypass = guard.protect(make_scalar_str(ep.bypass_reason.as_str())?);
-    let has_count = guard.protect(make_scalar_bool(ep.has_count));
-    let ex_cnt = opt_usize_sexp(&mut guard, ep.exceedance_count, "exceedance_count")?;
-    let b_draws = guard.protect(make_scalar_int(usize_to_i32(ep.b_draws, "b_draws")?));
-    let pval = opt_f64_sexp(&mut guard, ep.pvalue);
-    let accepted = guard.protect(make_scalar_bool(ep.accepted));
-    let extreme = guard.protect(make_scalar_bool(ep.bound_is_extreme));
-    let overflow = guard.protect(make_scalar_bool(ep.inf_from_overflow));
-    let closed = guard.protect(make_scalar_bool(ep.endpoint_closed));
-    make_named_list(&[
-        ("evaluated", evaluated),
-        ("bypass_reason", bypass),
-        ("has_count", has_count),
-        ("exceedance_count", ex_cnt),
-        ("b_draws", b_draws),
-        ("pvalue", pval),
-        ("accepted", accepted),
-        ("bound_is_extreme", extreme),
-        ("inf_from_overflow", overflow),
-        ("endpoint_closed", closed),
-    ])
+    let mut b = RListBuilder::new();
+    b.bool("evaluated", ep.evaluated);
+    b.str("bypass_reason", ep.bypass_reason.as_str())?;
+    b.bool("has_count", ep.has_count);
+    b.opt_usize("exceedance_count", ep.exceedance_count)?;
+    b.usize("b_draws", ep.b_draws)?;
+    b.opt_f64("pvalue", ep.pvalue);
+    b.bool("accepted", ep.accepted);
+    b.bool("bound_is_extreme", ep.bound_is_extreme);
+    b.bool("inf_from_overflow", ep.inf_from_overflow);
+    b.bool("endpoint_closed", ep.endpoint_closed);
+    b.finish()
 }
 
 unsafe fn build_r_scpc_list(out: ScpcOutput, n: usize, k_use: usize) -> Result<SEXP, String> {
-    let mut guard = ProtectGuard::new();
-    let scpcstats = guard.protect(make_real_matrix_col_major_from_row_major(
-        &out.scpcstats,
-        k_use,
-        6,
-    )?);
-    let scpccvs = match out.scpccvs {
-        Some(ref cvs_rm) => guard.protect(make_real_matrix_col_major_from_row_major(
-            cvs_rm, k_use, 4,
-        )?),
-        None => r_nil(),
-    };
-    let wfin = guard.protect(make_real_matrix_col_major_from_row_major(
-        &out.wfin,
-        n,
-        out.q + 1,
-    )?);
-    let q_i32 = usize_to_i32(out.q, "q")?;
-    let c0 = guard.protect(make_scalar_real(out.c0));
-    let cmax = guard.protect(make_scalar_real(out.cmax));
-    let cvfin = guard.protect(make_scalar_real(out.cvfin));
-    let critical_95 = guard.protect(make_real_vec(&out.critical_95)?);
-    let distance_scale = guard.protect(make_scalar_real(out.distance_scale));
-    let q_sexp = guard.protect(make_scalar_int(q_i32));
-    let tied_sexp = guard.protect(make_scalar_bool(out.tied));
-    let diameter = guard.protect(make_scalar_real(out.diameter));
-    let c0_norm = guard.protect(make_scalar_real(out.c0_norm));
-    let c_end_norm = guard.protect(make_scalar_real(out.c_end_norm));
-    let col_frac = guard.protect(make_scalar_real(out.colocation_fraction));
-    let d_min_norm = guard.protect(make_scalar_real(out.d_min_norm));
-    let dist_units = guard.protect(make_scalar_str(out.distance_units.as_str())?);
-    let rate_units = guard.protect(make_scalar_str(out.rate_units.as_str())?);
-    let mesh_norm = guard.protect(make_real_vec(&out.mesh_rates_norm)?);
-    let mesh_phys = guard.protect(make_real_vec(&out.mesh_rates_phys)?);
-    let cal_status = guard.protect(make_scalar_str(out.calibration_status.as_str())?);
-    let basis_meta = guard.protect(build_r_basis_metadata(&out.basis_metadata)?);
-    let mesh_summary = guard.protect(build_r_mesh_summary(&out.mesh_summary)?);
-    let adv_flags = guard.protect(make_scalar_real(f64::from(out.advisory_flags.0)));
-    let adv_labels = guard.protect(make_str_vec(&out.advisory_flags.labels())?);
-    let reject_95 = guard.protect(make_bool_vec(&out.reject_95)?);
-    let cv_bracket = guard.protect(make_real_vec(&out.cv_loc_bracket)?);
-    let worst_loc = guard.protect(make_scalar_int(usize_to_i32(
-        out.worst_mesh_index_loc + 1,
-        "worst_mesh_index_loc",
-    )?));
-    let worst_coef = guard.protect(make_int_vec(&usize_slice_to_i32(
-        &out.worst_mesh_index_coef,
+    let mut b = RListBuilder::new();
+    b.real_mat("scpcstats", &out.scpcstats, k_use, 6)?;
+    match out.scpccvs {
+        Some(ref cvs_rm) => b.real_mat("scpccvs", cvs_rm, k_use, 4)?,
+        None => b.items.push(("scpccvs", r_nil())),
+    }
+    b.real_mat("wfin", &out.wfin, n, out.q + 1)?;
+    b.real("c0", out.c0);
+    let cmax = b.real("cmax", out.cmax);
+    b.items.push(("c_end", cmax));
+    b.real("cvfin", out.cvfin);
+    b.real_vec("critical_95", &out.critical_95)?;
+    b.real("distance_scale", out.distance_scale);
+    b.usize("q", out.q)?;
+    b.bool("tied", out.tied);
+    b.real("diameter", out.diameter);
+    b.real("c0_norm", out.c0_norm);
+    b.real("c_end_norm", out.c_end_norm);
+    b.real("colocation_fraction", out.colocation_fraction);
+    b.real("d_min_norm", out.d_min_norm);
+    b.str("distance_units", out.distance_units.as_str())?;
+    b.str("rate_units", out.rate_units.as_str())?;
+    b.real_vec("mesh_rates_norm", &out.mesh_rates_norm)?;
+    b.real_vec("mesh_rates_phys", &out.mesh_rates_phys)?;
+    b.str("calibration_status", out.calibration_status.as_str())?;
+    b.push(
+        "basis_metadata",
+        build_r_basis_metadata(&out.basis_metadata)?,
+    );
+    b.push("mesh_summary", build_r_mesh_summary(&out.mesh_summary)?);
+    b.real("advisory_flags", f64::from(out.advisory_flags.0));
+    b.str_vec("advisories", &out.advisory_flags.labels())?;
+    b.bool_vec("reject_95", &out.reject_95)?;
+    b.real_vec("cv_loc_bracket", &out.cv_loc_bracket)?;
+    b.usize("worst_mesh_index_loc", out.worst_mesh_index_loc + 1)?;
+    b.int_vec(
         "worst_mesh_index_coef",
-        true,
-    )?)?);
+        &usize_slice_to_i32(&out.worst_mesh_index_coef, "worst_mesh_index_coef", true)?,
+    )?;
+    b.finish()
+}
 
-    make_named_list(&[
-        ("scpcstats", scpcstats),
-        ("scpccvs", scpccvs),
-        ("wfin", wfin),
-        ("c0", c0),
-        ("cmax", cmax),
-        ("c_end", cmax),
-        ("cvfin", cvfin),
-        ("critical_95", critical_95),
-        ("distance_scale", distance_scale),
-        ("q", q_sexp),
-        ("tied", tied_sexp),
-        ("diameter", diameter),
-        ("c0_norm", c0_norm),
-        ("c_end_norm", c_end_norm),
-        ("colocation_fraction", col_frac),
-        ("d_min_norm", d_min_norm),
-        ("distance_units", dist_units),
-        ("rate_units", rate_units),
-        ("mesh_rates_norm", mesh_norm),
-        ("mesh_rates_phys", mesh_phys),
-        ("calibration_status", cal_status),
-        ("basis_metadata", basis_meta),
-        ("mesh_summary", mesh_summary),
-        ("advisory_flags", adv_flags),
-        ("advisories", adv_labels),
-        ("reject_95", reject_95),
-        ("cv_loc_bracket", cv_bracket),
-        ("worst_mesh_index_loc", worst_loc),
-        ("worst_mesh_index_coef", worst_coef),
-    ])
+macro_rules! push_r_spur_common {
+    ($b:expr, $out:expr, $du:expr, $ru:expr, $diam:expr) => {{
+        let lr = $b.push("LR", make_real_vec(&$out.lr)?);
+        $b.items.push(("lr", lr));
+        $b.real_vec("pvalue", &$out.pvalue)?;
+        let ha = $b.real("ha_parm", $out.ha_param);
+        $b.items.push(("ha_param", ha));
+        let btp = $b.opt_f64("best_tuning_power", $out.best_tuning_power);
+        $b.items.push(("reference_tuning_power", btp));
+        $b.bool("tied", $out.tied);
+        $b.bool("all_directions", $out.all_directions);
+        $b.bool_vec("reject_10", &$out.reject_10)?;
+        $b.bool_vec("reject_05", &$out.reject_05)?;
+        $b.bool_vec("reject_01", &$out.reject_01)?;
+        $b.real("alternative_strength", $out.alternative_strength);
+        $b.str("calibration_status", $out.calibration_status.as_str())?;
+        $b.str("tuning_status", $out.tuning_status.as_str())?;
+        $b.usize(
+            "tuning_candidates_evaluated",
+            $out.tuning_candidates_evaluated,
+        )?;
+        let mut rm = Vec::with_capacity($out.tuning_evaluations.len() * 2);
+        for &(param, power) in &$out.tuning_evaluations {
+            rm.push(param);
+            rm.push(power);
+        }
+        $b.real_mat("tuning_evaluations", &rm, $out.tuning_evaluations.len(), 2)?;
+        $b.push(
+            "basis_metadata",
+            build_r_basis_metadata(&$out.basis_metadata)?,
+        );
+        $b.push(
+            "draw_provenance",
+            build_r_draw_provenance(&$out.draw_provenance)?,
+        );
+        $b.real("diameter", $diam);
+        $b.str("distance_units", $du.as_str())?;
+        $b.str("rate_units", $ru.as_str())?;
+        $b.real("advisory_flags", f64::from($out.advisory_flags.0));
+        $b.str_vec("advisories", &$out.advisory_flags.labels())?;
+    }};
 }
 
 unsafe fn build_r_spur_i0_list(out: SpurI0Output, n_y: usize) -> Result<SEXP, String> {
-    let mut guard = ProtectGuard::new();
+    let mut b = RListBuilder::new();
     let n_rho = out.rho_grid.len();
-    let lr = guard.protect(make_real_vec(&out.lr)?);
-    let pvalue = guard.protect(make_real_vec(&out.pvalue)?);
-    let cvalue = guard.protect(make_real_vec(&out.cvalue)?);
-    let ha_parm = guard.protect(make_scalar_real(out.ha_param));
-    let best_tuning_power = opt_f64_sexp(&mut guard, out.best_tuning_power);
-    let cvalue_mat = guard.protect(make_real_matrix_col_major_from_row_major(
-        &out.cvalue_mat,
-        n_rho,
-        3,
-    )?);
-    let pvalue_mat = guard.protect(make_real_matrix_col_major_from_row_major(
-        &out.pvalue_mat,
-        n_rho,
-        n_y,
-    )?);
-    let rho_grid = guard.protect(make_real_vec(&out.rho_grid)?);
-    let tied = guard.protect(make_scalar_bool(out.tied));
-    let all_directions = guard.protect(make_scalar_bool(out.all_directions));
-    let mesh_norm = guard.protect(make_real_vec(&out.mesh_rates_norm)?);
-    let mesh_phys = guard.protect(make_real_vec(&out.mesh_rates_phys)?);
-    let mesh_exact = guard.protect(make_bool_vec(&out.mesh_is_exact_limit)?);
-    let mesh_exc = guard.protect(make_int_matrix_col_major_from_row_major(
-        &usize_slice_to_i32(&out.mesh_exceedances, "mesh_exceedances", false)?,
-        n_rho,
-        n_y,
-    )?);
-    let max_exc = guard.protect(make_int_vec(&usize_slice_to_i32(
-        &out.max_exceedance_count,
+    push_r_spur_common!(
+        b,
+        out,
+        out.mesh_summary.distance_units,
+        out.mesh_summary.rate_units,
+        out.mesh_summary.diameter
+    );
+    b.real_vec("cvalue", &out.cvalue)?;
+    b.real_mat("cvalue_mat", &out.cvalue_mat, n_rho, 3)?;
+    b.real_mat("pvalue_mat", &out.pvalue_mat, n_rho, n_y)?;
+    b.real_vec("rho_grid", &out.rho_grid)?;
+    b.real_vec("mesh_rates_norm", &out.mesh_rates_norm)?;
+    b.real_vec("mesh_rates_phys", &out.mesh_rates_phys)?;
+    b.bool_vec("mesh_is_exact_limit", &out.mesh_is_exact_limit)?;
+    b.push(
+        "mesh_exceedances",
+        make_int_matrix_col_major_from_row_major(
+            &opt_usize_slice_to_i32(&out.mesh_exceedances, n_rho * n_y, "mesh_exceedances")?,
+            n_rho,
+            n_y,
+        )?,
+    );
+    b.int_vec(
         "max_exceedance_count",
-        false,
-    )?)?);
-    let r10 = guard.protect(make_bool_vec(&out.reject_10)?);
-    let r05 = guard.protect(make_bool_vec(&out.reject_05)?);
-    let r01 = guard.protect(make_bool_vec(&out.reject_01)?);
-    let worst = guard.protect(make_int_vec(&usize_slice_to_i32(
-        &out.worst_mesh_index,
+        &opt_usize_slice_to_i32(&out.max_exceedance_count, n_y, "max_exceedance_count")?,
+    )?;
+    b.int_vec(
         "worst_mesh_index",
-        true,
-    )?)?);
-    let alt_str = guard.protect(make_scalar_real(out.alternative_strength));
-    let ref_c_n = guard.protect(make_scalar_real(out.reference_c_star_norm));
-    let ref_c_p = guard.protect(make_scalar_real(out.reference_c_star_phys));
-    let ref_inf = guard.protect(make_scalar_bool(out.reference_is_exact_limit));
-    let cal_status = guard.protect(make_scalar_str(out.calibration_status.as_str())?);
-    let tune_status = guard.protect(make_scalar_str(out.tuning_status.as_str())?);
-    let tune_evals = guard.protect(make_scalar_int(usize_to_i32(
-        out.tuning_candidates_evaluated,
-        "tuning_candidates_evaluated",
-    )?));
-    let basis_meta = guard.protect(build_r_basis_metadata(&out.basis_metadata)?);
-    let draw_prov = guard.protect(build_r_draw_provenance(&out.draw_provenance)?);
-    let diam = guard.protect(make_scalar_real(out.mesh_summary.diameter));
-    let du = guard.protect(make_scalar_str(out.mesh_summary.distance_units.as_str())?);
-    let ru = guard.protect(make_scalar_str(out.mesh_summary.rate_units.as_str())?);
-    let mesh_sum = guard.protect(build_r_mesh_summary(&out.mesh_summary)?);
-    let adv_flags = guard.protect(make_scalar_real(f64::from(out.advisory_flags.0)));
-    let adv_labels = guard.protect(make_str_vec(&out.advisory_flags.labels())?);
-
-    make_named_list(&[
-        ("LR", lr),
-        ("lr", lr),
-        ("pvalue", pvalue),
-        ("cvalue", cvalue),
-        ("ha_parm", ha_parm),
-        ("ha_param", ha_parm),
-        ("best_tuning_power", best_tuning_power),
-        ("reference_tuning_power", best_tuning_power),
-        ("cvalue_mat", cvalue_mat),
-        ("pvalue_mat", pvalue_mat),
-        ("rho_grid", rho_grid),
-        ("tied", tied),
-        ("all_directions", all_directions),
-        ("mesh_rates_norm", mesh_norm),
-        ("mesh_rates_phys", mesh_phys),
-        ("mesh_is_exact_limit", mesh_exact),
-        ("mesh_exceedances", mesh_exc),
-        ("max_exceedance_count", max_exc),
-        ("reject_10", r10),
-        ("reject_05", r05),
-        ("reject_01", r01),
-        ("worst_mesh_index", worst),
-        ("alternative_strength", alt_str),
-        ("reference_c_star_norm", ref_c_n),
-        ("reference_c_star_phys", ref_c_p),
-        ("reference_is_exact_limit", ref_inf),
-        ("calibration_status", cal_status),
-        ("tuning_status", tune_status),
-        ("tuning_candidates_evaluated", tune_evals),
-        ("basis_metadata", basis_meta),
-        ("draw_provenance", draw_prov),
-        ("diameter", diam),
-        ("distance_units", du),
-        ("rate_units", ru),
-        ("mesh_summary", mesh_sum),
-        ("advisory_flags", adv_flags),
-        ("advisories", adv_labels),
-    ])
+        &usize_slice_to_i32(&out.worst_mesh_index, "worst_mesh_index", true)?,
+    )?;
+    b.real("reference_c_star_norm", out.reference_c_star_norm);
+    b.real("reference_c_star_phys", out.reference_c_star_phys);
+    b.bool("reference_is_exact_limit", out.reference_is_exact_limit);
+    b.push("mesh_summary", build_r_mesh_summary(&out.mesh_summary)?);
+    b.finish()
 }
 
 unsafe fn build_r_spur_i1_list(out: SpurI1Output) -> Result<SEXP, String> {
-    let mut guard = ProtectGuard::new();
-    let lr = guard.protect(make_real_vec(&out.lr)?);
-    let pvalue = guard.protect(make_real_vec(&out.pvalue)?);
-    let cv_vec = guard.protect(make_real_vec(&out.cvalue)?);
-    let ha_parm = guard.protect(make_scalar_real(out.ha_param));
-    let best_tuning_power = opt_f64_sexp(&mut guard, out.best_tuning_power);
-    let tied = guard.protect(make_scalar_bool(out.tied));
-    let all_directions = guard.protect(make_scalar_bool(out.all_directions));
-    let ex_cnt = guard.protect(make_int_vec(&usize_slice_to_i32(
-        &out.exceedance_count,
+    let mut b = RListBuilder::new();
+    push_r_spur_common!(b, out, out.distance_units, out.rate_units, out.diameter);
+    let cv = b.push("cv_vec", make_real_vec(&out.cvalue)?);
+    b.items.push(("cvalue", cv));
+    b.int_vec(
         "exceedance_count",
-        false,
-    )?)?);
-    let r10 = guard.protect(make_bool_vec(&out.reject_10)?);
-    let r05 = guard.protect(make_bool_vec(&out.reject_05)?);
-    let r01 = guard.protect(make_bool_vec(&out.reject_01)?);
-    let alt_str = guard.protect(make_scalar_real(out.alternative_strength));
-    let c_ref_n = guard.protect(make_scalar_real(out.c_ref_norm));
-    let c_ref_p = guard.protect(make_scalar_real(out.c_ref_phys));
-    let c_a_n = guard.protect(make_scalar_real(out.c_a_norm));
-    let c_a_p = guard.protect(make_scalar_real(out.c_a_phys));
-    let ach_avc = opt_f64_sexp(&mut guard, out.achieved_avc);
-    let alt_inf = guard.protect(make_scalar_bool(out.alternative_is_exact_limit));
-    let cal_status = guard.protect(make_scalar_str(out.calibration_status.as_str())?);
-    let tune_status = guard.protect(make_scalar_str(out.tuning_status.as_str())?);
-    let tune_evals = guard.protect(make_scalar_int(usize_to_i32(
-        out.tuning_candidates_evaluated,
-        "tuning_candidates_evaluated",
-    )?));
-    let basis_meta = guard.protect(build_r_basis_metadata(&out.basis_metadata)?);
-    let draw_prov = guard.protect(build_r_draw_provenance(&out.draw_provenance)?);
-    let diam = guard.protect(make_scalar_real(out.diameter));
-    let du = guard.protect(make_scalar_str(out.distance_units.as_str())?);
-    let ru = guard.protect(make_scalar_str(out.rate_units.as_str())?);
-    let adv_flags = guard.protect(make_scalar_real(f64::from(out.advisory_flags.0)));
-    let adv_labels = guard.protect(make_str_vec(&out.advisory_flags.labels())?);
+        &opt_usize_slice_to_i32(&out.exceedance_count, out.lr.len(), "exceedance_count")?,
+    )?;
+    b.real("c_ref_norm", out.c_ref_norm);
+    b.real("c_ref_phys", out.c_ref_phys);
+    b.real("c_a_norm", out.c_a_norm);
+    b.real("c_a_phys", out.c_a_phys);
+    b.opt_f64("achieved_avc", out.achieved_avc);
+    b.bool("alternative_is_exact_limit", out.alternative_is_exact_limit);
+    b.finish()
+}
 
-    make_named_list(&[
-        ("LR", lr),
-        ("lr", lr),
-        ("pvalue", pvalue),
-        ("cv_vec", cv_vec),
-        ("cvalue", cv_vec),
-        ("ha_parm", ha_parm),
-        ("ha_param", ha_parm),
-        ("best_tuning_power", best_tuning_power),
-        ("reference_tuning_power", best_tuning_power),
-        ("tied", tied),
-        ("all_directions", all_directions),
-        ("exceedance_count", ex_cnt),
-        ("reject_10", r10),
-        ("reject_05", r05),
-        ("reject_01", r01),
-        ("alternative_strength", alt_str),
-        ("c_ref_norm", c_ref_n),
-        ("c_ref_phys", c_ref_p),
-        ("c_a_norm", c_a_n),
-        ("c_a_phys", c_a_p),
-        ("achieved_avc", ach_avc),
-        ("alternative_is_exact_limit", alt_inf),
-        ("calibration_status", cal_status),
-        ("tuning_status", tune_status),
-        ("tuning_candidates_evaluated", tune_evals),
-        ("basis_metadata", basis_meta),
-        ("draw_provenance", draw_prov),
-        ("diameter", diam),
-        ("distance_units", du),
-        ("rate_units", ru),
-        ("advisory_flags", adv_flags),
-        ("advisories", adv_labels),
-    ])
+unsafe fn build_r_hl_component(comp: &HalfLifeComponent) -> Result<SEXP, String> {
+    let mut b = RListBuilder::new();
+    b.real("t_lo", comp.t_lo);
+    b.real("t_hi", comp.t_hi);
+    b.real("h_lo_norm", comp.h_lo_norm);
+    b.real("h_hi_norm", comp.h_hi_norm);
+    b.real("h_lo_phys", comp.h_lo_phys);
+    b.real("h_hi_phys", comp.h_hi_phys);
+    b.bool("lower_is_zero", comp.lower_is_zero);
+    b.bool("lower_closed", comp.lower_closed);
+    b.bool("upper_is_inf", comp.upper_is_inf);
+    b.bool("upper_inf_from_overflow", comp.upper_inf_from_overflow);
+    b.bool("upper_closed", comp.upper_closed);
+    b.finish()
+}
+
+unsafe fn build_r_hl_bracket(br: &HalfLifeBracket) -> Result<SEXP, String> {
+    let mut b = RListBuilder::new();
+    b.real("initial_t_lo", br.initial_t_lo);
+    b.real("initial_t_hi", br.initial_t_hi);
+    b.real("final_t_lo", br.final_t_lo);
+    b.real("final_t_hi", br.final_t_hi);
+    b.real("h_lo_norm", br.h_lo_norm);
+    b.real("h_hi_norm", br.h_hi_norm);
+    b.real("h_lo_phys", br.h_lo_phys);
+    b.real("h_hi_phys", br.h_hi_phys);
+    b.bool("left_accepted", br.left_accepted);
+    b.usize("bisection_steps", br.bisection_steps)?;
+    b.finish()
 }
 
 unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput) -> Result<SEXP, String> {
-    let mut guard = ProtectGuard::new();
+    let mut b = RListBuilder::new();
     let n_components = out.components.len();
-    let bounds = out.components.into_iter().flatten().collect::<Vec<_>>();
-    let hl_ci_lower = guard.protect(make_scalar_real(out.ci_lower));
-    let hl_ci_upper = guard.protect(make_scalar_real(out.ci_upper));
-    let max_dist = guard.protect(make_scalar_real(out.max_dist));
-    let pv_mat = guard.protect(make_real_vec(&out.pv_mat)?);
-    let hl_grid_ho = guard.protect(make_real_vec(&out.hl_grid_ho)?);
-    let components = guard.protect(make_real_matrix_col_major_from_row_major(
-        &bounds,
-        n_components,
-        2,
-    )?);
-    let tied = guard.protect(make_scalar_bool(out.tied));
-    let all_directions = guard.protect(make_scalar_bool(out.all_directions));
-    let status = guard.protect(make_scalar_str(out.status.as_str())?);
-    let level = guard.protect(make_scalar_real(out.level));
-    let dist_units = guard.protect(make_scalar_str(out.distance_units.as_str())?);
-    let panels = guard.protect(make_scalar_int(usize_to_i32(
-        out.quadrature_panels,
-        "quadrature_panels",
-    )?));
-    let nodes = guard.protect(make_scalar_int(usize_to_i32(
-        out.quadrature_nodes,
-        "quadrature_nodes",
-    )?));
-    let basis_meta = guard.protect(build_r_basis_metadata(&out.basis_metadata)?);
-    let draw_prov = guard.protect(build_r_draw_provenance(&out.draw_provenance)?);
-    let ex_zero = guard.protect(build_r_endpoint_state(&out.exact_zero)?);
-    let ex_inf = guard.protect(build_r_endpoint_state(&out.exact_inf)?);
-    let ex_inf_acc = guard.protect(make_scalar_bool(out.exact_inf.accepted));
-    let ub_is_inf = guard.protect(make_scalar_bool(out.exact_inf.bound_is_extreme));
+    let bounds: Vec<f64> = out.components.into_iter().flatten().collect();
+    b.real("hl_ci_lower", out.ci_lower);
+    b.real("hl_ci_upper", out.ci_upper);
+    b.real("max_dist", out.max_dist);
+    b.real_vec("pv_mat", &out.pv_mat)?;
+    b.real_vec("hl_grid_ho", &out.hl_grid_ho)?;
+    b.real_mat("components", &bounds, n_components, 2)?;
+    b.bool("tied", out.tied);
+    b.bool("all_directions", out.all_directions);
+    b.str("status", out.status.as_str())?;
+    b.real("level", out.level);
+    b.str("distance_units", out.distance_units.as_str())?;
+    b.usize("quadrature_panels", out.quadrature_panels)?;
+    b.usize("quadrature_nodes", out.quadrature_nodes)?;
+    b.push(
+        "basis_metadata",
+        build_r_basis_metadata(&out.basis_metadata)?,
+    );
+    b.push(
+        "draw_provenance",
+        build_r_draw_provenance(&out.draw_provenance)?,
+    );
+    b.push("exact_zero", build_r_endpoint_state(&out.exact_zero)?);
+    b.push("exact_inf", build_r_endpoint_state(&out.exact_inf)?);
+    b.bool("exact_inf_accepted", out.exact_inf.accepted);
+    b.bool("upper_bound_is_inf", out.exact_inf.bound_is_extreme);
 
-    let mut comp_items = Vec::with_capacity(out.component_details.len());
-    for comp in &out.component_details {
-        let mut cg = ProtectGuard::new();
-        let t_lo = cg.protect(make_scalar_real(comp.t_lo));
-        let t_hi = cg.protect(make_scalar_real(comp.t_hi));
-        let hln = cg.protect(make_scalar_real(comp.h_lo_norm));
-        let hhn = cg.protect(make_scalar_real(comp.h_hi_norm));
-        let hlp = cg.protect(make_scalar_real(comp.h_lo_phys));
-        let hhp = cg.protect(make_scalar_real(comp.h_hi_phys));
-        let l0 = cg.protect(make_scalar_bool(comp.lower_is_zero));
-        let lc = cg.protect(make_scalar_bool(comp.lower_closed));
-        let ui = cg.protect(make_scalar_bool(comp.upper_is_inf));
-        let uo = cg.protect(make_scalar_bool(comp.upper_inf_from_overflow));
-        let uc = cg.protect(make_scalar_bool(comp.upper_closed));
-        let item = guard.protect(make_named_list(&[
-            ("t_lo", t_lo),
-            ("t_hi", t_hi),
-            ("h_lo_norm", hln),
-            ("h_hi_norm", hhn),
-            ("h_lo_phys", hlp),
-            ("h_hi_phys", hhp),
-            ("lower_is_zero", l0),
-            ("lower_closed", lc),
-            ("upper_is_inf", ui),
-            ("upper_inf_from_overflow", uo),
-            ("upper_closed", uc),
-        ])?);
-        comp_items.push(item);
-    }
-    let comp_details = guard.protect(make_unnamed_list(&comp_items)?);
+    let comp_items: Vec<SEXP> = out
+        .component_details
+        .iter()
+        .map(|c| Ok(b.guard.protect(build_r_hl_component(c)?)))
+        .collect::<Result<_, String>>()?;
+    b.push("component_details", make_unnamed_list(&comp_items)?);
 
-    let trace_len = out.trace.len();
-    let mut t_vec = Vec::with_capacity(trace_len);
-    let mut hn_vec = Vec::with_capacity(trace_len);
-    let mut hp_vec = Vec::with_capacity(trace_len);
-    let mut exc_vec = Vec::with_capacity(trace_len);
-    let mut b_vec = Vec::with_capacity(trace_len);
-    let mut pv_vec = Vec::with_capacity(trace_len);
-    let mut acc_vec = Vec::with_capacity(trace_len);
-    let mut st_vec = Vec::with_capacity(trace_len);
+    let mut tb = RListBuilder::new();
+    let n_tr = out.trace.len();
+    let (mut t_v, mut hn_v, mut hp_v, mut exc_v, mut b_v, mut pv_v, mut acc_v, mut st_v) = (
+        Vec::with_capacity(n_tr),
+        Vec::with_capacity(n_tr),
+        Vec::with_capacity(n_tr),
+        Vec::with_capacity(n_tr),
+        Vec::with_capacity(n_tr),
+        Vec::with_capacity(n_tr),
+        Vec::with_capacity(n_tr),
+        Vec::with_capacity(n_tr),
+    );
     for e in &out.trace {
-        t_vec.push(e.t);
-        hn_vec.push(e.h_norm);
-        hp_vec.push(e.h_phys);
-        exc_vec.push(match e.exceedance_count {
+        t_v.push(e.t);
+        hn_v.push(e.h_norm);
+        hp_v.push(e.h_phys);
+        exc_v.push(match e.exceedance_count {
             Some(c) => usize_to_i32(c, "exceedance_count")?,
             None => i32::MIN,
         });
-        b_vec.push(usize_to_i32(e.b_draws, "b_draws")?);
-        pv_vec.push(e.pvalue.unwrap_or(f64::NAN));
-        acc_vec.push(e.accepted);
-        st_vec.push(e.stage.as_str());
+        b_v.push(usize_to_i32(e.b_draws, "b_draws")?);
+        pv_v.push(e.pvalue.unwrap_or(f64::NAN));
+        acc_v.push(e.accepted);
+        st_v.push(e.stage.as_str());
     }
-    let tr_t = guard.protect(make_real_vec(&t_vec)?);
-    let tr_hn = guard.protect(make_real_vec(&hn_vec)?);
-    let tr_hp = guard.protect(make_real_vec(&hp_vec)?);
-    let tr_exc = guard.protect(make_int_vec(&exc_vec)?);
-    let tr_b = guard.protect(make_int_vec(&b_vec)?);
-    let tr_pv = guard.protect(make_real_vec(&pv_vec)?);
-    let tr_acc = guard.protect(make_bool_vec(&acc_vec)?);
-    let tr_st = guard.protect(make_str_vec(&st_vec)?);
-    let trace = guard.protect(make_named_list(&[
-        ("t", tr_t),
-        ("h_norm", tr_hn),
-        ("h_phys", tr_hp),
-        ("exceedance_count", tr_exc),
-        ("b_draws", tr_b),
-        ("pvalue", tr_pv),
-        ("accepted", tr_acc),
-        ("stage", tr_st),
-    ])?);
+    tb.real_vec("t", &t_v)?;
+    tb.real_vec("h_norm", &hn_v)?;
+    tb.real_vec("h_phys", &hp_v)?;
+    tb.int_vec("exceedance_count", &exc_v)?;
+    tb.int_vec("b_draws", &b_v)?;
+    tb.real_vec("pvalue", &pv_v)?;
+    tb.bool_vec("accepted", &acc_v)?;
+    tb.str_vec("stage", &st_v)?;
+    b.push("trace", tb.finish()?);
 
-    let mut bracket_items = Vec::with_capacity(out.brackets.len());
-    for br in &out.brackets {
-        let mut bg = ProtectGuard::new();
-        let itl = bg.protect(make_scalar_real(br.initial_t_lo));
-        let ith = bg.protect(make_scalar_real(br.initial_t_hi));
-        let ftl = bg.protect(make_scalar_real(br.final_t_lo));
-        let fth = bg.protect(make_scalar_real(br.final_t_hi));
-        let hln = bg.protect(make_scalar_real(br.h_lo_norm));
-        let hhn = bg.protect(make_scalar_real(br.h_hi_norm));
-        let hlp = bg.protect(make_scalar_real(br.h_lo_phys));
-        let hhp = bg.protect(make_scalar_real(br.h_hi_phys));
-        let la = bg.protect(make_scalar_bool(br.left_accepted));
-        let bs = bg.protect(make_scalar_int(usize_to_i32(
-            br.bisection_steps,
-            "bisection_steps",
-        )?));
-        let item = guard.protect(make_named_list(&[
-            ("initial_t_lo", itl),
-            ("initial_t_hi", ith),
-            ("final_t_lo", ftl),
-            ("final_t_hi", fth),
-            ("h_lo_norm", hln),
-            ("h_hi_norm", hhn),
-            ("h_lo_phys", hlp),
-            ("h_hi_phys", hhp),
-            ("left_accepted", la),
-            ("bisection_steps", bs),
-        ])?);
-        bracket_items.push(item);
-    }
-    let brackets = guard.protect(make_unnamed_list(&bracket_items)?);
-    let adv_flags = guard.protect(make_scalar_real(f64::from(out.advisory_flags.0)));
-    let adv_labels = guard.protect(make_str_vec(&out.advisory_flags.labels())?);
-
-    make_named_list(&[
-        ("hl_ci_lower", hl_ci_lower),
-        ("hl_ci_upper", hl_ci_upper),
-        ("max_dist", max_dist),
-        ("pv_mat", pv_mat),
-        ("hl_grid_ho", hl_grid_ho),
-        ("components", components),
-        ("tied", tied),
-        ("all_directions", all_directions),
-        ("status", status),
-        ("level", level),
-        ("distance_units", dist_units),
-        ("quadrature_panels", panels),
-        ("quadrature_nodes", nodes),
-        ("basis_metadata", basis_meta),
-        ("draw_provenance", draw_prov),
-        ("exact_zero", ex_zero),
-        ("exact_inf", ex_inf),
-        ("exact_inf_accepted", ex_inf_acc),
-        ("upper_bound_is_inf", ub_is_inf),
-        ("component_details", comp_details),
-        ("trace", trace),
-        ("brackets", brackets),
-        ("advisory_flags", adv_flags),
-        ("advisories", adv_labels),
-    ])
+    let br_items: Vec<SEXP> = out
+        .brackets
+        .iter()
+        .map(|br| Ok(b.guard.protect(build_r_hl_bracket(br)?)))
+        .collect::<Result<_, String>>()?;
+    b.push("brackets", make_unnamed_list(&br_items)?);
+    b.real("advisory_flags", f64::from(out.advisory_flags.0));
+    b.str_vec("advisories", &out.advisory_flags.labels())?;
+    b.finish()
 }
 
 unsafe fn build_r_spur_hl_point_list(out: SpurHalfLifePointOutput) -> Result<SEXP, String> {
-    let mut guard = ProtectGuard::new();
-    let h0n = guard.protect(make_scalar_real(out.h0_norm));
-    let h0p = guard.protect(make_scalar_real(out.h0_phys));
-    let t0 = guard.protect(make_scalar_real(out.t0));
-    let has_c = guard.protect(make_scalar_bool(out.has_count));
-    let exc = opt_usize_sexp(&mut guard, out.exceedance_count, "exceedance_count")?;
-    let bd = guard.protect(make_scalar_int(usize_to_i32(out.b_draws, "b_draws")?));
-    let pval = guard.protect(make_scalar_real(out.pvalue));
-    let acc = guard.protect(make_scalar_bool(out.accepted));
-    let lvl = guard.protect(make_scalar_real(out.level));
-    let diam = guard.protect(make_scalar_real(out.diameter));
-    let du = guard.protect(make_scalar_str(out.distance_units.as_str())?);
-    let qp = guard.protect(make_scalar_int(usize_to_i32(
-        out.quadrature_panels,
-        "quadrature_panels",
-    )?));
-    let qn = guard.protect(make_scalar_int(usize_to_i32(
-        out.quadrature_nodes,
-        "quadrature_nodes",
-    )?));
-    let bm = guard.protect(build_r_basis_metadata(&out.basis_metadata)?);
-    let dp = guard.protect(build_r_draw_provenance(&out.draw_provenance)?);
-    let br = guard.protect(make_scalar_str(out.bypass_reason.as_str())?);
-    let af = guard.protect(make_scalar_real(f64::from(out.advisory_flags.0)));
-    let al = guard.protect(make_str_vec(&out.advisory_flags.labels())?);
-    make_named_list(&[
-        ("h0_norm", h0n),
-        ("h0_phys", h0p),
-        ("t0", t0),
-        ("has_count", has_c),
-        ("exceedance_count", exc),
-        ("b_draws", bd),
-        ("pvalue", pval),
-        ("accepted", acc),
-        ("level", lvl),
-        ("diameter", diam),
-        ("distance_units", du),
-        ("quadrature_panels", qp),
-        ("quadrature_nodes", qn),
-        ("basis_metadata", bm),
-        ("draw_provenance", dp),
-        ("bypass_reason", br),
-        ("advisory_flags", af),
-        ("advisories", al),
-    ])
+    let mut b = RListBuilder::new();
+    b.real("h0_norm", out.h0_norm);
+    b.real("h0_phys", out.h0_phys);
+    b.real("t0", out.t0);
+    b.bool("has_count", out.has_count);
+    b.opt_usize("exceedance_count", out.exceedance_count)?;
+    b.usize("b_draws", out.b_draws)?;
+    b.real("pvalue", out.pvalue);
+    b.bool("accepted", out.accepted);
+    b.real("level", out.level);
+    b.real("diameter", out.diameter);
+    b.str("distance_units", out.distance_units.as_str())?;
+    b.usize("quadrature_panels", out.quadrature_panels)?;
+    b.usize("quadrature_nodes", out.quadrature_nodes)?;
+    b.push(
+        "basis_metadata",
+        build_r_basis_metadata(&out.basis_metadata)?,
+    );
+    b.push(
+        "draw_provenance",
+        build_r_draw_provenance(&out.draw_provenance)?,
+    );
+    b.str("bypass_reason", out.bypass_reason.as_str())?;
+    b.real("advisory_flags", f64::from(out.advisory_flags.0));
+    b.str_vec("advisories", &out.advisory_flags.labels())?;
+    b.finish()
 }
 
 enum RSpurDraws {
@@ -712,7 +568,7 @@ unsafe fn resolve_r_spur_draws(
                 Some(_) => return Err("nrep must be a positive integer".to_string()),
             };
             let b_tune = match nrep_tune {
-                None => b_inf,
+                None => 100_000,
                 Some(nt) if nt >= 19 => nt as usize,
                 Some(_) => return Err("nrep_tune must be an integer >= 19".to_string()),
             };
@@ -736,7 +592,9 @@ unsafe fn resolve_r_spur_draws(
             }
             if let Some(nt) = nrep_tune {
                 if nt < 19 || nt as usize != t_m.ncols {
-                    return Err("nrep_tune does not match supplied tuning_draws columns".to_string());
+                    return Err(
+                        "nrep_tune does not match supplied tuning_draws columns".to_string()
+                    );
                 }
             }
             Ok(RSpurDraws::Supplied {
@@ -757,10 +615,7 @@ enum RHalfLifeDraws {
 impl RHalfLifeDraws {
     fn as_core(&self) -> HalfLifeDraws<'_> {
         match self {
-            Self::Seeded { seed, b } => HalfLifeDraws::Seeded {
-                seed: *seed,
-                b: *b,
-            },
+            Self::Seeded { seed, b } => HalfLifeDraws::Seeded { seed: *seed, b: *b },
             Self::Supplied { emat, b } => HalfLifeDraws::Supplied { emat, b: *b },
         }
     }
@@ -836,11 +691,7 @@ unsafe fn run_spur_test_r_impl(
         .into());
     }
     let n_y = y.ncols;
-    let metric = if latlong {
-        Metric::GreatCircleLonLat
-    } else {
-        Metric::Euclidean
-    };
+    let metric = metric_from_latlong(latlong);
 
     let coords_rm = col_major_to_row_major(coords.data, n, d)?;
     let y_rm = col_major_to_row_major(y.data, n, n_y)?;
@@ -868,7 +719,7 @@ unsafe fn run_spur_test_r_impl(
         }
     };
 
-    let req = SpurV06Request {
+    let req = SpurRequest {
         coords: &coords_rm,
         n,
         d,
@@ -884,16 +735,16 @@ unsafe fn run_spur_test_r_impl(
 
     if is_i0 {
         let out = if req.x_in.is_some() {
-            run_spur_i0_resid_v06(&req)
+            run_spur_i0_resid(&req)
         } else {
-            run_spur_i0_v06(&req)
+            run_spur_i0(&req)
         }?;
         Ok(build_r_spur_i0_list(out, n_y)?)
     } else {
         let out = if req.x_in.is_some() {
-            run_spur_i1_resid_v06(&req)
+            run_spur_i1_resid(&req)
         } else {
-            run_spur_i1_v06(&req)
+            run_spur_i1(&req)
         }?;
         Ok(build_r_spur_i1_list(out)?)
     }
@@ -902,172 +753,158 @@ unsafe fn run_spur_test_r_impl(
 #[no_mangle]
 pub unsafe extern "C" fn wrap__rust_build_info() -> SEXP {
     wrap_call(|| {
-        let mut guard = ProtectGuard::new();
-        let version = guard.protect(make_scalar_str(spatial_core::VERSION)?);
-        let package_version = guard.protect(make_scalar_str(env!("CARGO_PKG_VERSION"))?);
-        let spec_version = guard.protect(make_scalar_str(spatial_core::SPEC_VERSION)?);
-        let profile_id = guard.protect(make_scalar_str(spatial_core::PROFILE_ID)?);
-        let rng_id = guard.protect(make_scalar_str(spatial_core::RNG_ID)?);
-        let precision = guard.protect(make_scalar_str("f64")?);
-        let earth_circumference_m =
-            guard.protect(make_scalar_real(spatial_core::EARTH_CIRCUMFERENCE_M));
-        let os = guard.protect(make_scalar_str(std::env::consts::OS)?);
-        let arch = guard.protect(make_scalar_str(std::env::consts::ARCH)?);
-        let linalg_provider = guard.protect(make_scalar_str(spatial_core::linalg_provider())?);
-        let accel = guard.protect(make_scalar_bool(
+        let mut b = RListBuilder::new();
+        b.str("version", spatial_core::VERSION)?;
+        b.str("package_version", env!("CARGO_PKG_VERSION"))?;
+        b.str("spec_version", spatial_core::SPEC_VERSION)?;
+        b.str("profile_id", spatial_core::PROFILE_ID)?;
+        b.str("rng_id", spatial_core::RNG_ID)?;
+        b.str("precision", "f64")?;
+        b.real("earth_circumference_m", spatial_core::EARTH_CIRCUMFERENCE_M);
+        b.str("os", std::env::consts::OS)?;
+        b.str("arch", std::env::consts::ARCH)?;
+        b.str("linalg_provider", spatial_core::linalg_provider())?;
+        b.bool(
+            "inherited_accelerate_state",
             spatial_core::threads::inherited_accelerate_state(),
-        ));
-        let scpc_api_version =
-            guard.protect(make_scalar_int(spatial_core::SCPC_API_VERSION as i32));
-        let spur_api_version =
-            guard.protect(make_scalar_int(spatial_core::SPUR_API_VERSION as i32));
-
-        Ok(make_named_list(&[
-            ("version", version),
-            ("package_version", package_version),
-            ("spec_version", spec_version),
-            ("profile_id", profile_id),
-            ("rng_id", rng_id),
-            ("precision", precision),
-            ("earth_circumference_m", earth_circumference_m),
-            ("os", os),
-            ("arch", arch),
-            ("linalg_provider", linalg_provider),
-            ("inherited_accelerate_state", accel),
-            ("scpc_api_version", scpc_api_version),
-            ("spur_api_version", spur_api_version),
-        ])?)
+        );
+        b.int("scpc_api_version", spatial_core::SCPC_API_VERSION as i32);
+        b.int("spur_api_version", spatial_core::SPUR_API_VERSION as i32);
+        Ok(b.finish()?)
     })
 }
 
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn wrap__rust_run_spur_i0(
+macro_rules! wrap_r_spur_test {
+    ($fn_name:ident, no_x, $is_i0:expr) => {
+        #[no_mangle]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $fn_name(
+            coords: SEXP,
+            latlong: SEXP,
+            y: SEXP,
+            q: SEXP,
+            nrep: SEXP,
+            nrep_tune: SEXP,
+            seed: SEXP,
+            draws: SEXP,
+            tuning_draws: SEXP,
+            nthreads: SEXP,
+        ) -> SEXP {
+            wrap_call(|| {
+                run_spur_test_r_impl(
+                    coords,
+                    latlong,
+                    y,
+                    None,
+                    q,
+                    nrep,
+                    nrep_tune,
+                    seed,
+                    draws,
+                    tuning_draws,
+                    nthreads,
+                    $is_i0,
+                )
+            })
+        }
+    };
+    ($fn_name:ident, with_x, $is_i0:expr) => {
+        #[no_mangle]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $fn_name(
+            coords: SEXP,
+            latlong: SEXP,
+            y: SEXP,
+            x_in: SEXP,
+            q: SEXP,
+            nrep: SEXP,
+            nrep_tune: SEXP,
+            seed: SEXP,
+            draws: SEXP,
+            tuning_draws: SEXP,
+            nthreads: SEXP,
+        ) -> SEXP {
+            wrap_call(|| {
+                run_spur_test_r_impl(
+                    coords,
+                    latlong,
+                    y,
+                    Some(x_in),
+                    q,
+                    nrep,
+                    nrep_tune,
+                    seed,
+                    draws,
+                    tuning_draws,
+                    nthreads,
+                    $is_i0,
+                )
+            })
+        }
+    };
+}
+
+wrap_r_spur_test!(wrap__rust_run_spur_i0, no_x, true);
+wrap_r_spur_test!(wrap__rust_run_spur_i1, no_x, false);
+wrap_r_spur_test!(wrap__rust_run_spur_i0_resid, with_x, true);
+wrap_r_spur_test!(wrap__rust_run_spur_i1_resid, with_x, false);
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+unsafe fn parse_r_hl_common(
     coords: SEXP,
     latlong: SEXP,
     y: SEXP,
     q: SEXP,
     nrep: SEXP,
-    nrep_tune: SEXP,
     seed: SEXP,
     draws: SEXP,
-    tuning_draws: SEXP,
+    level: SEXP,
     nthreads: SEXP,
-) -> SEXP {
-    wrap_call(|| {
-        run_spur_test_r_impl(
-            coords,
-            latlong,
-            y,
-            None,
-            q,
-            nrep,
-            nrep_tune,
-            seed,
-            draws,
-            tuning_draws,
-            nthreads,
-            true,
+) -> Result<
+    (
+        Vec<f64>,
+        usize,
+        usize,
+        Metric,
+        Vec<f64>,
+        usize,
+        RHalfLifeDraws,
+        f64,
+        Option<usize>,
+    ),
+    ScpcError,
+> {
+    let coords = as_f64_matrix(coords, "coords")?;
+    let latlong = as_bool(latlong, "latlong")?;
+    let y_slice = as_f64_slice(y, "y")?;
+    let q_i32 = as_i32(q, "q")?;
+    let q_usize = usize::try_from(q_i32).map_err(|_| "q must be a positive integer".to_string())?;
+    let nrep_opt = as_opt_i32(nrep, "nrep")?;
+    let seed_opt = as_opt_uint32(seed, "seed")?;
+    let level = as_f64(level, "level")?;
+    let nthreads_usize = parse_r_nthreads(as_opt_i32(nthreads, "nthreads")?)?;
+    let (n, d) = (coords.nrows, coords.ncols);
+    if y_slice.len() != n {
+        return Err(format!(
+            "y length {} does not match coords rows n = {n}",
+            y_slice.len()
         )
-    })
-}
-
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn wrap__rust_run_spur_i1(
-    coords: SEXP,
-    latlong: SEXP,
-    y: SEXP,
-    q: SEXP,
-    nrep: SEXP,
-    nrep_tune: SEXP,
-    seed: SEXP,
-    draws: SEXP,
-    tuning_draws: SEXP,
-    nthreads: SEXP,
-) -> SEXP {
-    wrap_call(|| {
-        run_spur_test_r_impl(
-            coords,
-            latlong,
-            y,
-            None,
-            q,
-            nrep,
-            nrep_tune,
-            seed,
-            draws,
-            tuning_draws,
-            nthreads,
-            false,
-        )
-    })
-}
-
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn wrap__rust_run_spur_i0_resid(
-    coords: SEXP,
-    latlong: SEXP,
-    y: SEXP,
-    x_in: SEXP,
-    q: SEXP,
-    nrep: SEXP,
-    nrep_tune: SEXP,
-    seed: SEXP,
-    draws: SEXP,
-    tuning_draws: SEXP,
-    nthreads: SEXP,
-) -> SEXP {
-    wrap_call(|| {
-        run_spur_test_r_impl(
-            coords,
-            latlong,
-            y,
-            Some(x_in),
-            q,
-            nrep,
-            nrep_tune,
-            seed,
-            draws,
-            tuning_draws,
-            nthreads,
-            true,
-        )
-    })
-}
-
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn wrap__rust_run_spur_i1_resid(
-    coords: SEXP,
-    latlong: SEXP,
-    y: SEXP,
-    x_in: SEXP,
-    q: SEXP,
-    nrep: SEXP,
-    nrep_tune: SEXP,
-    seed: SEXP,
-    draws: SEXP,
-    tuning_draws: SEXP,
-    nthreads: SEXP,
-) -> SEXP {
-    wrap_call(|| {
-        run_spur_test_r_impl(
-            coords,
-            latlong,
-            y,
-            Some(x_in),
-            q,
-            nrep,
-            nrep_tune,
-            seed,
-            draws,
-            tuning_draws,
-            nthreads,
-            false,
-        )
-    })
+        .into());
+    }
+    let metric = metric_from_latlong(latlong);
+    let coords_rm = col_major_to_row_major(coords.data, n, d)?;
+    let r_draws = resolve_r_halflife_draws(q_usize, nrep_opt, seed_opt, draws)?;
+    Ok((
+        coords_rm,
+        n,
+        d,
+        metric,
+        y_slice.to_vec(),
+        q_usize,
+        r_draws,
+        level,
+        nthreads_usize,
+    ))
 }
 
 #[no_mangle]
@@ -1084,38 +921,14 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife(
     nthreads: SEXP,
 ) -> SEXP {
     wrap_call(|| {
-        let coords = as_f64_matrix(coords, "coords")?;
-        let latlong = as_bool(latlong, "latlong")?;
-        let y_slice = as_f64_slice(y, "y")?;
-        let q_i32 = as_i32(q, "q")?;
-        let q_usize = usize::try_from(q_i32).map_err(|_| "q must be a positive integer".to_string())?;
-        let nrep_opt = as_opt_i32(nrep, "nrep")?;
-        let seed_opt = as_opt_uint32(seed, "seed")?;
-        let level = as_f64(level, "level")?;
-        let nthreads_usize = parse_r_nthreads(as_opt_i32(nthreads, "nthreads")?)?;
-
-        let n = coords.nrows;
-        let d = coords.ncols;
-        if y_slice.len() != n {
-            return Err(format!(
-                "y length {} does not match coords rows n = {n}",
-                y_slice.len()
-            )
-            .into());
-        }
-        let metric = if latlong {
-            Metric::GreatCircleLonLat
-        } else {
-            Metric::Euclidean
-        };
-        let coords_rm = col_major_to_row_major(coords.data, n, d)?;
-        let r_draws = resolve_r_halflife_draws(q_usize, nrep_opt, seed_opt, draws)?;
-        let out = run_spur_halflife_v06(&SpurHalfLifeV06Request {
+        let (coords_rm, n, d, metric, y_vec, q_usize, r_draws, level, nthreads_usize) =
+            parse_r_hl_common(coords, latlong, y, q, nrep, seed, draws, level, nthreads)?;
+        let out = run_spur_halflife(&SpurHalfLifeRequest {
             coords: &coords_rm,
             n,
             d,
             metric,
-            y: y_slice,
+            y: &y_vec,
             draws: r_draws.as_core(),
             q: q_usize,
             level,
@@ -1141,41 +954,17 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife_point(
     nthreads: SEXP,
 ) -> SEXP {
     wrap_call(|| {
-        let coords = as_f64_matrix(coords, "coords")?;
-        let latlong = as_bool(latlong, "latlong")?;
-        let y_slice = as_f64_slice(y, "y")?;
-        let q_i32 = as_i32(q, "q")?;
-        let q_usize = usize::try_from(q_i32).map_err(|_| "q must be a positive integer".to_string())?;
-        let nrep_opt = as_opt_i32(nrep, "nrep")?;
-        let seed_opt = as_opt_uint32(seed, "seed")?;
         let h0_val = as_f64(h0, "h0")?;
         let normdist = as_bool(normdist, "normdist")?;
-        let level = as_f64(level, "level")?;
-        let nthreads_usize = parse_r_nthreads(as_opt_i32(nthreads, "nthreads")?)?;
-
-        let n = coords.nrows;
-        let d = coords.ncols;
-        if y_slice.len() != n {
-            return Err(format!(
-                "y length {} does not match coords rows n = {n}",
-                y_slice.len()
-            )
-            .into());
-        }
-        let metric = if latlong {
-            Metric::GreatCircleLonLat
-        } else {
-            Metric::Euclidean
-        };
-        let coords_rm = col_major_to_row_major(coords.data, n, d)?;
-        let r_draws = resolve_r_halflife_draws(q_usize, nrep_opt, seed_opt, draws)?;
+        let (coords_rm, n, d, metric, y_vec, q_usize, r_draws, level, nthreads_usize) =
+            parse_r_hl_common(coords, latlong, y, q, nrep, seed, draws, level, nthreads)?;
         let out = run_spur_halflife_point_in_units(
             &SpurHalfLifePointRequest {
                 coords: &coords_rm,
                 n,
                 d,
                 metric,
-                y: y_slice,
+                y: &y_vec,
                 draws: r_draws.as_core(),
                 q: q_usize,
                 h0_norm: h0_val,
@@ -1238,16 +1027,16 @@ pub unsafe extern "C" fn wrap__rust_run_spur_transform(
                     .into());
                 }
                 let dc = cm.ncols;
-                let met = if latlong {
-                    Metric::GreatCircleLonLat
-                } else {
-                    Metric::Euclidean
-                };
-                (Some(col_major_to_row_major(cm.data, n_usize, dc)?), dc, met)
+                (
+                    Some(col_major_to_row_major(cm.data, n_usize, dc)?),
+                    dc,
+                    metric_from_latlong(latlong),
+                )
             }
         };
 
-        let cluster_vec = parse_r_index_slice(cluster_slice, n_usize, "cluster_id", "observations")?;
+        let cluster_vec =
+            parse_r_index_slice(cluster_slice, n_usize, "cluster_id", "observations")?;
         let n_y = y.ncols;
         if y.nrows != n_usize || n_y == 0 {
             return Err(format!(
@@ -1270,20 +1059,15 @@ pub unsafe extern "C" fn wrap__rust_run_spur_transform(
             nthreads: nthreads_usize,
         })?;
 
-        let mut guard = ProtectGuard::new();
-        let transformed =
-            guard.protect(make_real_matrix_col_major_from_row_major(&out.values, n_usize, n_y)?);
-        let rank_sexp = opt_usize_sexp(&mut guard, out.whitening_rank, "whitening_rank")?;
-        let isolated = guard.protect(make_int_vec(&usize_slice_to_i32(
-            &out.isolated_rows,
+        let mut b = RListBuilder::new();
+        b.real_mat("transformed", &out.values, n_usize, n_y)?;
+        b.opt_usize("whitening_rank", out.whitening_rank)?;
+        b.int_vec(
             "isolated_rows",
-            true,
-        )?)?);
-        Ok(make_named_list(&[
-            ("transformed", transformed),
-            ("whitening_rank", rank_sexp),
-            ("isolated_rows", isolated),
-        ])?)
+            &usize_slice_to_i32(&out.isolated_rows, "isolated_rows", true)?,
+        )?;
+        b.str("distance_units", distance_units_from_latlong(latlong))?;
+        Ok(b.finish()?)
     })
 }
 
@@ -1309,7 +1093,8 @@ pub unsafe extern "C" fn wrap__rust_run_spur_pipeline(
         let y_slice = as_f64_slice(y, "y")?;
         let x_in = as_f64_matrix(x_in, "x_in")?;
         let q_i32 = as_i32(q, "q")?;
-        let q_usize = usize::try_from(q_i32).map_err(|_| "q must be a positive integer".to_string())?;
+        let q_usize =
+            usize::try_from(q_i32).map_err(|_| "q must be a positive integer".to_string())?;
         let nrep_opt = as_opt_i32(nrep, "nrep")?;
         let nrep_tune_opt = as_opt_i32(nrep_tune, "nrep_tune")?;
         let seed_opt = as_opt_uint32(seed, "seed")?;
@@ -1341,11 +1126,7 @@ pub unsafe extern "C" fn wrap__rust_run_spur_pipeline(
         }
         let k_x = x_in.ncols;
         let n_tr = transform_vars.ncols;
-        let metric = if latlong {
-            Metric::GreatCircleLonLat
-        } else {
-            Metric::Euclidean
-        };
+        let metric = metric_from_latlong(latlong);
 
         let coords_rm = col_major_to_row_major(coords.data, n, d)?;
         let x_rm = col_major_to_row_major(x_in.data, n, k_x)?;
@@ -1359,7 +1140,7 @@ pub unsafe extern "C" fn wrap__rust_run_spur_pipeline(
         )?;
         let tr_rm = col_major_to_row_major(transform_vars.data, n, n_tr)?;
 
-        let out = run_spur_pipeline_v06(&SpurPipelineV06Request {
+        let out = run_spur_pipeline(&SpurPipelineRequest {
             coords: &coords_rm,
             n,
             d,
@@ -1374,28 +1155,14 @@ pub unsafe extern "C" fn wrap__rust_run_spur_pipeline(
             nthreads: nthreads_usize,
         })?;
 
-        let mut guard = ProtectGuard::new();
-        let i0 = guard.protect(build_r_spur_i0_list(out.i0, 1)?);
-        let i1 = guard.protect(build_r_spur_i1_list(out.i1)?);
-        let i0resid = guard.protect(build_r_spur_i0_list(out.i0resid, 1)?);
-        let i1resid = guard.protect(build_r_spur_i1_list(out.i1resid)?);
-        let tr_mat = guard.protect(make_real_matrix_col_major_from_row_major(
-            &out.transformed_vars,
-            n,
-            n_tr,
-        )?);
-        let rank_sexp = guard.protect(make_scalar_int(usize_to_i32(
-            out.whitening_rank,
-            "whitening_rank",
-        )?));
-        Ok(make_named_list(&[
-            ("i0", i0),
-            ("i1", i1),
-            ("i0resid", i0resid),
-            ("i1resid", i1resid),
-            ("transformed_vars", tr_mat),
-            ("whitening_rank", rank_sexp),
-        ])?)
+        let mut b = RListBuilder::new();
+        b.push("i0", build_r_spur_i0_list(out.i0, 1)?);
+        b.push("i1", build_r_spur_i1_list(out.i1)?);
+        b.push("i0resid", build_r_spur_i0_list(out.i0resid, 1)?);
+        b.push("i1resid", build_r_spur_i1_list(out.i1resid)?);
+        b.real_mat("transformed_vars", &out.transformed_vars, n, n_tr)?;
+        b.usize("whitening_rank", out.whitening_rank)?;
+        Ok(b.finish()?)
     })
 }
 
@@ -1437,7 +1204,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         let nthreads = as_opt_i32(nthreads, "nthreads")?;
         let inference = as_str(inference, "inference")?;
         let method = as_str(method, "method")?;
-        let seed = as_opt_f64(seed, "seed")?;
+        let seed = as_opt_uint32(seed, "seed")?;
         let landmarks = as_i32(landmarks, "landmarks")?;
         let samples = as_i32(samples, "samples")?;
         let cv_tolerance = as_f64(cv_tolerance, "cv_tolerance")?;
@@ -1475,11 +1242,6 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         if !cv_tolerance.is_finite() || cv_tolerance <= 0.0 {
             return Err("cv_tolerance must be finite and strictly positive".into());
         }
-        let seed = match seed {
-            None => None,
-            Some(s) if (0.0..4_294_967_296.0).contains(&s) && s.fract() == 0.0 => Some(s as u32),
-            _ => return Err("seed must be an integer in [0, 2^32)".into()),
-        };
         let inference = match inference {
             "conditional_ols" => ScpcInference::ConditionalOls,
             "conditional_2sls" => ScpcInference::ConditionalTwoStageLeastSquares,

@@ -197,7 +197,7 @@ mod tests {
         }
 
         // Warm both the cached multi-thread pool and verify owner PID tracking in parent.
-        let parent_threads = run_with_threads(Some(2), || rayon::current_num_threads()).unwrap();
+        let parent_threads = run_with_threads(Some(2), rayon::current_num_threads).unwrap();
         assert_eq!(parent_threads, 2);
         assert!(!is_forked_after_pool_init());
 

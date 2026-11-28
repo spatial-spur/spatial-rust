@@ -6,8 +6,6 @@
 pub enum DistanceUnits {
     InputUnits = 0,
     Meters = 1,
-    /// Legacy 0.5.0 fractional Earth-circumference representation (bridge compatibility only).
-    EarthCircumferences = 2,
 }
 
 impl DistanceUnits {
@@ -15,7 +13,6 @@ impl DistanceUnits {
         match self {
             Self::InputUnits => "input_units",
             Self::Meters => "meters",
-            Self::EarthCircumferences => "earth_circumferences",
         }
     }
 }
@@ -26,8 +23,6 @@ impl DistanceUnits {
 pub enum RateUnits {
     InverseInputUnits = 0,
     InverseMeters = 1,
-    /// Legacy 0.5.0 fractional Earth-circumference rate representation.
-    InverseEarthCircumferences = 2,
 }
 
 impl RateUnits {
@@ -35,7 +30,6 @@ impl RateUnits {
         match self {
             Self::InverseInputUnits => "1/input_units",
             Self::InverseMeters => "1/m",
-            Self::InverseEarthCircumferences => "1/earth_circumference",
         }
     }
 }
@@ -48,6 +42,7 @@ pub enum CalibrationStatus {
     ExactLimitOnly = 1,
     UninformativeWithinProfile = 2,
     DegenerateVariance = 3,
+    PointNull = 4,
 }
 
 impl CalibrationStatus {
@@ -57,6 +52,7 @@ impl CalibrationStatus {
             Self::ExactLimitOnly => "exact_limit_only",
             Self::UninformativeWithinProfile => "uninformative_within_profile",
             Self::DegenerateVariance => "degenerate_variance",
+            Self::PointNull => "point_null",
         }
     }
 }
@@ -69,7 +65,6 @@ pub enum TuningStatus {
     TargetToleranceNotMet = 1,
     NoEvaluatedBracket = 2,
     UninformativeWithinProfile = 3,
-    NotApplicable = 4,
 }
 
 impl TuningStatus {
@@ -79,7 +74,6 @@ impl TuningStatus {
             Self::TargetToleranceNotMet => "target_tolerance_not_met",
             Self::NoEvaluatedBracket => "no_evaluated_bracket",
             Self::UninformativeWithinProfile => "uninformative_within_profile",
-            Self::NotApplicable => "not_applicable",
         }
     }
 }
@@ -192,9 +186,8 @@ impl AdvisoryFlags {
     pub const REFERENCE_POWER_UNATTAINED: u32 = 1 << 5;
     pub const UNINFORMATIVE_WITHIN_PROFILE: u32 = 1 << 6;
     pub const ENDPOINT_RESOLUTION_LIMIT: u32 = 1 << 7;
-    pub const ZERO_SCPC_VARIANCE: u32 = 1 << 8;
-    pub const EXACT_LIMIT_ONLY: u32 = 1 << 9;
-    pub const NYSTROM_APPROXIMATION: u32 = 1 << 10;
+    pub const EXACT_LIMIT_ONLY: u32 = 1 << 8;
+    pub const NYSTROM_APPROXIMATION: u32 = 1 << 9;
 
     pub const fn empty() -> Self {
         Self(0)
@@ -229,7 +222,6 @@ impl AdvisoryFlags {
                 "uninformative_within_profile",
             ),
             (Self::ENDPOINT_RESOLUTION_LIMIT, "endpoint_resolution_limit"),
-            (Self::ZERO_SCPC_VARIANCE, "zero_scpc_variance"),
             (Self::EXACT_LIMIT_ONLY, "exact_limit_only"),
             (Self::NYSTROM_APPROXIMATION, "nystrom_approximation"),
         ];

@@ -554,7 +554,7 @@ mod tests {
 
         // Stata latlong: s_1=lat, s_2=lon (meter-native 0.6.0)
         let mut coords_lat_lon = Vec::with_capacity(n * 2);
-        for pair in coords_lon_lat.chunks_exact(2) {
+        for pair in coords_lon_lat.as_chunks::<2>().0 {
             coords_lat_lon.extend_from_slice(&[pair[1], pair[0]]);
         }
         let out_geo = run_model_scpc(
@@ -863,8 +863,7 @@ mod tests {
         let err = fixture_inputs(
             m_obs, m_obs, false, 2, p, &b, &bread, &scores, &x_irrel, &z_irrel, None,
         )
-        .err()
-        .expect("irrelevant instrument must fail rank check");
+        .expect_err("irrelevant instrument must fail rank check");
         assert!(err.contains("rank deficient"), "unexpected err: {err}");
 
         // Case 3: Pure numerical roundoff overlap (~1e-13) must also fail 1e-10 SVD rank check
@@ -883,8 +882,7 @@ mod tests {
             &z_roundoff,
             None,
         )
-        .err()
-        .expect("1e-13 roundoff overlap must fail 1e-10 relative SVD check");
+        .expect_err("1e-13 roundoff overlap must fail 1e-10 relative SVD check");
         assert!(
             err_roundoff.contains("rank deficient"),
             "unexpected err: {err_roundoff}"
@@ -906,8 +904,7 @@ mod tests {
             &[1e-13, 1.0, 0.0],
             None,
         )
-        .err()
-        .expect("one nearly orthogonal instrument must fail rank validation");
+        .expect_err("one nearly orthogonal instrument must fail rank validation");
         assert!(err.contains("rank deficient"), "unexpected err: {err}");
     }
 
@@ -986,12 +983,11 @@ mod tests {
         let b = [1.2, 0.4];
         let bread = [1.0 / m_obs as f64, 0.0, 0.0, 1.0 / m_obs as f64];
         let design = StataDesign::from_columns(m_obs, p, true, 0, 0, &x_raw, &[]).unwrap();
-        #[allow(deprecated)]
         let loaded = LoadedStataScpc {
             n_sites,
             n_obs: m_obs,
             coords: coords_cl,
-            metric: Metric::GreatCircleFractionLatLon,
+            metric: Metric::GreatCircleLatLon,
             b: b.to_vec(),
             bread: bread.to_vec(),
             cluster_id: Some(cid),
@@ -1043,16 +1039,27 @@ mod tests {
         let design = StataDesign::from_columns(n, p, true, 0, 0, &x_raw, &[]).unwrap();
         let (scores, _) =
             spatial_core::preparation::regression_scores(&design.x, &u_orth, p, None).unwrap();
-        assert!(fitted::verify_normal_equations(&scores, &u_orth, &design.x, &b, false, 0.0, n, p).is_ok());
+        assert!(
+            fitted::verify_normal_equations(&scores, &u_orth, &design.x, &b, false, 0.0, n, p)
+                .is_ok()
+        );
 
         // Swapping two elements preserves RSS = sum(u_orth^2) identically while breaking X'u = 0.
         let mut u_stale = u_orth.clone();
         u_stale.swap(0, 1);
         let (stale_scores, _) =
             spatial_core::preparation::regression_scores(&design.x, &u_stale, p, None).unwrap();
-        let err =
-            fitted::verify_normal_equations(&stale_scores, &u_stale, &design.x, &b, false, 0.0, n, p)
-                .unwrap_err();
+        let err = fitted::verify_normal_equations(
+            &stale_scores,
+            &u_stale,
+            &design.x,
+            &b,
+            false,
+            0.0,
+            n,
+            p,
+        )
+        .unwrap_err();
         assert!(err.contains("normal equations"), "unexpected err: {err}");
 
         // Tiny outcome units (1e-12) must still reject swapped-residual stale fits.
@@ -1071,7 +1078,10 @@ mod tests {
             p,
         )
         .unwrap_err();
-        assert!(tiny_err.contains("normal equations"), "unexpected err: {tiny_err}");
+        assert!(
+            tiny_err.contains("normal equations"),
+            "unexpected err: {tiny_err}"
+        );
 
         // Large outcome offsets (e.g. 1e11) introduce O(eps * 1e11) cancellation in u = y - yhat;
         // valid untouched regress and areg fits must pass even when yhat cancels in areg.
@@ -1112,9 +1122,16 @@ mod tests {
         let zero_u = vec![0.0; n];
         let (zero_scores, _) =
             spatial_core::preparation::regression_scores(&design.x, &zero_u, p, None).unwrap();
-        assert!(
-            fitted::verify_normal_equations(&zero_scores, &zero_u, &design.x, &b, false, 1.0, n, p)
-                .is_ok()
-        );
+        assert!(fitted::verify_normal_equations(
+            &zero_scores,
+            &zero_u,
+            &design.x,
+            &b,
+            false,
+            1.0,
+            n,
+            p
+        )
+        .is_ok());
     }
 }

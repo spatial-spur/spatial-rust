@@ -35,9 +35,14 @@ fn betainc(a: f64, b: f64, x: f64) -> f64 {
     if x > (a + 1.0) / (a + b + 2.0) {
         return 1.0 - betainc(b, a, 1.0 - x);
     }
-    let front = (a * x.ln() + b * (-x).ln_1p() - (ln_gamma_test(a) + ln_gamma_test(b) - ln_gamma_test(a + b))).exp() / a;
+    let front = (a * x.ln() + b * (-x).ln_1p()
+        - (ln_gamma_test(a) + ln_gamma_test(b) - ln_gamma_test(a + b)))
+    .exp()
+        / a;
     let mut c = 1.0_f64;
-    let mut d = (1.0 - (a + b) * x / (a + 1.0)).clamp(f64::MIN_POSITIVE, f64::MAX).recip();
+    let mut d = (1.0 - (a + b) * x / (a + 1.0))
+        .clamp(f64::MIN_POSITIVE, f64::MAX)
+        .recip();
     let mut h = d;
     for m in 1..=200 {
         let mf = m as f64;
@@ -185,6 +190,7 @@ fn load_bench_csv(name: &str) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     (y, x, coords)
 }
 
+#[allow(clippy::type_complexity)]
 fn prepare_bench_ols(
     y: &[f64],
     x: &[f64],
@@ -456,7 +462,13 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         [1.5473280763431876, 0.09650902048915827, 16.032989128897157],
         [-0.6589528089605742, 0.10738682321940547, -6.13625386435211],
     ];
-    for (row, expected) in out_euclid.scpcstats.chunks_exact(6).zip(expected_stats) {
+    for (row, expected) in out_euclid
+        .scpcstats
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .zip(expected_stats)
+    {
         for (got, exp) in row.iter().zip(expected) {
             assert!(
                 (got - exp).abs() <= 1e-3 * exp.abs().max(1.0),
@@ -662,7 +674,7 @@ fn exact_scpc_matches_release_score_statistics_bench_1000() {
         [1.745699446088806, 0.0697326838936868, 25.03416401913148],
         [-0.9039531747843945, 0.037101498337623266, -24.3643306951765],
     ];
-    for (row, expected) in out.scpcstats.chunks_exact(6).zip(expected_stats) {
+    for (row, expected) in out.scpcstats.as_chunks::<6>().0.iter().zip(expected_stats) {
         assert!((row[0] - expected[0]).abs() < 1e-12);
         for (got, exp) in row.iter().zip(expected) {
             assert!(
@@ -1189,7 +1201,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
     let (_, _, u_iv_dum, v_iv_dum) = build_iv_proj(&x_full_dum, &z_full_dum, 2 + n_fe);
 
     // Compute IV coefficients & influence functions
-    let mut pzy = vec![0.0; 2];
+    let mut pzy = [0.0; 2];
     for i in 0..n_obs {
         pzy[0] += pzx_dm[i * 2] * y_dm[i];
         pzy[1] += pzx_dm[i * 2 + 1] * y_dm[i];
@@ -1463,8 +1475,10 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
         assert!((out_1.cvfin - out_4.cvfin).abs() < 1e-12);
         for (row1, row4) in out_1
             .scpcstats
-            .chunks_exact(6)
-            .zip(out_4.scpcstats.chunks_exact(6))
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .zip(out_4.scpcstats.as_chunks::<6>().0.iter())
         {
             assert!(row1[1] > 0.0 && row1[4] < row1[0] && row1[0] < row1[5]);
             assert!(row1[3] >= 0.0 && row1[3] <= 1.0);
@@ -1726,7 +1740,7 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
     let mut probability = ProbabilityWorkspace::new(out_iv.q);
     let root_q = (out_iv.q as f64).sqrt();
     let old_p = probability
-        .evaluate(&omega, out_iv.q + 1, 14.50861818 / root_q)
+        .evaluate(omega, out_iv.q + 1, 14.50861818 / root_q)
         .unwrap();
     assert!(
         (old_p - 0.07143375445).abs() < 1e-8,
@@ -1734,7 +1748,7 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
     );
     let corrected_p = probability
         .evaluate(
-            &omega,
+            omega,
             out_iv.q + 1,
             out_iv.scpccvs.as_ref().unwrap()[6] / root_q,
         )
@@ -1811,8 +1825,8 @@ fn probability_workspace_handles_equicorrelated_zero_cv_and_extreme_scales() {
     // Exact SCPC integral references for 5x5 equicorrelated covariance (rho = 0.5).
     // Analytical DPR1 eigenvalues: mu0=2.5 (w0=0.4), mu1..3=0.5 (w=0), s=0.6.
     let prob_refs = [
-        (1.0_f64, 9.98925194663871224e-02_f64),
-        (1e-6_f64, 1.0_f64 - 1.28265778655618448e-06_f64),
+        (1.0_f64, 9.989_251_946_638_712e-2_f64),
+        (1e-6_f64, 1.0_f64 - 1.282_657_786_556_184_5e-6_f64),
     ];
     for (cv, expected) in prob_refs {
         let got = ws5.evaluate(&eq, n5, cv).unwrap();
@@ -1871,11 +1885,8 @@ fn probability_workspace_handles_equicorrelated_zero_cv_and_extreme_scales() {
         let log_rd_ref = 2.0 * cv.ln() + (0.5_f64).ln() - lam_ref.ln();
         let mut l_sorted = l_buf.clone();
         l_sorted.sort_by(|a, b| a.total_cmp(b));
-        for i in 0..3 {
-            assert!(
-                (l_sorted[i] - log_rd_ref).abs() < 1e-12,
-                "cv={cv} rd mismatch"
-            );
+        for &val in l_sorted.iter().take(3) {
+            assert!((val - log_rd_ref).abs() < 1e-12, "cv={cv} rd mismatch");
         }
         assert!(
             (l_sorted[3] - log_r0_ref).abs() < 1e-12,
@@ -1924,8 +1935,7 @@ fn probability_workspace_handles_equicorrelated_zero_cv_and_extreme_scales() {
 
     // 5. Extreme log-span mesh obeys overflow & 512-cap safely.
     let extreme = [0.0, 1e-18, 1.0];
-    let extreme_geom =
-        UnitDiameterGeometry::new(&extreme, 3, 1, Metric::Euclidean, true).unwrap();
+    let extreme_geom = UnitDiameterGeometry::new(&extreme, 3, 1, Metric::Euclidean, true).unwrap();
     let grid = DecayMesh::build(&extreme_geom, 0.03, false).unwrap();
     assert!(grid.rates_norm.len() > 2 && grid.rates_norm.iter().all(|&v| v.is_finite()));
 }
@@ -1986,12 +1996,7 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         xtx[3] += x6[2 * i + 1] * x6[2 * i + 1];
     }
     let det = xtx[0] * xtx[3] - xtx[1] * xtx[2];
-    let inv = [
-        xtx[3] / det,
-        -xtx[1] / det,
-        -xtx[2] / det,
-        xtx[0] / det,
-    ];
+    let inv = [xtx[3] / det, -xtx[1] / det, -xtx[2] / det, xtx[0] / det];
     let resid = [0.5, -0.4, 0.1, 0.2, -0.3, -0.1];
     let mut wj6 = vec![0.0; 12];
     for i in 0..6 {
@@ -2022,7 +2027,9 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
     })
     .unwrap();
     let dm = distance_matrix(&sites, 6, 2, Metric::Euclidean).unwrap();
-    let locs = Distances::new(&sites, 6, 2, Metric::Euclidean).unwrap().locations();
+    let locs = Distances::new(&sites, 6, 2, Metric::Euclidean)
+        .unwrap()
+        .locations();
     let cal_steps = &out6.mesh_rates_phys;
     let c_upper = (out6.cmax * 100.0).max(36.0 / 0.01);
     let mut dense_steps = Vec::new();
@@ -2045,9 +2052,10 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         cal_steps.len()
     );
     let mut ws = ProbabilityWorkspace::new(out6.q);
-    let omega_grid = test_covariance_grids(&dm, 6, &[&out6.wfin], &[out6.q + 1], &dense_steps, &locs)
-        .unwrap()
-        .remove(0);
+    let omega_grid =
+        test_covariance_grids(&dm, 6, &[&out6.wfin], &[out6.q + 1], &dense_steps, &locs)
+            .unwrap()
+            .remove(0);
     let (max_p, _) = ws
         .maximum(
             &omega_grid,
@@ -2057,7 +2065,10 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
             None,
         )
         .unwrap();
-    assert!(max_p <= 0.051, "6-site off-grid size exceeded bound: {max_p}");
+    assert!(
+        max_p <= 0.051,
+        "6-site off-grid size exceeded bound: {max_p}"
+    );
 }
 
 #[test]

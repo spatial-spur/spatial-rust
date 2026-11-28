@@ -87,7 +87,7 @@ program scpc, eclass sortpreserve
     local rng_id "`r(rng_id)'"
     tempvar esample residual
     quietly gen byte `esample' = e(sample)
-    _spatial_spur coords, sample(`esample') `latlong' minobs(5)
+    _spatial_spur coords, sample(`esample') `latlong' minobs(2)
     local coords `r(coords)'
     local d = r(d)
     local n_sites = r(n)
@@ -306,7 +306,7 @@ program scpc, eclass sortpreserve
             as text "  samples = " as result `samples'
     }
     if `meta'[1,5] == 1 {
-        di as text "Note: Spatial correlation matrix had tied boundary eigenvalues; critical values reflect a randomized eigenspace basis."
+        di as text "Note: Leading spatial eigenvalues exhibited a numerical tie."
     }
     if "`inference'" == "conditional_2sls" {
         di as text "Note: Conditional 2SLS SCPC inference assumes strong first-stage identification; under weak instruments use Anderson-Rubin inference on reduced-form projections."

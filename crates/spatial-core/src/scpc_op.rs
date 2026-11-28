@@ -225,6 +225,87 @@ fn normalize_covariance_basis(mut weights: Vec<f64>) -> Vec<f64> {
 #[allow(clippy::too_many_arguments)]
 pub type Residualize<'a> = dyn Fn(&mut [f64], usize) -> Result<(), CoreError> + 'a;
 
+struct ScpcCommon<'a> {
+    coords: &'a [f64],
+    n: usize,
+    d: usize,
+    metric: Metric,
+    avc: f64,
+    uncond: bool,
+    cvs: bool,
+    coef: &'a [f64],
+    wj: &'a [f64],
+    cluster_id: Option<&'a [usize]>,
+    fe_id: Option<&'a [usize]>,
+    xj: Option<&'a [f64]>,
+    xjs: Option<&'a [f64]>,
+    proj_u: Option<&'a [f64]>,
+    proj_v: Option<&'a [f64]>,
+    proj_rank: usize,
+    cv_tolerance: f64,
+    nthreads: Option<usize>,
+}
+
+impl<'a> From<&'a ExactScpcRequest<'a>> for ScpcCommon<'a> {
+    fn from(r: &'a ExactScpcRequest<'a>) -> Self {
+        Self {
+            coords: r.coords,
+            n: r.n,
+            d: r.d,
+            metric: r.metric,
+            avc: r.avc,
+            uncond: r.uncond,
+            cvs: r.cvs,
+            coef: r.coef,
+            wj: r.wj,
+            cluster_id: r.cluster_id,
+            fe_id: r.fe_id,
+            xj: r.xj,
+            xjs: r.xjs,
+            proj_u: r.proj_u,
+            proj_v: r.proj_v,
+            proj_rank: r.proj_rank,
+            cv_tolerance: r.cv_tolerance,
+            nthreads: r.nthreads,
+        }
+    }
+}
+
+impl<'a> From<&'a ApproxScpcRequest<'a>> for ScpcCommon<'a> {
+    fn from(r: &'a ApproxScpcRequest<'a>) -> Self {
+        Self {
+            coords: r.coords,
+            n: r.n,
+            d: r.d,
+            metric: r.metric,
+            avc: r.avc,
+            uncond: r.uncond,
+            cvs: r.cvs,
+            coef: r.coef,
+            wj: r.wj,
+            cluster_id: r.cluster_id,
+            fe_id: r.fe_id,
+            xj: r.xj,
+            xjs: r.xjs,
+            proj_u: r.proj_u,
+            proj_v: r.proj_v,
+            proj_rank: r.proj_rank,
+            cv_tolerance: r.cv_tolerance,
+            nthreads: r.nthreads,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScpcMode {
+    Exact,
+    Nystrom {
+        seed: u32,
+        landmarks: usize,
+        samples: usize,
+    },
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_conditional_basis(
@@ -241,49 +322,70 @@ fn build_conditional_basis(
     proj_v: Option<&[f64]>,
     proj_rank: usize,
 ) -> Result<Vec<f64>, CoreError> {
-    conditional_basis(
-        wfin, n, q, cluster_id, fe_id, xj, xjs, k_use, col_j, proj_u, proj_v, proj_rank, None,
-    )
+    let common = ScpcCommon {
+        coords: &[],
+        n,
+        d: 1,
+        metric: Metric::Euclidean,
+        avc: 0.03,
+        uncond: false,
+        cvs: false,
+        coef: &xjs[..k_use],
+        wj: &[],
+        cluster_id,
+        fe_id,
+        xj: Some(xj),
+        xjs: Some(xjs),
+        proj_u,
+        proj_v,
+        proj_rank,
+        cv_tolerance: 0.001,
+        nthreads: None,
+    };
+    conditional_basis(wfin, q, &common, xj, xjs, col_j, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn conditional_basis(
     wfin: &[f64],
-    n: usize,
     q: usize,
-    cluster_id: Option<&[usize]>,
-    fe_id: Option<&[usize]>,
+    common: &ScpcCommon<'_>,
     xj: &[f64],
     xjs: &[f64],
-    k_use: usize,
     col_j: usize,
-    proj_u: Option<&[f64]>,
-    proj_v: Option<&[f64]>,
-    proj_rank: usize,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<Vec<f64>, CoreError> {
+    let n = common.n;
+    let k_use = common.coef.len();
+    let cluster_id = common.cluster_id;
+    let fe_id = common.fe_id;
+    let proj_u = common.proj_u;
+    let proj_v = common.proj_v;
+    let proj_rank = common.proj_rank;
     let width = q + 1;
     let mut wx = vec![0.0; checked_len(&[n, width])?];
+    let m_obs = xj.len() / k_use;
+    let site = |i| cluster_id.map_or(i, |ids| ids[i]);
+    let mut diag_g = vec![0.0_f64; n];
+    for i in 0..m_obs {
+        diag_g[site(i)] += xj[i * k_use + col_j] * xjs[i * k_use + col_j];
+    }
+    for g in 0..n {
+        wx[g * width] = diag_g[g] * wfin[g * width];
+    }
     let pre_frob;
 
     if fe_id.is_some() || residualize.is_some() {
-        let m_obs = xj.len() / k_use;
-        let site = |i| cluster_id.map_or(i, |ids| ids[i]);
         let mut weighted = crate::zeroed(&[m_obs, q], "fixed-effect spatial directions")?;
-        let mut diagonal = vec![0.; n];
         for i in 0..m_obs {
             let g = site(i);
             let x = xj[i * k_use + col_j];
-            diagonal[g] += x * xjs[i * k_use + col_j];
             for c in 0..q {
                 weighted[i * q + c] = wfin[g * width + 1 + c] * x;
             }
         }
-        for g in 0..n {
-            wx[g * width] = diagonal[g] * wfin[g * width];
-        }
         pre_frob = {
-            let diag = diagonal.as_slice();
+            let diag = diag_g.as_slice();
             scaled_norm((0..n).flat_map(|g| (0..q).map(move |c| diag[g] * wfin[g * width + 1 + c])))
         };
         if let Some(project) = residualize {
@@ -313,110 +415,53 @@ fn conditional_basis(
                 wx[g * width + 1 + c] += xjs[i * k_use + col_j] * row[c];
             }
         }
-    } else if let Some(cl_id) = cluster_id {
-        let mut diag_g = vec![0.0_f64; n];
-        for (i, &g) in cl_id.iter().enumerate() {
-            diag_g[g] += xj[i * k_use + col_j] * xjs[i * k_use + col_j];
-        }
+    } else if q > 0 {
+        let mut b_q = vec![0.0_f64; checked_len(&[n, q])?];
         for g in 0..n {
-            wx[g * width] = wfin[g * width] * diag_g[g];
-        }
-
-        if q > 0 {
-            let mut b_q = vec![0.0_f64; checked_len(&[n, q])?];
-            for g in 0..n {
-                b_q[g * q..(g + 1) * q].copy_from_slice(&wfin[g * width + 1..g * width + 1 + q]);
-            }
+            b_q[g * q..(g + 1) * q].copy_from_slice(&wfin[g * width + 1..g * width + 1 + q]);
             for c in 0..q {
-                for g in 0..n {
-                    wx[g * width + 1 + c] = diag_g[g] * b_q[g * q + c];
-                }
+                wx[g * width + 1 + c] = diag_g[g] * b_q[g * q + c];
             }
-            pre_frob = {
-                let wx_ref = wx.as_slice();
-                scaled_norm((0..n).flat_map(|g| (1..width).map(move |c| wx_ref[g * width + c])))
-            };
+        }
+        pre_frob = {
+            let wx_ref = wx.as_slice();
+            scaled_norm((0..n).flat_map(|g| (1..width).map(move |c| wx_ref[g * width + c])))
+        };
 
-            if proj_rank > 0 {
-                let u = proj_u.ok_or(CoreError::invalid_input(
-                    "missing conditional projection U factor",
-                ))?;
-                let v = proj_v.ok_or(CoreError::invalid_input(
-                    "missing conditional projection V factor",
-                ))?;
-                let mut u_cl = vec![0.0_f64; checked_len(&[n, proj_rank])?];
-                let mut v_cl = vec![0.0_f64; checked_len(&[n, proj_rank])?];
-                for (i, &g) in cl_id.iter().enumerate() {
-                    let xj_i = xj[i * k_use + col_j];
-                    let xjs_i = xjs[i * k_use + col_j];
-                    let u_row = &u[i * proj_rank..(i + 1) * proj_rank];
-                    let v_row = &v[i * proj_rank..(i + 1) * proj_rank];
-                    let uc_row = &mut u_cl[g * proj_rank..(g + 1) * proj_rank];
-                    let vc_row = &mut v_cl[g * proj_rank..(g + 1) * proj_rank];
-                    for l in 0..proj_rank {
-                        uc_row[l] += xjs_i * u_row[l];
-                        vc_row[l] += xj_i * v_row[l];
-                    }
-                }
-                let mut vt_bq = vec![0.0_f64; checked_len(&[proj_rank, q])?];
-                let mut corr = vec![0.0_f64; checked_len(&[n, q])?];
-                linalg::multiply(&v_cl, &b_q, &mut vt_bq, proj_rank, n, q, true);
-                linalg::multiply(&u_cl, &vt_bq, &mut corr, n, proj_rank, q, false);
-                for g in 0..n {
-                    for c in 0..q {
-                        wx[g * width + 1 + c] -= corr[g * q + c];
-                    }
+        if proj_rank > 0 {
+            let u = proj_u.ok_or(CoreError::invalid_input(
+                "missing conditional projection U factor",
+            ))?;
+            let v = proj_v.ok_or(CoreError::invalid_input(
+                "missing conditional projection V factor",
+            ))?;
+            let mut u_cl = vec![0.0_f64; checked_len(&[n, proj_rank])?];
+            let mut v_cl = vec![0.0_f64; checked_len(&[n, proj_rank])?];
+            for i in 0..m_obs {
+                let g = site(i);
+                let xj_i = xj[i * k_use + col_j];
+                let xjs_i = xjs[i * k_use + col_j];
+                let u_row = &u[i * proj_rank..(i + 1) * proj_rank];
+                let v_row = &v[i * proj_rank..(i + 1) * proj_rank];
+                let uc_row = &mut u_cl[g * proj_rank..(g + 1) * proj_rank];
+                let vc_row = &mut v_cl[g * proj_rank..(g + 1) * proj_rank];
+                for l in 0..proj_rank {
+                    uc_row[l] += xjs_i * u_row[l];
+                    vc_row[l] += xj_i * v_row[l];
                 }
             }
-        } else {
-            pre_frob = 0.0;
+            let mut vt_bq = vec![0.0_f64; checked_len(&[proj_rank, q])?];
+            let mut corr = vec![0.0_f64; checked_len(&[n, q])?];
+            linalg::multiply(&v_cl, &b_q, &mut vt_bq, proj_rank, n, q, true);
+            linalg::multiply(&u_cl, &vt_bq, &mut corr, n, proj_rank, q, false);
+            for g in 0..n {
+                for c in 0..q {
+                    wx[g * width + 1 + c] -= corr[g * q + c];
+                }
+            }
         }
     } else {
-        for i in 0..n {
-            let xj_i = xj[i * k_use + col_j];
-            let xjs_i = xjs[i * k_use + col_j];
-            wx[i * width] = wfin[i * width] * xj_i * xjs_i;
-        }
-
-        if q > 0 {
-            let mut rx = vec![0.0; checked_len(&[n, q])?];
-            for c in 0..q {
-                for i in 0..n {
-                    let idx = i * k_use + col_j;
-                    rx[i * q + c] = wfin[i * width + 1 + c] * xj[idx];
-                }
-            }
-            pre_frob = {
-                let rx_ref = rx.as_slice();
-                scaled_norm((0..n).flat_map(|i| (0..q).map(move |c| rx_ref[i * q + c] * xjs[i * k_use + col_j])))
-            };
-            let rr = if proj_rank > 0 {
-                let u = proj_u.ok_or(CoreError::invalid_input(
-                    "missing conditional projection U factor",
-                ))?;
-                let v = proj_v.ok_or(CoreError::invalid_input(
-                    "missing conditional projection V factor",
-                ))?;
-                let mut vt_rx = vec![0.0; checked_len(&[proj_rank, q])?];
-                let mut u_vt_rx = vec![0.0; checked_len(&[n, q])?];
-                linalg::multiply(v, &rx, &mut vt_rx, proj_rank, n, q, true);
-                linalg::multiply(u, &vt_rx, &mut u_vt_rx, n, proj_rank, q, false);
-                for (r, p) in rx.iter_mut().zip(u_vt_rx.iter()) {
-                    *r -= *p;
-                }
-                rx
-            } else {
-                rx
-            };
-            for i in 0..n {
-                let xjs_i = xjs[i * k_use + col_j];
-                for c in 0..q {
-                    wx[i * width + 1 + c] = rr[i * q + c] * xjs_i;
-                }
-            }
-        } else {
-            pre_frob = 0.0;
-        }
+        pre_frob = 0.0;
     }
 
     if wx.iter().any(|v| !v.is_finite()) {
@@ -427,7 +472,8 @@ fn conditional_basis(
     if width > 1 {
         // Rotation-invariant Frobenius norm check (`spec/0.6.0/numerics.md#21`).
         let wx_ref = wx.as_slice();
-        let post_frob = scaled_norm((0..n).flat_map(|i| (1..width).map(move |c| wx_ref[i * width + c])));
+        let post_frob =
+            scaled_norm((0..n).flat_map(|i| (1..width).map(move |c| wx_ref[i * width + c])));
         if !pre_frob.is_finite()
             || pre_frob == 0.0
             || !post_frob.is_finite()
@@ -462,7 +508,8 @@ fn check_colocation_group_degeneracy(
     }
     let num_group_norm = scaled_norm((0..d_loc).map(|g| group_sums[g * width]));
     let gs_ref = group_sums.as_slice();
-    let den_group_frob = scaled_norm((0..d_loc).flat_map(|g| (1..width).map(move |c| gs_ref[g * width + c])));
+    let den_group_frob =
+        scaled_norm((0..d_loc).flat_map(|g| (1..width).map(move |c| gs_ref[g * width + c])));
     let den_raw_frob = scaled_norm((0..n).flat_map(|i| (1..width).map(move |c| wx[i * width + c])));
     if num_group_norm > 0.0
         && den_group_frob <= 64.0 * f64::EPSILON * (n as f64).sqrt() * den_raw_frob
@@ -474,31 +521,22 @@ fn check_colocation_group_degeneracy(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_common_inputs(
-    coords: &[f64],
-    n: usize,
-    d: usize,
-    avc: f64,
-    uncond: bool,
-    coef: &[f64],
-    wj: &[f64],
-    cluster_id: Option<&[usize]>,
-    fe_id: Option<&[usize]>,
-    xj: Option<&[f64]>,
-    xjs: Option<&[f64]>,
-    proj_u: Option<&[f64]>,
-    proj_v: Option<&[f64]>,
-    proj_rank: usize,
-    cv_tolerance: f64,
-) -> Result<f64, CoreError> {
+fn validate_common_inputs(common: &ScpcCommon<'_>) -> Result<f64, CoreError> {
+    let (n, d, avc, coef, wj, cv_tolerance) = (
+        common.n,
+        common.d,
+        common.avc,
+        common.coef,
+        common.wj,
+        common.cv_tolerance,
+    );
     if n < 2 || d == 0 || coef.is_empty() {
         return Err(CoreError::invalid_input(
             "invalid SCPC sample or coefficient dimensions",
         ));
     }
     let k_use = coef.len();
-    if coords.len() != checked_len(&[n, d])? || wj.len() != checked_len(&[n, k_use])? {
+    if common.coords.len() != checked_len(&[n, d])? || wj.len() != checked_len(&[n, k_use])? {
         return Err(CoreError::invalid_input(
             "SCPC input array dimensions do not match",
         ));
@@ -506,7 +544,6 @@ fn validate_common_inputs(
     if coef.iter().any(|v| !v.is_finite()) || wj.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::invalid_input("SCPC inputs must be finite"));
     }
-    // 0.6.0: no historical (0.001, 0.99) cap; enforce mathematical attainability (f < avc < 1).
     if !avc.is_finite() || avc <= 0.0 || avc >= 1.0 {
         return Err(CoreError::calibration(
             "avc must lie strictly in (0, 1) and exceed the co-location fraction",
@@ -517,8 +554,7 @@ fn validate_common_inputs(
             "cv_tolerance must be finite and strictly positive",
         ));
     }
-    let tol = cv_tolerance;
-    let m_obs = if let Some(cl) = cluster_id {
+    let m_obs = if let Some(cl) = common.cluster_id {
         if cl.len() < n {
             return Err(CoreError::invalid_input(
                 "cluster_id length must be at least the number of clusters n",
@@ -542,14 +578,14 @@ fn validate_common_inputs(
     } else {
         n
     };
-    if uncond {
-        if fe_id.is_some() {
+    if common.uncond {
+        if common.fe_id.is_some() {
             return Err(CoreError::invalid_input(
                 "unconditional SCPC does not accept absorbed fe_id",
             ));
         }
     } else {
-        if let Some(fe) = fe_id {
+        if let Some(fe) = common.fe_id {
             if fe.len() != m_obs {
                 return Err(CoreError::invalid_input(
                     "fe_id length must match the number of model observations",
@@ -573,10 +609,10 @@ fn validate_common_inputs(
                 ));
             }
         }
-        let xj = xj.ok_or(CoreError::invalid_input(
+        let xj = common.xj.ok_or(CoreError::invalid_input(
             "conditional SCPC requires xj direction matrix",
         ))?;
-        let xjs = xjs.ok_or(CoreError::invalid_input(
+        let xjs = common.xjs.ok_or(CoreError::invalid_input(
             "conditional SCPC requires xjs scaling matrix",
         ))?;
         if xj.len() != checked_len(&[m_obs, k_use])? || xjs.len() != checked_len(&[m_obs, k_use])? {
@@ -589,12 +625,12 @@ fn validate_common_inputs(
                 "SCPC conditional directions must be finite",
             ));
         }
-        if proj_rank > 0 {
-            let expected = checked_len(&[m_obs, proj_rank])?;
-            let u = proj_u.ok_or(CoreError::invalid_input(
+        if common.proj_rank > 0 {
+            let expected = checked_len(&[m_obs, common.proj_rank])?;
+            let u = common.proj_u.ok_or(CoreError::invalid_input(
                 "conditional SCPC requires projection U factor",
             ))?;
-            let v = proj_v.ok_or(CoreError::invalid_input(
+            let v = common.proj_v.ok_or(CoreError::invalid_input(
                 "conditional SCPC requires projection V factor",
             ))?;
             if u.len() != expected || v.len() != expected {
@@ -609,7 +645,7 @@ fn validate_common_inputs(
             }
         }
     }
-    Ok(tol)
+    Ok(cv_tolerance)
 }
 
 fn trim_basis_columns(
@@ -772,14 +808,7 @@ fn finalize_scpc_output(
         let cond_results = map_indices(k_use, |j| {
             let omsx = &omsx_list[j];
             let mut ws = ProbabilityWorkspace::new(q);
-            let cvx_sol = ws.critical_with_hint(
-                omsx,
-                width,
-                q,
-                0.05,
-                cv_tolerance,
-                Some(cvfin),
-            )?;
+            let cvx_sol = ws.critical_with_hint(omsx, width, q, 0.05, cv_tolerance, Some(cvfin))?;
             let (p_c, p_idx) = ws.maximum(
                 omsx,
                 width,
@@ -848,7 +877,7 @@ fn finalize_scpc_output(
             row[5] = coef[j] + cvfin * se_vec[j];
         }
         if let (Some(out_cvs), Some(uncond_cvs)) = (scpccvs.as_mut(), cvs_uncond.as_ref()) {
-            for row in out_cvs.chunks_exact_mut(4) {
+            for row in out_cvs.as_chunks_mut::<4>().0 {
                 row.copy_from_slice(uncond_cvs);
             }
         }
@@ -909,121 +938,67 @@ struct ScpcPhaseOne<'a> {
     approx: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn project_conditional_weights(
     geom: &UnitDiameterGeometry<'_>,
     wfin: &[f64],
-    n: usize,
     q: usize,
-    k_use: usize,
-    cluster_id: Option<&[usize]>,
-    fe_id: Option<&[usize]>,
-    xj: &[f64],
-    xjs: &[f64],
-    proj_u: Option<&[f64]>,
-    proj_v: Option<&[f64]>,
-    proj_rank: usize,
+    common: &ScpcCommon<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<Vec<Vec<f64>>, CoreError> {
+    let k_use = common.coef.len();
+    let (xj, _) = normalized_columns(common.xj.expect("validated conditional xj"), k_use);
+    let xjs = common.xjs.expect("validated conditional xjs");
     let width = q + 1;
     let project_col = |j, host: Option<&Residualize<'_>>| {
-        let wx = conditional_basis(
-            wfin, n, q, cluster_id, fe_id, xj, xjs, k_use, j, proj_u, proj_v, proj_rank, host,
-        )?;
-        check_colocation_group_degeneracy(&wx, n, width, geom.locations(), j)?;
+        let wx = conditional_basis(wfin, q, common, &xj, xjs, j, host)?;
+        check_colocation_group_degeneracy(&wx, common.n, width, geom.locations(), j)?;
         Ok(normalize_covariance_basis(wx))
     };
     if residualize.is_some() {
-        (0..k_use)
-            .map(|j| project_col(j, residualize))
-            .collect::<Result<Vec<_>, _>>()
+        (0..k_use).map(|j| project_col(j, residualize)).collect()
     } else {
         map_indices(k_use, |j| project_col(j, None))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_scpc_pipeline(
     phase1: ScpcPhaseOne<'_>,
-    n: usize,
-    k_use: usize,
-    uncond: bool,
-    cvs: bool,
-    cv_tolerance: f64,
-    coef: &[f64],
-    wj: &[f64],
-    cluster_id: Option<&[usize]>,
-    fe_id: Option<&[usize]>,
-    xj_in: Option<&[f64]>,
-    xjs_in: Option<&[f64]>,
-    proj_u: Option<&[f64]>,
-    proj_v: Option<&[f64]>,
-    proj_rank: usize,
-    nthreads: Option<usize>,
+    common: &ScpcCommon<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<ScpcOutput, CoreError> {
+    let k_use = common.coef.len();
     let width = phase1.q + 1;
     // Host fixed-effect callbacks execute strictly on the initiating thread without requiring Sync.
-    let precomputed_wx = if !uncond && residualize.is_some() {
-        let (xj, _) = normalized_columns(xj_in.expect("validated conditional xj"), k_use);
-        let xjs = xjs_in.expect("validated conditional xjs");
-        Some(project_conditional_weights(
-            &phase1.geom,
-            &phase1.wfin,
-            n,
-            phase1.q,
-            k_use,
-            cluster_id,
-            fe_id,
-            &xj,
-            xjs,
-            proj_u,
-            proj_v,
-            proj_rank,
-            residualize,
-        )?)
-    } else {
-        None
-    };
+    let precomputed_wx = (!common.uncond && residualize.is_some())
+        .then(|| {
+            project_conditional_weights(&phase1.geom, &phase1.wfin, phase1.q, common, residualize)
+        })
+        .transpose()?;
 
-    run_with_threads(nthreads, || {
-        let wx_list = if uncond {
+    run_with_threads(common.nthreads, || {
+        let wx_list = if common.uncond {
             None
         } else if precomputed_wx.is_some() {
             precomputed_wx
         } else {
-            let (xj, _) = normalized_columns(xj_in.expect("validated conditional xj"), k_use);
-            let xjs = xjs_in.expect("validated conditional xjs");
             Some(project_conditional_weights(
                 &phase1.geom,
                 &phase1.wfin,
-                n,
                 phase1.q,
-                k_use,
-                cluster_id,
-                fe_id,
-                &xj,
-                xjs,
-                proj_u,
-                proj_v,
-                proj_rank,
+                common,
                 None,
             )?)
         };
 
-        let (se_vec, tau_vec) = compute_uncond_stats(&phase1.wfin, wj, n, phase1.q, coef)?;
-        let omsx_list = if let Some(wx_list) = wx_list {
-            let wx_refs: Vec<&[f64]> = wx_list.iter().map(Vec::as_slice).collect();
-            let widths = vec![width; k_use];
-            Some(project_mesh_omegas(
-                &phase1.geom,
-                &wx_refs,
-                &widths,
-                &phase1.mesh.rates_norm,
-            )?)
-        } else {
-            None
-        };
+        let (se_vec, tau_vec) =
+            compute_uncond_stats(&phase1.wfin, common.wj, common.n, phase1.q, common.coef)?;
+        let omsx_list = wx_list
+            .map(|wx| {
+                let wx_refs: Vec<&[f64]> = wx.iter().map(Vec::as_slice).collect();
+                let widths = vec![width; k_use];
+                project_mesh_omegas(&phase1.geom, &wx_refs, &widths, &phase1.mesh.rates_norm)
+            })
+            .transpose()?;
 
         finalize_scpc_output(
             k_use,
@@ -1032,12 +1007,12 @@ fn finish_scpc_pipeline(
             &phase1.oms_full,
             phase1.full_width,
             phase1.cv_loc_sol,
-            coef,
+            common.coef,
             &se_vec,
             &tau_vec,
             omsx_list.as_deref(),
-            cvs,
-            cv_tolerance,
+            common.cvs,
+            common.cv_tolerance,
             phase1.wfin,
             phase1.mesh,
             phase1.tied,
@@ -1045,6 +1020,143 @@ fn finish_scpc_pipeline(
             phase1.approx,
         )
     })?
+}
+
+fn run_scpc_with_projection(
+    common: ScpcCommon<'_>,
+    mode: ScpcMode,
+    residualize: Option<&Residualize<'_>>,
+) -> Result<ScpcOutput, CoreError> {
+    validate_common_inputs(&common)?;
+    let n = common.n;
+    if let ScpcMode::Nystrom {
+        landmarks, samples, ..
+    } = mode
+    {
+        if landmarks < 2 || samples == 0 {
+            return Err(CoreError::invalid_input(
+                "invalid Nystrom landmark or sampling parameters",
+            ));
+        }
+    }
+    let (exact, q_limit, subsets_opt) = match mode {
+        ScpcMode::Exact => (true, n - 1, None),
+        ScpcMode::Nystrom {
+            seed,
+            landmarks,
+            samples,
+        } => {
+            let m = landmarks.min(n);
+            (false, m - 1, Some(generate_landmarks(n, m, samples, seed)))
+        }
+    };
+
+    let phase1 = run_with_threads(
+        common.nthreads,
+        || -> Result<ScpcPhaseOne<'_>, CoreError> {
+            let geom = UnitDiameterGeometry::new(common.coords, n, common.d, common.metric, exact)?;
+            let mesh = DecayMesh::build(&geom, common.avc, false)?;
+            let c0_norm = mesh.summary.c0_norm.expect("calibrated normalized c0");
+            let c0_phys = mesh.summary.c0_phys.expect("calibrated physical c0");
+            let distmat = exact.then(|| geom.dense_norm_matrix()).transpose()?;
+
+            let mut qmax = q_limit.min(INITIAL_PREFIX_LIMIT);
+            let (weights, candidates, tied, mut basis_metadata, oms_full, q, cv_loc_sol) = loop {
+                qmax = qmax.min(q_limit);
+                let (weights, candidates, cutoff_tied, more_positive, tied, meta) =
+                    match (distmat.as_deref(), subsets_opt.as_deref()) {
+                        (Some(dm), None) => {
+                            let b: ScpcBasis = scpc_basis_with_op_size(dm, n, c0_norm, qmax, n)?;
+                            let meta = b.metadata(qmax, qmax);
+                            (
+                                b.weights,
+                                b.candidates,
+                                b.cutoff_tied,
+                                b.more_positive,
+                                b.tied,
+                                meta,
+                            )
+                        }
+                        (None, Some(subsets)) => {
+                            let lb = landmark_basis_prepared(
+                                &geom, subsets, c0_norm, c0_phys, qmax, true,
+                            )?;
+                            (
+                                lb.weights,
+                                lb.candidates,
+                                lb.cutoff_tied,
+                                lb.more_positive,
+                                lb.tied,
+                                lb.metadata,
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+                if cutoff_tied {
+                    if qmax < q_limit {
+                        qmax = q_limit.min(qmax * 2);
+                        continue;
+                    }
+                    return Err(if exact {
+                        CoreError::tied("requested prefix splits a positive block within SCPC dimension limit")
+                        .with_message(format!(
+                            "SCPC prefix q={qmax} splits a tied positive eigenspace at the sample dimension limit."
+                        ))
+                    } else {
+                        CoreError::tied("Nyström component limit splits the leading eigenspace; increase landmarks or request exact SCPC")
+                    });
+                }
+                let full_width = qmax + 1;
+                let oms = project_mesh_omegas(&geom, &[&weights], &[full_width], &mesh.rates_norm)?
+                    .remove(0);
+                let Some((q_opt, cv_sol)) =
+                    select_final_q(&oms, full_width, &candidates, common.cv_tolerance)?
+                else {
+                    let tau = crate::basis::tau_floor(n);
+                    return Err(CoreError::degenerate(
+                        "SCPC has no complete positive spatial eigenspace",
+                    )
+                    .with_message(format!(
+                        "SCPC has no complete positive spatial block (tau_floor={tau:.3e})."
+                    )));
+                };
+                let max_cand = *candidates.last().unwrap();
+                if q_opt == max_cand && more_positive && qmax < q_limit {
+                    qmax = q_limit.min(qmax * 2);
+                    continue;
+                }
+                break (weights, candidates, tied, meta, oms, q_opt, cv_sol);
+            };
+            drop(distmat);
+
+            basis_metadata.q_effective = q;
+            if exact {
+                let max_pos = *candidates.last().unwrap();
+                if basis_metadata.total_positive_rank.is_some() {
+                    basis_metadata.all_positive_directions_used = Some(q == max_pos);
+                }
+            } else {
+                basis_metadata.all_positive_directions_used =
+                    basis_metadata.total_positive_rank.map(|r| q == r);
+            }
+            let full_width = qmax + 1;
+            let wfin = trim_basis_columns(&weights, n, full_width, q + 1)?;
+            Ok(ScpcPhaseOne {
+                geom,
+                mesh,
+                oms_full,
+                full_width,
+                q,
+                cv_loc_sol,
+                wfin,
+                basis_metadata,
+                tied,
+                approx: !exact,
+            })
+        },
+    )??;
+
+    finish_scpc_pipeline(phase1, &common, residualize)
 }
 
 /// Run the full exact SCPC inference pipeline in one call.
@@ -1057,108 +1169,7 @@ pub fn run_exact_scpc_with_projection(
     req: &ExactScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<ScpcOutput, CoreError> {
-    let cv_tolerance = validate_common_inputs(
-        req.coords,
-        req.n,
-        req.d,
-        req.avc,
-        req.uncond,
-        req.coef,
-        req.wj,
-        req.cluster_id,
-        req.fe_id,
-        req.xj,
-        req.xjs,
-        req.proj_u,
-        req.proj_v,
-        req.proj_rank,
-        req.cv_tolerance,
-    )?;
-    let n = req.n;
-    let k_use = req.coef.len();
-    let q_limit = n - 1;
-
-    let phase1 = run_with_threads(req.nthreads, || -> Result<ScpcPhaseOne<'_>, CoreError> {
-        // 1. Construct unit-diameter geometry and single-solve log-rate mesh ONCE before q expansion.
-        let geom = UnitDiameterGeometry::new(req.coords, n, req.d, req.metric, true)?;
-        let mesh = DecayMesh::build(&geom, req.avc, false)?;
-        let c0_norm = mesh.summary.c0_norm.expect("calibrated normalized c0");
-        let distmat = geom.dense_norm_matrix()?;
-
-        // 2. Candidate prefix expansion: start at min(n-1, 20) and double 2k.
-        let mut qmax = q_limit.min(INITIAL_PREFIX_LIMIT);
-        let (basis, oms_full, q, cv_loc_sol): (ScpcBasis, Vec<f64>, usize, CriticalSolution) =
-            loop {
-                qmax = qmax.min(q_limit);
-                let basis = scpc_basis_with_op_size(&distmat, n, c0_norm, qmax, n)?;
-                if basis.cutoff_tied {
-                    if qmax < q_limit {
-                        qmax = q_limit.min(qmax * 2);
-                        continue;
-                    }
-                    return Err(CoreError::tied("requested prefix splits a positive block within SCPC dimension limit").with_message(format!(
-                        "SCPC prefix q={qmax} splits a tied positive eigenspace at the sample dimension limit."
-                    )));
-                }
-                let mut grids = project_mesh_omegas(
-                    &geom,
-                    &[&basis.weights],
-                    &[qmax + 1],
-                    &mesh.rates_norm,
-                )?;
-                let oms = grids.remove(0);
-                let Some((q_opt, cv_sol)) =
-                    select_final_q(&oms, qmax + 1, &basis.candidates, cv_tolerance)?
-                else {
-                    return Err(CoreError::degenerate(
-                        "SCPC has no complete positive spatial eigenspace",
-                    ));
-                };
-                let max_cand = *basis.candidates.last().unwrap();
-                if q_opt == max_cand && basis.more_positive && qmax < q_limit {
-                    qmax = q_limit.min(qmax * 2);
-                    continue;
-                }
-                break (basis, oms, q_opt, cv_sol);
-            };
-        drop(distmat);
-
-        let basis_metadata = basis.metadata(qmax, q);
-        let tied = basis.tied;
-        let wfin = trim_basis_columns(&basis.weights, n, qmax + 1, q + 1)?;
-        Ok(ScpcPhaseOne {
-            geom,
-            mesh,
-            oms_full,
-            full_width: qmax + 1,
-            q,
-            cv_loc_sol,
-            wfin,
-            basis_metadata,
-            tied,
-            approx: false,
-        })
-    })??;
-
-    finish_scpc_pipeline(
-        phase1,
-        n,
-        k_use,
-        req.uncond,
-        req.cvs,
-        cv_tolerance,
-        req.coef,
-        req.wj,
-        req.cluster_id,
-        req.fe_id,
-        req.xj,
-        req.xjs,
-        req.proj_u,
-        req.proj_v,
-        req.proj_rank,
-        req.nthreads,
-        residualize,
-    )
+    run_scpc_with_projection(req.into(), ScpcMode::Exact, residualize)
 }
 
 /// Run the full approximate (Nyström) SCPC inference pipeline in one call.
@@ -1171,106 +1182,13 @@ pub fn run_approx_scpc_with_projection(
     req: &ApproxScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<ScpcOutput, CoreError> {
-    let cv_tolerance = validate_common_inputs(
-        req.coords,
-        req.n,
-        req.d,
-        req.avc,
-        req.uncond,
-        req.coef,
-        req.wj,
-        req.cluster_id,
-        req.fe_id,
-        req.xj,
-        req.xjs,
-        req.proj_u,
-        req.proj_v,
-        req.proj_rank,
-        req.cv_tolerance,
-    )?;
-    if req.landmarks < 2 || req.samples == 0 {
-        return Err(CoreError::invalid_input(
-            "invalid Nystrom landmark or sampling parameters",
-        ));
-    }
-    let n = req.n;
-    let k_use = req.coef.len();
-    let m = req.landmarks.min(n);
-    let q_limit = m - 1;
-
-    let phase1 = run_with_threads(req.nthreads, || -> Result<ScpcPhaseOne<'_>, CoreError> {
-        // Compute full-site unit-diameter geometry, calibration mesh, and landmark subsets ONCE.
-        let geom = UnitDiameterGeometry::new(req.coords, n, req.d, req.metric, false)?;
-        let mesh = DecayMesh::build(&geom, req.avc, false)?;
-        let c0_norm = mesh.summary.c0_norm.expect("calibrated normalized c0");
-        let c0_phys = mesh.summary.c0_phys.expect("calibrated physical c0");
-        let subsets = generate_landmarks(n, m, req.samples, req.seed);
-
-        let mut qmax = q_limit.min(INITIAL_PREFIX_LIMIT);
-        let (lb, oms_full, q, cv_loc_sol) = loop {
-            qmax = qmax.min(q_limit);
-            let lb = landmark_basis_prepared(&geom, &subsets, c0_norm, c0_phys, qmax, true)?;
-            if lb.cutoff_tied {
-                if qmax < q_limit {
-                    qmax = q_limit.min(qmax * 2);
-                    continue;
-                }
-                return Err(CoreError::tied("Nyström component limit splits the leading eigenspace; increase landmarks or request exact SCPC"));
-            }
-            let full_width = qmax + 1;
-            let oms = project_mesh_omegas(&geom, &[&lb.weights], &[full_width], &mesh.rates_norm)?
-                .remove(0);
-            let Some((q_opt, cv_sol)) =
-                select_final_q(&oms, full_width, &lb.candidates, cv_tolerance)?
-            else {
-                return Err(CoreError::degenerate(
-                    "Nyström SCPC has no complete positive spatial block",
-                ));
-            };
-            let max_cand = *lb.candidates.last().unwrap();
-            if q_opt == max_cand && lb.more_positive && qmax < q_limit {
-                qmax = q_limit.min(qmax * 2);
-                continue;
-            }
-            break (lb, oms, q_opt, cv_sol);
-        };
-
-        let mut basis_metadata = lb.metadata;
-        basis_metadata.q_effective = q;
-        let full_width = qmax + 1;
-        let tied = lb.tied;
-        let wfin = trim_basis_columns(&lb.weights, n, full_width, q + 1)?;
-        Ok(ScpcPhaseOne {
-            geom,
-            mesh,
-            oms_full,
-            full_width,
-            q,
-            cv_loc_sol,
-            wfin,
-            basis_metadata,
-            tied,
-            approx: true,
-        })
-    })??;
-
-    finish_scpc_pipeline(
-        phase1,
-        n,
-        k_use,
-        req.uncond,
-        req.cvs,
-        cv_tolerance,
-        req.coef,
-        req.wj,
-        req.cluster_id,
-        req.fe_id,
-        req.xj,
-        req.xjs,
-        req.proj_u,
-        req.proj_v,
-        req.proj_rank,
-        req.nthreads,
+    run_scpc_with_projection(
+        req.into(),
+        ScpcMode::Nystrom {
+            seed: req.seed,
+            landmarks: req.landmarks,
+            samples: req.samples,
+        },
         residualize,
     )
 }

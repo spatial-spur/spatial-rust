@@ -1,13 +1,294 @@
 use spatial_core::{
-    calibration, contract, distance, rng, run_fitted_scpc, run_spur_halflife_point,
-    run_spur_halflife_v06, run_spur_i0_resid_v06, run_spur_i0_v06, run_spur_i1_resid_v06,
-    run_spur_i1_v06, run_spur_transform_detailed, AdvisoryFlags, BasisKind, BypassReason,
-    CalibrationStatus, DistanceUnits, ErrorKind, HalfLifeDraws, HalfLifeStatus, Metric,
-    PreparedHalfLife, RateUnits, RngStream, ScpcGeometry, ScpcInference, ScpcOptions,
-    ScpcPreparation, SpurDraws, SpurTransformKind, SpurTransformRequest, SpurV06Request,
+    calibration, contract, distance, rng, run_fitted_scpc, run_spur_halflife,
+    run_spur_halflife_point, run_spur_halflife_point_in_units, run_spur_i0, run_spur_i0_resid,
+    run_spur_i1, run_spur_i1_resid, run_spur_transform_detailed, AdvisoryFlags, BasisKind,
+    BypassReason, CalibrationStatus, DistanceUnits, ErrorKind, HalfLifeDraws, HalfLifeStatus,
+    HalfLifeTraceStage, Metric, PreparedHalfLife, RateUnits, RngStream, ScpcGeometry,
+    ScpcInference, ScpcOptions, ScpcPreparation, SpurDraws, SpurHalfLifePointRequest,
+    SpurHalfLifeRequest, SpurRequest, SpurTransformKind, SpurTransformRequest, TuningStatus,
+    SPEC_VERSION,
 };
 
-fn ols_scores_and_bread(x: &[f64], y: &[f64], n: usize, p: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+fn jacobi_sym(mat: &mut [f64], n: usize, mut vecs: Option<&mut [f64]>) -> Vec<f64> {
+    if let Some(ref mut v) = vecs {
+        v.fill(0.0);
+        for i in 0..n {
+            v[i * n + i] = 1.0;
+        }
+    }
+    for _ in 0..80 * n * n {
+        let (mut p, mut q, mut mx) = (0, 1, 0.0_f64);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let v = mat[i * n + j].abs();
+                if v > mx {
+                    mx = v;
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if mx < 1e-15 {
+            break;
+        }
+        let (app, aqq, apq) = (mat[p * n + p], mat[q * n + q], mat[p * n + q]);
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+        mat[p * n + p] = app - t * apq;
+        mat[q * n + q] = aqq + t * apq;
+        mat[p * n + q] = 0.0;
+        mat[q * n + p] = 0.0;
+        for r in 0..n {
+            if r != p && r != q {
+                let (arp, arq) = (mat[r * n + p], mat[r * n + q]);
+                mat[r * n + p] = c * arp - s * arq;
+                mat[p * n + r] = mat[r * n + p];
+                mat[r * n + q] = s * arp + c * arq;
+                mat[q * n + r] = mat[r * n + q];
+            }
+            if let Some(ref mut v) = vecs {
+                let (vrp, vrq) = (v[r * n + p], v[r * n + q]);
+                v[r * n + p] = c * vrp - s * vrq;
+                v[r * n + q] = s * vrp + c * vrq;
+            }
+        }
+    }
+    (0..n).map(|i| mat[i * n + i]).collect()
+}
+
+fn independent_ratio_tail(omega: &[f64], width: usize, cv_norm: f64) -> f64 {
+    let mut om = omega.to_vec();
+    let mut vecs = vec![0.0_f64; width * width];
+    let evals = jacobi_sym(&mut om, width, Some(&mut vecs));
+    let mut root = vec![0.0_f64; width * width];
+    for i in 0..width {
+        for j in 0..width {
+            root[i * width + j] = vecs[i * width + j] * evals[j].max(0.0).sqrt();
+        }
+    }
+    let mut quad_mat = vec![0.0_f64; width * width];
+    for r in 0..width {
+        for c in 0..width {
+            let mut acc = 0.0;
+            for m in 0..width {
+                let w = if m == 0 { 1.0 } else { -(cv_norm * cv_norm) };
+                acc += w * root[m * width + r] * root[m * width + c];
+            }
+            quad_mat[r * width + c] = acc;
+        }
+    }
+    let mut eigs = jacobi_sym(&mut quad_mat, width, None);
+    let max_abs = eigs.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+    if max_abs == 0.0 {
+        return 1.0;
+    }
+    eigs.retain(|&v| (v / max_abs).abs() > 1e-13);
+    for v in &mut eigs {
+        *v /= max_abs;
+    }
+    if eigs.iter().all(|&v| v <= 0.0) {
+        return 0.0;
+    }
+    if eigs.iter().all(|&v| v >= 0.0) {
+        return 1.0;
+    }
+    let integrand = |u: f64| -> f64 {
+        let mut phase = 0.0;
+        let mut log_amp = 0.0;
+        for &e in &eigs {
+            let x = 2.0 * u * e;
+            phase += 0.5 * x.atan();
+            log_amp -= 0.25 * (x * x).ln_1p();
+        }
+        if u == 0.0 {
+            eigs.iter().sum::<f64>()
+        } else {
+            log_amp.exp() * phase.sin() / u
+        }
+    };
+    let n_steps = 4000usize;
+    let max_s = 1.0 - 1e-6;
+    let h = max_s / (n_steps as f64);
+    let eval_s = |s: f64| -> f64 {
+        let denom = 1.0 - s;
+        let u = s / (denom * denom);
+        let du = (1.0 + s) / (denom * denom * denom);
+        integrand(u) * du
+    };
+    let mut sum = eval_s(0.0) + eval_s(max_s);
+    for i in 1..n_steps {
+        let coeff = if i % 2 == 1 { 4.0 } else { 2.0 };
+        sum += coeff * eval_s((i as f64) * h);
+    }
+    (0.5 + (sum * h / 3.0) / std::f64::consts::PI).clamp(0.0, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scpc_ols(
+    coords: &[f64],
+    d: usize,
+    metric: Metric,
+    x: &[f64],
+    y: &[f64],
+    avc: f64,
+    geometry: ScpcGeometry,
+    inference: ScpcInference,
+    fe: Option<&[usize]>,
+    cvs: bool,
+    nthreads: Option<usize>,
+) -> Result<spatial_core::ScpcOutput, spatial_core::CoreError> {
+    let n = y.len();
+    let (coef, bread, scores) = ols_scores_and_bread(x, y, n, 2);
+    let design = (!matches!(inference, ScpcInference::Unconditional)).then_some(x);
+    run_fitted_scpc(
+        ScpcPreparation {
+            n_sites: n,
+            n_obs: n,
+            n_scores: 2,
+            coefficients: &coef[1..2],
+            bread: &bread[2..4],
+            scores: &scores,
+            design,
+            design_cols: usize::from(design.is_some()) * 2,
+            instruments: None,
+            instrument_cols: 0,
+            direction_design: None,
+            cluster_ids: None,
+            fixed_effects: fe,
+        },
+        coords,
+        d,
+        metric,
+        ScpcOptions {
+            inference,
+            geometry,
+            avc,
+            cvs,
+            cv_tolerance: 0.001,
+            nthreads,
+        },
+        false,
+        None,
+    )
+}
+
+fn scpc_exact_ols(
+    coords: &[f64],
+    d: usize,
+    x: &[f64],
+    y: &[f64],
+    avc: f64,
+    cvs: bool,
+) -> Result<spatial_core::ScpcOutput, spatial_core::CoreError> {
+    scpc_ols(
+        coords,
+        d,
+        Metric::Euclidean,
+        x,
+        y,
+        avc,
+        ScpcGeometry::Exact,
+        ScpcInference::ConditionalOls,
+        None,
+        cvs,
+        Some(1),
+    )
+}
+
+fn lower_tri(dm: &[f64], n: usize) -> Vec<f64> {
+    (1..n)
+        .flat_map(|i| dm[i * n..i * n + i].iter().copied())
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spur_req<'a>(
+    coords: &'a [f64],
+    n: usize,
+    d: usize,
+    y: &'a [f64],
+    n_y: usize,
+    x_in: Option<(&'a [f64], usize)>,
+    draws: SpurDraws<'a>,
+    q: usize,
+    nthreads: Option<usize>,
+) -> SpurRequest<'a> {
+    SpurRequest {
+        coords,
+        n,
+        d,
+        metric: Metric::Euclidean,
+        y,
+        n_y,
+        x_in: x_in.map(|v| v.0),
+        k_x: x_in.map_or(0, |v| v.1),
+        draws,
+        q,
+        nthreads,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hl_req<'a>(
+    coords: &'a [f64],
+    n: usize,
+    d: usize,
+    y: &'a [f64],
+    draws: HalfLifeDraws<'a>,
+    q: usize,
+    level: f64,
+    nthreads: Option<usize>,
+) -> SpurHalfLifeRequest<'a> {
+    SpurHalfLifeRequest {
+        coords,
+        n,
+        d,
+        metric: Metric::Euclidean,
+        y,
+        draws,
+        q,
+        level,
+        nthreads,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hl_pt_req<'a>(
+    coords: &'a [f64],
+    n: usize,
+    d: usize,
+    y: &'a [f64],
+    draws: HalfLifeDraws<'a>,
+    q: usize,
+    h0_norm: f64,
+    level: f64,
+) -> SpurHalfLifePointRequest<'a> {
+    SpurHalfLifePointRequest {
+        coords,
+        n,
+        d,
+        metric: Metric::Euclidean,
+        y,
+        draws,
+        q,
+        h0_norm,
+        level,
+        nthreads: Some(1),
+    }
+}
+
+fn ols_scores_and_bread(
+    x: &[f64],
+    y: &[f64],
+    n: usize,
+    p: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     // Simple Gaussian elimination for small p x p normal equations (test helper only).
     let mut xtx = vec![0.0_f64; p * p];
     let mut xty = vec![0.0_f64; p];
@@ -87,10 +368,7 @@ fn v01_calibration_40_duplicates_equidistant_collapse_and_inverse_meters() {
     }
     let n = coords.len();
     let dm = distance::distance_matrix(&coords, n, 1, Metric::Euclidean).unwrap();
-    let mut tri = Vec::with_capacity(n * (n - 1) / 2);
-    for i in 1..n {
-        tri.extend_from_slice(&dm[i * n..i * n + i]);
-    }
+    let tri = lower_tri(&dm, n);
     let f = calibration::correlation_floor(&tri).unwrap();
     assert!((f - 780.0 / 1225.0).abs() < 1e-15);
 
@@ -122,10 +400,7 @@ fn v01_calibration_40_duplicates_equidistant_collapse_and_inverse_meters() {
         0.0, 1.0, 1.0,
     ];
     let dm_sim = distance::distance_matrix(&simplex, 4, 3, Metric::Euclidean).unwrap();
-    let mut tri_sim = Vec::new();
-    for i in 1..4 {
-        tri_sim.extend_from_slice(&dm_sim[i * 4..i * 4 + i]);
-    }
+    let tri_sim = lower_tri(&dm_sim, 4);
     for a in [0.001, 0.5, 0.999] {
         let c = calibration::solve_c0_from_avc(&tri_sim, a).unwrap();
         let closed = -a.ln() / 2.0_f64.sqrt();
@@ -147,37 +422,19 @@ fn v01_calibration_40_duplicates_equidistant_collapse_and_inverse_meters() {
         x.extend_from_slice(&[1.0, xv]);
         y.push(0.5 + xv + (i as f64 * 0.5).sin() * 0.3);
     }
-    let (coef, bread, scores) = ols_scores_and_bread(&x, &y, n_geo, 2);
     let run_geo = |coords: &[f64], metric: Metric| {
-        run_fitted_scpc(
-            ScpcPreparation {
-                n_sites: n_geo,
-                n_obs: n_geo,
-                n_scores: 2,
-                coefficients: &coef[1..2],
-                bread: &bread[2..4],
-                scores: &scores,
-                design: Some(&x),
-                design_cols: 2,
-                instruments: None,
-                instrument_cols: 0,
-                direction_design: None,
-                cluster_ids: None,
-                fixed_effects: None,
-            },
+        scpc_ols(
             coords,
             2,
             metric,
-            ScpcOptions {
-                inference: ScpcInference::ConditionalOls,
-                geometry: ScpcGeometry::Exact,
-                avc: 0.03,
-                cvs: true,
-                cv_tolerance: 0.001,
-                nthreads: Some(1),
-            },
-            false,
+            &x,
+            &y,
+            0.03,
+            ScpcGeometry::Exact,
+            ScpcInference::ConditionalOls,
             None,
+            true,
+            Some(1),
         )
         .unwrap()
     };
@@ -189,90 +446,85 @@ fn v01_calibration_40_duplicates_equidistant_collapse_and_inverse_meters() {
     assert!((out_ll.c0 - out_ln.c0).abs() <= 1e-14 * out_ll.c0);
     assert_eq!(out_ll.q, out_ln.q);
     assert!((out_ll.cvfin - out_ln.cvfin).abs() < 1e-12);
+
+    // 4. Full V01 fixture: n=100, 40 zeros + 1..60, deterministic seeded y, avc = f+0.001 / f+1e-8 / f+0.01 / 0.03.
+    let n100 = 100usize;
+    let mut coords100 = vec![0.0_f64; 40];
+    for k in 1..=60 {
+        coords100.push(k as f64);
+    }
+    let dm100 = distance::distance_matrix(&coords100, n100, 1, Metric::Euclidean).unwrap();
+    let f100 = (40.0 * 39.0) / (100.0 * 99.0);
+    let x100: Vec<f64> = (0..n100)
+        .flat_map(|i| [1.0, ((i as f64) * 0.23).sin()])
+        .collect();
+    let e100 = rng::draw_standard_normal_matrix(1, n100, 101, RngStream::SpurInference).unwrap();
+    let y100: Vec<f64> = (0..n100)
+        .map(|i| 0.4 + 0.05 * x100[2 * i + 1] + 2.0 * e100[i])
+        .collect();
+    for &avc_req in &[f100 + 1e-8, f100 + 0.001, f100 + 0.01] {
+        let out = scpc_exact_ols(&coords100, 1, &x100, &y100, avc_req, true).unwrap();
+        let width = out.q + 1;
+        let q = out.q;
+        let mut rates = out.mesh_rates_phys.clone();
+        rates.push(f64::INFINITY);
+        let mut p_ind = 0.0_f64;
+        let t_obs = out.scpcstats[0] / out.scpcstats[1];
+        let mut om_loc = vec![0.0_f64; width * width];
+        for &rate in &rates {
+            let kmat: Vec<f64> = dm100
+                .iter()
+                .map(|&d| {
+                    if rate.is_infinite() {
+                        f64::from(d == 0.0)
+                    } else {
+                        (-rate * d).exp()
+                    }
+                })
+                .collect();
+            let mut tmp = vec![0.0_f64; n100 * width];
+            for r in 0..n100 {
+                for c in 0..width {
+                    tmp[r * width + c] = (0..n100)
+                        .map(|m| kmat[r * n100 + m] * out.wfin[m * width + c])
+                        .sum();
+                }
+            }
+            for r in 0..width {
+                for c in 0..width {
+                    om_loc[r * width + c] = (0..n100)
+                        .map(|m| out.wfin[m * width + r] * tmp[m * width + c])
+                        .sum();
+                }
+            }
+            p_ind = p_ind.max(independent_ratio_tail(
+                &om_loc,
+                width,
+                t_obs.abs() / (q as f64).sqrt(),
+            ));
+        }
+        assert!(out.critical_95[0] >= out.cv_loc_bracket[0] - 1e-12);
+        assert!(out.reject_95[0] == (t_obs.abs() > out.critical_95[0]));
+        assert!(out.scpcstats[4] < out.scpcstats[5]);
+        assert!(out.scpcstats[3] >= p_ind - 1e-6);
+    }
 }
 
 #[test]
 fn v02_four_site_conditional_degeneracy_fails_upfront_with_calibration_failed() {
-    // Exact V02 fixture (`spec/0.6.0/verification.md` V02):
-    // coordinates (0,0,1,1), intercept + x=(1,3,-3,-1), y=(1,7,-5,-3).
-    // Conditional denominator sums to zero inside each co-location group while numerator > 0.
     let coords = [0.0, 0.0, 1.0, 1.0];
     let x = [1.0, 1.0, 1.0, 3.0, 1.0, -3.0, 1.0, -1.0];
     let y = [1.0, 7.0, -5.0, -3.0];
-    let (coef, bread, scores) = ols_scores_and_bread(&x, &y, 4, 2);
-    let err = run_fitted_scpc(
-        ScpcPreparation {
-            n_sites: 4,
-            n_obs: 4,
-            n_scores: 2,
-            coefficients: &coef[1..2],
-            bread: &bread[2..4],
-            scores: &scores,
-            design: Some(&x),
-            design_cols: 2,
-            instruments: None,
-            instrument_cols: 0,
-            direction_design: None,
-            cluster_ids: None,
-            fixed_effects: None,
-        },
-        &coords,
-        1,
-        Metric::Euclidean,
-        ScpcOptions {
-            inference: ScpcInference::ConditionalOls,
-            geometry: ScpcGeometry::Exact,
-            avc: 0.5,
-            cvs: false,
-            cv_tolerance: 0.001,
-            nthreads: Some(1),
-        },
-        false,
-        None,
-    )
-    .unwrap_err();
+    let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::CalibrationFailed);
 }
 
 #[test]
 fn v03_v04_unified_110_mesh_and_i0_floor_regimes() {
-    // Verify 1.10 log-rate mesh step invariant and > 512 resource cap.
     let coords: Vec<f64> = (0..12).map(|i| (i as f64) / 11.0).collect();
     let y: Vec<f64> = coords.iter().map(|&s| s + 0.2 * (5.0 * s).sin()).collect();
     let x: Vec<f64> = coords.iter().flat_map(|&s| [1.0, s]).collect();
-    let (coef, bread, scores) = ols_scores_and_bread(&x, &y, 12, 2);
-
-    let out_scpc = run_fitted_scpc(
-        ScpcPreparation {
-            n_sites: 12,
-            n_obs: 12,
-            n_scores: 2,
-            coefficients: &coef[1..2],
-            bread: &bread[2..4],
-            scores: &scores,
-            design: Some(&x),
-            design_cols: 2,
-            instruments: None,
-            instrument_cols: 0,
-            direction_design: None,
-            cluster_ids: None,
-            fixed_effects: None,
-        },
-        &coords,
-        1,
-        Metric::Euclidean,
-        ScpcOptions {
-            inference: ScpcInference::ConditionalOls,
-            geometry: ScpcGeometry::Exact,
-            avc: 0.03,
-            cvs: true,
-            cv_tolerance: 0.001,
-            nthreads: Some(1),
-        },
-        false,
-        None,
-    )
-    .unwrap();
+    let out_scpc = scpc_exact_ols(&coords, 1, &x, &y, 0.03, true).unwrap();
     let ratios: Vec<f64> = out_scpc
         .mesh_rates_norm
         .windows(2)
@@ -288,237 +540,127 @@ fn v03_v04_unified_110_mesh_and_i0_floor_regimes() {
         (out_scpc.c_end_norm - (36.0 / out_scpc.d_min_norm).max(out_scpc.c0_norm)).abs() < 1e-11
     );
 
-    // Extreme d_min exceeding 512 steps fails with ResourceLimit.
     let mut coords_cap = coords.clone();
     coords_cap[1] = 1e-23;
-    let err_cap = run_fitted_scpc(
-        ScpcPreparation {
-            n_sites: 12,
-            n_obs: 12,
-            n_scores: 2,
-            coefficients: &coef[1..2],
-            bread: &bread[2..4],
-            scores: &scores,
-            design: Some(&x),
-            design_cols: 2,
-            instruments: None,
-            instrument_cols: 0,
-            direction_design: None,
-            cluster_ids: None,
-            fixed_effects: None,
-        },
-        &coords_cap,
-        1,
-        Metric::Euclidean,
-        ScpcOptions {
-            inference: ScpcInference::ConditionalOls,
-            geometry: ScpcGeometry::Exact,
-            avc: 0.03,
-            cvs: false,
-            cv_tolerance: 0.001,
-            nthreads: Some(1),
-        },
-        false,
-        None,
-    )
-    .unwrap_err();
+    let err_cap = scpc_exact_ols(&coords_cap, 1, &x, &y, 0.03, false).unwrap_err();
     assert_eq!(err_cap.kind(), ErrorKind::ResourceLimit);
 
-    // I(0) three co-location regimes on n = 25 (300 unordered pairs):
-    // f = 9/300 = 0.03 exact (clusters of 4 and 3 plus 18 distinct) -> ExactLimitOnly.
     let mut coords_eq = vec![0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 0.1];
     for j in 2..=19 {
         coords_eq.push(0.1 * (j as f64));
     }
     let y_25: Vec<f64> = (0..25).map(|i| (i as f64 * 0.4).sin()).collect();
-    let out_eq = run_spur_i0_v06(&SpurV06Request {
-        coords: &coords_eq,
-        n: 25,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y_25,
-        n_y: 1,
-        x_in: None,
-        k_x: 0,
-        draws: SpurDraws::Seeded {
-            seed: 42,
-            b_inf: 39,
-            b_tune: 19,
-        },
-        q: 4,
-        nthreads: Some(1),
-    })
+    let draws25 = SpurDraws::Seeded {
+        seed: 42,
+        b_inf: 39,
+        b_tune: 19,
+    };
+    let out_eq = run_spur_i0(&spur_req(
+        &coords_eq,
+        25,
+        1,
+        &y_25,
+        1,
+        None,
+        draws25,
+        4,
+        Some(1),
+    ))
     .unwrap();
     assert_eq!(out_eq.calibration_status, CalibrationStatus::ExactLimitOnly);
     assert_eq!(out_eq.mesh_summary.n_finite_points, 0);
     assert!(out_eq.mesh_rates_norm.is_empty());
     assert_eq!(out_eq.mesh_is_exact_limit, vec![true]);
-    assert!(out_eq.advisory_flags.contains(AdvisoryFlags::EXACT_LIMIT_ONLY));
+    assert!(out_eq
+        .advisory_flags
+        .contains(AdvisoryFlags::EXACT_LIMIT_ONLY));
 
-    // f > 0.03 (e.g., 10 pairs: cluster of 5 = 10 pairs -> 10/300 > 0.03) -> CalibrationFailed.
     let mut coords_above = vec![0.0; 5];
     for j in 1..=20 {
         coords_above.push(0.05 * (j as f64));
     }
-    let err_above = run_spur_i0_v06(&SpurV06Request {
-        coords: &coords_above,
-        n: 25,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y_25,
-        n_y: 1,
-        x_in: None,
-        k_x: 0,
-        draws: SpurDraws::Seeded {
-            seed: 42,
-            b_inf: 39,
-            b_tune: 19,
-        },
-        q: 4,
-        nthreads: Some(1),
-    })
+    let err_above = run_spur_i0(&spur_req(
+        &coords_above,
+        25,
+        1,
+        &y_25,
+        1,
+        None,
+        draws25,
+        4,
+        Some(1),
+    ))
     .unwrap_err();
     assert_eq!(err_above.kind(), ErrorKind::CalibrationFailed);
+
+    let n500 = 500usize;
+    let mut coords500 = vec![0.0_f64; n500];
+    for (i, c) in coords500.iter_mut().enumerate() {
+        *c = if i < 10 {
+            (i as f64) * 5e-5
+        } else {
+            ((i - 9) as f64) / ((n500 - 10) as f64)
+        };
+    }
+    let mut x500 = Vec::with_capacity(n500 * 2);
+    let mut y500 = Vec::with_capacity(n500);
+    for i in 0..n500 {
+        let xv = if i == 0 {
+            8.0
+        } else {
+            ((i as f64) * 0.13).sin()
+        };
+        x500.extend_from_slice(&[1.0, xv]);
+        y500.push(0.5 + 0.3 * xv + ((i as f64) * 0.37).cos());
+    }
+    let out500 = scpc_exact_ols(&coords500, 1, &x500, &y500, 0.03, false).unwrap();
+    assert!(out500.c_end_norm >= 44_603.48665508749);
+    assert!(out500.mesh_rates_norm.len() <= 513);
 }
 
 #[test]
 fn v06_v07_permutation_invariance_outlier_i1_and_rational_boundaries() {
-    // 1. Canonical row-permutation & site-reordering invariance across SPUR I(1), I(0), and half-life
-    // on asymmetric sites with simple eigenvalues (37-degree tied-eigenspace O = R_A^T R_B rotation
-    // invariance is tested in `spur_op::tests::v06_joint_rotation_invariance_37_deg`).
-    let coords_a = [-2.7, 0.1, -1.0, -1.0, -1.0, 1.0, 0.0, -2.5, 0.2, 2.6, 1.1, -1.0, 1.0, 1.2, 2.5, 0.3];
+    let coords_a = [
+        -2.7, 0.1, -1.0, -1.0, -1.0, 1.0, 0.0, -2.5, 0.2, 2.6, 1.1, -1.0, 1.0, 1.2, 2.5, 0.3,
+    ];
     let y_a = [1.7, 1.0, -0.3, 0.6, -0.9, -0.5, 0.8, -1.4];
-    let n = 8usize;
-    let q = 2usize;
-
-    // Reverse row order
+    let (n, q, b_inf, b_tune) = (8usize, 2usize, 99usize, 39usize);
     let mut coords_b = Vec::with_capacity(n * 2);
     let mut y_b = Vec::with_capacity(n);
     for i in (0..n).rev() {
-        coords_b.push(coords_a[2 * i]);
-        coords_b.push(coords_a[2 * i + 1]);
+        coords_b.extend_from_slice(&[coords_a[2 * i], coords_a[2 * i + 1]]);
         y_b.push(y_a[i]);
     }
-
-    let b_inf = 99usize;
-    let b_tune = 39usize;
     let e_inf = rng::draw_standard_normal_matrix(q, b_inf, 123, RngStream::SpurInference).unwrap();
     let e_tune = rng::draw_standard_normal_matrix(q, b_tune, 123, RngStream::SpurTuning).unwrap();
-
-    let i1_a = run_spur_i1_v06(&SpurV06Request {
-        coords: &coords_a,
-        n,
-        d: 2,
-        metric: Metric::Euclidean,
-        y: &y_a,
-        n_y: 1,
-        x_in: None,
-        k_x: 0,
-        draws: SpurDraws::SuppliedSeparate {
-            emat_inf: &e_inf,
-            b_inf,
-            emat_tune: &e_tune,
-            b_tune,
-        },
-        q,
-        nthreads: Some(1),
-    })
-    .unwrap();
-    let i1_b = run_spur_i1_v06(&SpurV06Request {
-        coords: &coords_b,
-        n,
-        d: 2,
-        metric: Metric::Euclidean,
-        y: &y_b,
-        n_y: 1,
-        x_in: None,
-        k_x: 0,
-        draws: SpurDraws::SuppliedSeparate {
-            emat_inf: &e_inf,
-            b_inf,
-            emat_tune: &e_tune,
-            b_tune,
-        },
-        q,
-        nthreads: Some(1),
-    })
-    .unwrap();
+    let draws = SpurDraws::SuppliedSeparate {
+        emat_inf: &e_inf,
+        b_inf,
+        emat_tune: &e_tune,
+        b_tune,
+    };
+    let i1_a = run_spur_i1(&spur_req(&coords_a, n, 2, &y_a, 1, None, draws, q, Some(1))).unwrap();
+    let i1_b = run_spur_i1(&spur_req(&coords_b, n, 2, &y_b, 1, None, draws, q, Some(1))).unwrap();
     assert!((i1_a.lr[0] - i1_b.lr[0]).abs() < 1e-11);
     assert_eq!(i1_a.exceedance_count, i1_b.exceedance_count);
     assert!((i1_a.alternative_strength - i1_b.alternative_strength).abs() < 1e-11);
+    assert!(!i1_a.tuning_evaluations.is_empty());
 
-    let i0_a = run_spur_i0_v06(&SpurV06Request {
-        coords: &coords_a,
-        n,
-        d: 2,
-        metric: Metric::Euclidean,
-        y: &y_a,
-        n_y: 1,
-        x_in: None,
-        k_x: 0,
-        draws: SpurDraws::SuppliedSeparate {
-            emat_inf: &e_inf,
-            b_inf,
-            emat_tune: &e_tune,
-            b_tune,
-        },
-        q,
-        nthreads: Some(1),
-    })
-    .unwrap();
-    let i0_b = run_spur_i0_v06(&SpurV06Request {
-        coords: &coords_b,
-        n,
-        d: 2,
-        metric: Metric::Euclidean,
-        y: &y_b,
-        n_y: 1,
-        x_in: None,
-        k_x: 0,
-        draws: SpurDraws::SuppliedSeparate {
-            emat_inf: &e_inf,
-            b_inf,
-            emat_tune: &e_tune,
-            b_tune,
-        },
-        q,
-        nthreads: Some(1),
-    })
-    .unwrap();
+    let i0_a = run_spur_i0(&spur_req(&coords_a, n, 2, &y_a, 1, None, draws, q, Some(1))).unwrap();
+    let i0_b = run_spur_i0(&spur_req(&coords_b, n, 2, &y_b, 1, None, draws, q, Some(1))).unwrap();
     assert!((i0_a.lr[0] - i0_b.lr[0]).abs() < 1e-11);
     assert_eq!(i0_a.max_exceedance_count, i0_b.max_exceedance_count);
     assert!((i0_a.alternative_strength - i0_b.alternative_strength).abs() < 1e-11);
+    assert!(!i0_a.tuning_evaluations.is_empty());
 
-    let hl_a = run_spur_halflife_v06(&spatial_core::SpurHalfLifeV06Request {
-        coords: &coords_a,
-        n,
-        d: 2,
-        metric: Metric::Euclidean,
-        y: &y_a,
-        draws: HalfLifeDraws::Supplied {
-            emat: &e_inf,
-            b: b_inf,
-        },
-        q,
-        level: 0.90,
-        nthreads: Some(1),
-    })
-    .unwrap();
-    let hl_b = run_spur_halflife_v06(&spatial_core::SpurHalfLifeV06Request {
-        coords: &coords_b,
-        n,
-        d: 2,
-        metric: Metric::Euclidean,
-        y: &y_b,
-        draws: HalfLifeDraws::Supplied {
-            emat: &e_inf,
-            b: b_inf,
-        },
-        q,
-        level: 0.90,
-        nthreads: Some(1),
-    })
-    .unwrap();
+    let hl_draws = HalfLifeDraws::Supplied {
+        emat: &e_inf,
+        b: b_inf,
+    };
+    let hl_a =
+        run_spur_halflife(&hl_req(&coords_a, n, 2, &y_a, hl_draws, q, 0.90, Some(1))).unwrap();
+    let hl_b =
+        run_spur_halflife(&hl_req(&coords_b, n, 2, &y_b, hl_draws, q, 0.90, Some(1))).unwrap();
     assert_eq!(hl_a.components.len(), hl_b.components.len());
     for (ca, cb) in hl_a.components.iter().zip(&hl_b.components) {
         assert!((ca[0] - cb[0]).abs() <= 1e-11 * ca[0].max(1.0));
@@ -529,60 +671,68 @@ fn v06_v07_permutation_invariance_outlier_i1_and_rational_boundaries() {
         }
     }
 
-    // 2. V06 n = 60 outlier-absorbed residual I(1) fixture & uninformative equilateral check:
     let n60 = 60usize;
-    let coords60: Vec<f64> = (0..n60).map(|i| (i as f64) / ((n60 - 1) as f64)).collect();
-    let mut x60 = vec![0.0_f64; n60 * 3];
+    let mut coords60 = Vec::with_capacity(n60 * 2);
+    for idx in 0..59 {
+        coords60.extend_from_slice(&[
+            ((idx / 8) as f64) * 1e-6 / 7.0,
+            ((idx % 8) as f64) * 1e-6 / 7.0,
+        ]);
+    }
+    coords60.extend_from_slice(&[1.0, 0.0]);
+    let mut x60 = vec![0.0_f64; n60 * 2];
     let mut y60 = vec![0.0_f64; n60];
     for i in 0..n60 {
-        x60[i * 3] = 1.0;
-        x60[i * 3 + 1] = coords60[i];
-        x60[i * 3 + 2] = if i == 0 { 1.0 } else { 0.0 };
-        y60[i] = 2.0 + 1.5 * coords60[i] + if i == 0 { 1e9 } else { (coords60[i] * 7.0).sin() * 0.2 };
+        x60[i * 2] = 1.0;
+        x60[i * 2 + 1] = if i + 1 == n60 { 1.0 } else { 0.0 };
+        y60[i] = 2.0
+            + if i + 1 == n60 {
+                1e9
+            } else {
+                (i as f64 * 0.43).sin() * 0.2
+            };
     }
-    let out_60 = run_spur_i1_resid_v06(&SpurV06Request {
-        coords: &coords60,
-        n: n60,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y60,
-        n_y: 1,
-        x_in: Some(&x60),
-        k_x: 3,
-        draws: SpurDraws::Seeded {
+    let out_60 = run_spur_i1_resid(&spur_req(
+        &coords60,
+        n60,
+        2,
+        &y60,
+        1,
+        Some((&x60, 2)),
+        SpurDraws::Seeded {
             seed: 55,
-            b_inf: 99,
-            b_tune: 39,
+            b_inf: 199,
+            b_tune: 199,
         },
-        q: 6,
-        nthreads: Some(1),
-    })
+        15,
+        Some(1),
+    ))
     .unwrap();
-    assert!(out_60.lr[0].is_finite());
+    assert!(out_60.lr[0].is_finite() && out_60.c_ref_norm > 1.0e5 && out_60.c_ref_norm < 1.0e7);
+    assert!(
+        out_60.tuning_candidates_evaluated <= 21
+            && out_60.tuning_status == TuningStatus::TargetAttained
+    );
 
-    // Zero projected response column is still DegenerateVariance even when residualized on X.
-    let y60_xonly: Vec<f64> = (0..n60).map(|i| 3.0 + 2.0 * coords60[i]).collect();
-    let err_zero = run_spur_i0_resid_v06(&SpurV06Request {
-        coords: &coords60,
-        n: n60,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y60_xonly,
-        n_y: 1,
-        x_in: Some(&x60),
-        k_x: 3,
-        draws: SpurDraws::Seeded {
+    let y60_xonly: Vec<f64> = (0..n60).map(|i| 3.0 + 2.0 * x60[i * 2 + 1]).collect();
+    let err_zero = run_spur_i0_resid(&spur_req(
+        &coords60,
+        n60,
+        2,
+        &y60_xonly,
+        1,
+        Some((&x60, 2)),
+        SpurDraws::Seeded {
             seed: 55,
             b_inf: 39,
             b_tune: 19,
         },
-        q: 6,
-        nthreads: Some(1),
-    })
+        15,
+        Some(1),
+    ))
     .unwrap_err();
     assert_eq!(err_zero.kind(), ErrorKind::DegenerateVariance);
 
-    // Exact u128 rational rejection checks (B = 19 & B = 99_999).
     assert!(contract::reject_mc_exact(0, 19, 1, 20));
     assert!(!contract::reject_mc_exact(1, 19, 1, 20));
     assert!(contract::reject_mc_exact(4999, 99_999, 1, 20));
@@ -595,255 +745,184 @@ fn v08_halflife_prepared_point_parity_and_64panel_preflight() {
     let y: Vec<f64> = coords.iter().map(|&s| s + 0.3 * (6.0 * s).cos()).collect();
     let draws = HalfLifeDraws::Seeded { seed: 77, b: 99 };
 
-    let full = run_spur_halflife_v06(&spatial_core::SpurHalfLifeV06Request {
-        coords: &coords,
-        n: 16,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y,
-        draws,
-        q: 4,
-        level: 0.95,
-        nthreads: Some(1),
-    })
-    .unwrap();
-
-    let mut prep = PreparedHalfLife::prepare(&coords, 16, 1, Metric::Euclidean, &y, draws, 4).unwrap();
+    let full = run_spur_halflife(&hl_req(&coords, 16, 1, &y, draws, 4, 0.95, Some(1))).unwrap();
+    let mut prep =
+        PreparedHalfLife::prepare(&coords, 16, 1, Metric::Euclidean, &y, draws, 4).unwrap();
     let search_again = prep.search(0.95).unwrap();
     assert_eq!(full.trace, search_again.trace);
     for entry in full.trace.iter().take(5) {
-        let pt = run_spur_halflife_point(&spatial_core::SpurHalfLifePointRequest {
-            coords: &coords,
-            n: 16,
-            d: 1,
-            metric: Metric::Euclidean,
-            y: &y,
-            draws,
-            q: 4,
-            h0_norm: entry.h_norm,
-            level: 0.95,
-            nthreads: Some(1),
-        })
-        .unwrap();
-        assert_eq!(Some(pt.exceedance_count.unwrap()), entry.exceedance_count);
+        let pt =
+            run_spur_halflife_point(&hl_pt_req(&coords, 16, 1, &y, draws, 4, entry.h_norm, 0.95))
+                .unwrap();
+        assert_eq!(pt.exceedance_count, entry.exceedance_count);
         assert_eq!(pt.accepted, entry.accepted);
         assert_eq!(pt.bypass_reason, BypassReason::None);
     }
 
-    // 64-panel preflight cap: d_min_norm < 2^-58 (~3.47e-18) fails cleanly with ResourceLimit.
     let tiny_coords = [0.0, 1e-18, 0.5, 1.0];
     let y4 = [0.0, 1.0, -0.5, 0.3];
-    let err_cap = run_spur_halflife_v06(&spatial_core::SpurHalfLifeV06Request {
-        coords: &tiny_coords,
-        n: 4,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y4,
-        draws: HalfLifeDraws::Seeded { seed: 7, b: 39 },
-        q: 2,
-        level: 0.95,
-        nthreads: Some(1),
-    })
+    let err_cap = run_spur_halflife(&hl_req(
+        &tiny_coords,
+        4,
+        1,
+        &y4,
+        HalfLifeDraws::Seeded { seed: 7, b: 39 },
+        2,
+        0.95,
+        Some(1),
+    ))
     .unwrap_err();
     assert_eq!(err_cap.kind(), ErrorKind::ResourceLimit);
 
-    // Unattainable rank level bypass leaves trace empty and has_count = false.
-    let bypass_pt = run_spur_halflife_point(&spatial_core::SpurHalfLifePointRequest {
-        coords: &coords,
-        n: 16,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y,
-        draws: HalfLifeDraws::Seeded { seed: 7, b: 19 },
-        q: 4,
-        h0_norm: 0.5,
-        level: 0.96,
-        nthreads: Some(1),
-    })
+    let pt_unatt = run_spur_halflife_point(&hl_pt_req(
+        &coords,
+        16,
+        1,
+        &y,
+        HalfLifeDraws::Seeded { seed: 7, b: 19 },
+        4,
+        0.5,
+        0.96,
+    ))
     .unwrap();
-    assert!(!bypass_pt.has_count);
-    assert_eq!(bypass_pt.bypass_reason, BypassReason::UnattainableRankLevel);
-    assert!(bypass_pt.accepted);
-    assert_eq!(bypass_pt.status_level_check(), HalfLifeStatus::UnattainableRankLevel);
+    assert!(
+        pt_unatt.has_count
+            && pt_unatt.exceedance_count.is_some()
+            && pt_unatt.bypass_reason == BypassReason::None
+    );
+    assert!(pt_unatt.accepted && pt_unatt.pvalue >= 1.0 / 20.0);
 
-    // Search-level unattainable rank bypass: B = 15, level = 0.95 -> empty trace, no fabricated counts.
-    let bypass_search = run_spur_halflife_v06(&spatial_core::SpurHalfLifeV06Request {
-        coords: &coords,
-        n: 16,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y,
-        draws: HalfLifeDraws::Seeded { seed: 11, b: 15 },
-        q: 4,
-        level: 0.95,
-        nthreads: Some(1),
-    })
+    let bypass_search = run_spur_halflife(&hl_req(
+        &coords,
+        16,
+        1,
+        &y,
+        HalfLifeDraws::Seeded { seed: 11, b: 15 },
+        4,
+        0.95,
+        Some(1),
+    ))
     .unwrap();
     assert_eq!(bypass_search.status, HalfLifeStatus::UnattainableRankLevel);
-    assert!(!bypass_search.exact_zero.has_count);
-    assert!(!bypass_search.exact_inf.has_count);
-    assert!(bypass_search.trace.is_empty());
+    assert!(
+        !bypass_search.exact_zero.has_count
+            && !bypass_search.exact_inf.has_count
+            && bypass_search.trace.is_empty()
+    );
 
-    // Rejected exact infinity with infinite outer bound (exact_inf.accepted == false,
-    // bound_is_extreme == true, endpoint_closed == false, ENDPOINT_RESOLUTION_LIMIT set).
-    let coords8 = [0.0, 0.05, 0.12, 0.25, 0.45, 0.70, 0.85, 1.0];
-    let y8 = [1.0, -0.8, 0.4, -0.9, 1.2, -1.1, 0.7, -0.5];
-    let q_rej = 4usize;
-    let b_rej = 19usize;
-    let mut base_emat = vec![0.0_f64; q_rej * b_rej];
-    for r in 0..q_rej {
+    let coords4 = [0.0, 0.05, 0.4, 1.0];
+    let y4_rej = [1.0, -0.5, 0.2, -0.7];
+    let (q_rej, b_rej) = (2usize, 19usize);
+    let mut final_emat = vec![0.0_f64; q_rej * b_rej];
+    'outer: for base_cos in [1.0_f64, 0.0] {
+        let base_sin = 1.0 - base_cos;
         for col in 1..b_rej {
-            base_emat[r * b_rej + col] = if r == 0 {
-                3.0
-            } else {
-                0.01 * (((r + col) % 3 + 1) as f64)
-            };
+            final_emat[col] = base_cos + 0.01 * ((col % 3) as f64) * base_sin;
+            final_emat[b_rej + col] = base_sin + 0.01 * ((col % 3) as f64) * base_cos;
+        }
+        let eval_th = |h: f64, th: f64| -> usize {
+            let mut em = final_emat.clone();
+            em[0] = th.cos();
+            em[b_rej] = th.sin();
+            PreparedHalfLife::prepare(
+                &coords4,
+                4,
+                1,
+                Metric::Euclidean,
+                &y4_rej,
+                HalfLifeDraws::Supplied {
+                    emat: &em,
+                    b: b_rej,
+                },
+                2,
+            )
+            .unwrap()
+            .evaluate_point(h, 0.95)
+            .unwrap()
+            .exceedance_count
+            .unwrap()
+        };
+        let mut prev = eval_th(f64::INFINITY, 0.0);
+        for step in 1..=200 {
+            let (th_a, th_b) = (
+                (step - 1) as f64 * std::f64::consts::PI / 200.0,
+                step as f64 * std::f64::consts::PI / 200.0,
+            );
+            let cur = eval_th(f64::INFINITY, th_b);
+            if (prev == 0) != (cur == 0) {
+                let edge = |h: f64| -> f64 {
+                    let (mut lo, mut hi) = if prev == 0 {
+                        (th_a, th_b)
+                    } else {
+                        (th_b, th_a)
+                    };
+                    for _ in 0..55 {
+                        let m = 0.5 * (lo + hi);
+                        if eval_th(h, m) == 0 {
+                            lo = m;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    0.5 * (lo + hi)
+                };
+                let th_mid = 0.5 * (edge(f64::INFINITY) + edge(1_048_575_000_000.0));
+                if eval_th(f64::INFINITY, th_mid) == 0 && eval_th(1_048_575_000_000.0, th_mid) >= 1
+                {
+                    final_emat[0] = th_mid.cos();
+                    final_emat[b_rej] = th_mid.sin();
+                    break 'outer;
+                }
+            }
+            prev = cur;
         }
     }
-    let eval_triple = |emat_try: &[f64]| -> (usize, usize, usize) {
-        let mut prep = PreparedHalfLife::prepare(
-            &coords8,
-            8,
-            1,
-            Metric::Euclidean,
-            &y8,
-            HalfLifeDraws::Supplied {
-                emat: emat_try,
-                b: b_rej,
-            },
-            q_rej,
-        )
-        .unwrap();
-        let c_inf = prep.evaluate_point(f64::INFINITY, 0.95).unwrap().exceedance_count.unwrap();
-        let c_1e6 = prep.evaluate_point(1e6, 0.95).unwrap().exceedance_count.unwrap();
-        let c_mid = prep.evaluate_point(1_048_568_015_684.7965, 0.95).unwrap().exceedance_count.unwrap();
-        (c_inf, c_1e6, c_mid)
-    };
-    let dir_zero = [3.0, 0.01, 0.02, 0.01];
-    let mut chosen_emat = None;
-    for dir_one in [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0]] {
-        for r in 0..q_rej {
-            base_emat[r * b_rej] = dir_one[r];
-        }
-        if eval_triple(&base_emat).0 < 1 {
-            continue;
-        }
-        let mut lo = 0.0_f64;
-        let mut hi = 1.0_f64;
-        for _ in 0..52 {
-            let mid = 0.5 * (lo + hi);
-            for r in 0..q_rej {
-                base_emat[r * b_rej] = (1.0 - mid) * dir_zero[r] + mid * dir_one[r];
-            }
-            let (c_inf, c_1e6, c_mid) = eval_triple(&base_emat);
-            if c_inf == 0 && c_1e6 >= 1 && c_mid >= 1 {
-                chosen_emat = Some(base_emat.clone());
-                break;
-            }
-            if c_inf == 0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        if chosen_emat.is_some() {
-            break;
-        }
-        for step in -20..=20 {
-            let probe = (lo + (step as f64) * 5e-14).clamp(0.0, 1.0);
-            for r in 0..q_rej {
-                base_emat[r * b_rej] = (1.0 - probe) * dir_zero[r] + probe * dir_one[r];
-            }
-            let (c_inf, c_1e6, c_mid) = eval_triple(&base_emat);
-            if c_inf == 0 && c_1e6 >= 1 && c_mid >= 1 {
-                chosen_emat = Some(base_emat.clone());
-                break;
-            }
-        }
-        if chosen_emat.is_some() {
-            break;
-        }
-    }
-    let final_emat = chosen_emat.expect("boundary draw where N(inf) == 0 and N(h_max..mid20) >= 1");
-    let out_rej_inf = run_spur_halflife_v06(&spatial_core::SpurHalfLifeV06Request {
-        coords: &coords8,
-        n: 8,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y8,
-        draws: HalfLifeDraws::Supplied {
+    let out_rej_inf = run_spur_halflife(&hl_req(
+        &coords4,
+        4,
+        1,
+        &y4_rej,
+        HalfLifeDraws::Supplied {
             emat: &final_emat,
             b: b_rej,
         },
-        q: q_rej,
-        level: 0.95,
-        nthreads: Some(1),
-    })
+        q_rej,
+        0.95,
+        Some(1),
+    ))
     .unwrap();
-    assert!(out_rej_inf.exact_inf.evaluated);
-    assert!(!out_rej_inf.exact_inf.accepted);
-    assert!(out_rej_inf.exact_inf.bound_is_extreme);
-    assert!(!out_rej_inf.exact_inf.endpoint_closed);
-    assert!(out_rej_inf.advisory_flags.contains(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT));
-}
-
-trait HlPointExt {
-    fn status_level_check(&self) -> HalfLifeStatus;
-}
-impl HlPointExt for spatial_core::SpurHalfLifePointOutput {
-    fn status_level_check(&self) -> HalfLifeStatus {
-        match self.bypass_reason {
-            BypassReason::UnattainableRankLevel => HalfLifeStatus::UnattainableRankLevel,
-            BypassReason::UninformativeWithinProfile => HalfLifeStatus::UninformativeWithinProfile,
-            BypassReason::None => HalfLifeStatus::HeuristicComplete,
-        }
-    }
+    assert!(
+        out_rej_inf.exact_inf.evaluated
+            && !out_rej_inf.exact_inf.accepted
+            && out_rej_inf.exact_inf.bound_is_extreme
+            && !out_rej_inf.exact_inf.endpoint_closed
+    );
+    assert!(out_rej_inf
+        .advisory_flags
+        .contains(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT));
 }
 
 #[test]
 fn v09_nystrom_rng_unusable_subset_and_transform_spec() {
-    // 1. Nyström on full bench_100: when landmarks == n && samples == 1, matches exact SCPC closely,
-    // and unusable 1-distinct-location subset fails without skipping.
-    let coords_col = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
     let x_col = [1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, -0.5, 1.0, 0.5, 1.0, 2.0];
     let y_col = [0.0, 1.0, 2.0, -0.5, 0.5, 3.0];
-    let (coef, bread, scores) = ols_scores_and_bread(&x_col, &y_col, 6, 2);
-    // All 5 co-located sites at 0.0 + 1 at 1.0, 5 samples of 2 landmarks -> high chance of [0.0, 0.0] subset!
     let coords6 = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-    let _ = coords_col;
-    let err_ny = run_fitted_scpc(
-        ScpcPreparation {
-            n_sites: 6,
-            n_obs: 6,
-            n_scores: 2,
-            coefficients: &coef[1..2],
-            bread: &bread[2..4],
-            scores: &scores,
-            design: None,
-            design_cols: 0,
-            instruments: None,
-            instrument_cols: 0,
-            direction_design: None,
-            cluster_ids: None,
-            fixed_effects: None,
-        },
+    let err_ny = scpc_ols(
         &coords6,
         1,
         Metric::Euclidean,
-        ScpcOptions {
-            inference: ScpcInference::Unconditional,
-            geometry: ScpcGeometry::Nystrom {
-                seed: 1,
-                landmarks: 2,
-                samples: 10,
-            },
-            avc: 0.7,
-            cvs: false,
-            cv_tolerance: 0.001,
-            nthreads: Some(1),
+        &x_col,
+        &y_col,
+        0.7,
+        ScpcGeometry::Nystrom {
+            seed: 1,
+            landmarks: 2,
+            samples: 10,
         },
-        false,
+        ScpcInference::Unconditional,
         None,
+        false,
+        Some(1),
     )
     .unwrap_err();
     assert!(matches!(
@@ -869,7 +948,11 @@ fn v09_nystrom_rng_unusable_subset_and_transform_spec() {
     })
     .unwrap();
     // Site 1: y_1 - mean(y_0=10, y_2=20) = 1 - 15 = -14.0
-    assert!((out_nn.values[1] - (-14.0)).abs() < 1e-12, "nn[1]={}", out_nn.values[1]);
+    assert!(
+        (out_nn.values[1] - (-14.0)).abs() < 1e-12,
+        "nn[1]={}",
+        out_nn.values[1]
+    );
 
     // ISO strict d < 1.0 on [0.0, 0.99, 1.0, 3.0]:
     // site 0 sees site 1 (d=0.99 < 1.0), NOT site 2 (d=1.0 not < 1.0); site 3 is isolated!
@@ -910,39 +993,44 @@ fn v09_nystrom_rng_unusable_subset_and_transform_spec() {
 
     // Multi-response I(0) row-major consistency across responses and mesh points.
     let n_mr = 20usize;
-    let coords_mr: Vec<f64> = (0..n_mr).map(|i| (i as f64) / ((n_mr - 1) as f64)).collect();
+    let coords_mr: Vec<f64> = (0..n_mr)
+        .map(|i| (i as f64) / ((n_mr - 1) as f64))
+        .collect();
     let mut y_mr = Vec::with_capacity(n_mr * 2);
-    for i in 0..n_mr {
-        let s = coords_mr[i];
+    for (i, &s) in coords_mr.iter().enumerate() {
         y_mr.push(s + 0.1 * (s * 4.0).sin());
         y_mr.push(((i as f64) * 1.9).cos());
     }
-    let out_mr = run_spur_i0_v06(&SpurV06Request {
-        coords: &coords_mr,
-        n: n_mr,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y_mr,
-        n_y: 2,
-        x_in: None,
-        k_x: 0,
-        draws: SpurDraws::Seeded {
-            seed: 7,
-            b_inf: 39,
-            b_tune: 19,
-        },
-        q: 4,
-        nthreads: Some(1),
-    })
+    let draws_mr = SpurDraws::Seeded {
+        seed: 7,
+        b_inf: 39,
+        b_tune: 19,
+    };
+    let out_mr = run_spur_i0(&spur_req(
+        &coords_mr,
+        n_mr,
+        1,
+        &y_mr,
+        2,
+        None,
+        draws_mr,
+        4,
+        Some(1),
+    ))
     .unwrap();
     let m_tot = out_mr.rho_grid.len();
-    assert_eq!(out_mr.mesh_exceedances.len(), m_tot * 2);
+    let mesh_exc = out_mr.mesh_exceedances.as_ref().unwrap();
+    let max_exc = out_mr.max_exceedance_count.as_ref().unwrap();
+    assert_eq!(mesh_exc.len(), m_tot * 2);
     assert_eq!(out_mr.pvalue_mat.len(), m_tot * 2);
     for j in 0..2 {
-        let max_c = (0..m_tot).map(|m| out_mr.mesh_exceedances[m * 2 + j]).max().unwrap();
-        assert_eq!(out_mr.max_exceedance_count[j], max_c);
-        assert_eq!(out_mr.mesh_exceedances[out_mr.worst_mesh_index[j] * 2 + j], max_c);
-        assert!((out_mr.pvalue_mat[out_mr.worst_mesh_index[j] * 2 + j] - out_mr.pvalue[j]).abs() < 1e-15);
+        let max_c = (0..m_tot).map(|m| mesh_exc[m * 2 + j]).max().unwrap();
+        assert_eq!(max_exc[j], max_c);
+        assert_eq!(mesh_exc[out_mr.worst_mesh_index[j] * 2 + j], max_c);
+        assert!(
+            (out_mr.pvalue_mat[out_mr.worst_mesh_index[j] * 2 + j] - out_mr.pvalue[j]).abs()
+                < 1e-15
+        );
     }
 }
 
@@ -950,73 +1038,22 @@ fn v09_nystrom_rng_unusable_subset_and_transform_spec() {
 fn v11_thread_count_invariance_across_scpc_spur_and_halflife() {
     let n = 24usize;
     let coords: Vec<f64> = (0..n).map(|i| (i as f64) / ((n - 1) as f64)).collect();
-    let y: Vec<f64> = coords
-        .iter()
-        .map(|&s| s + 0.3 * (5.0 * s).sin())
-        .collect();
+    let y: Vec<f64> = coords.iter().map(|&s| s + 0.3 * (5.0 * s).sin()).collect();
     let x: Vec<f64> = coords.iter().flat_map(|&s| [1.0, s]).collect();
-    let (coef, bread, scores) = ols_scores_and_bread(&x, &y, n, 2);
 
-    let scpc_1 = run_fitted_scpc(
-        ScpcPreparation {
-            n_sites: n,
-            n_obs: n,
-            n_scores: 2,
-            coefficients: &coef[1..2],
-            bread: &bread[2..4],
-            scores: &scores,
-            design: Some(&x),
-            design_cols: 2,
-            instruments: None,
-            instrument_cols: 0,
-            direction_design: None,
-            cluster_ids: None,
-            fixed_effects: None,
-        },
+    let scpc_1 = scpc_exact_ols(&coords, 1, &x, &y, 0.03, true).unwrap();
+    let scpc_4 = scpc_ols(
         &coords,
         1,
         Metric::Euclidean,
-        ScpcOptions {
-            inference: ScpcInference::ConditionalOls,
-            geometry: ScpcGeometry::Exact,
-            avc: 0.03,
-            cvs: true,
-            cv_tolerance: 0.001,
-            nthreads: Some(1),
-        },
-        false,
+        &x,
+        &y,
+        0.03,
+        ScpcGeometry::Exact,
+        ScpcInference::ConditionalOls,
         None,
-    )
-    .unwrap();
-    let scpc_4 = run_fitted_scpc(
-        ScpcPreparation {
-            n_sites: n,
-            n_obs: n,
-            n_scores: 2,
-            coefficients: &coef[1..2],
-            bread: &bread[2..4],
-            scores: &scores,
-            design: Some(&x),
-            design_cols: 2,
-            instruments: None,
-            instrument_cols: 0,
-            direction_design: None,
-            cluster_ids: None,
-            fixed_effects: None,
-        },
-        &coords,
-        1,
-        Metric::Euclidean,
-        ScpcOptions {
-            inference: ScpcInference::ConditionalOls,
-            geometry: ScpcGeometry::Exact,
-            avc: 0.03,
-            cvs: true,
-            cv_tolerance: 0.001,
-            nthreads: Some(4),
-        },
-        false,
-        None,
+        true,
+        Some(4),
     )
     .unwrap();
     assert_eq!(scpc_1.q, scpc_4.q);
@@ -1025,69 +1062,19 @@ fn v11_thread_count_invariance_across_scpc_spur_and_halflife() {
         assert!((a - b).abs() < 1e-13);
     }
 
-    let i0_1 = run_spur_i0_v06(&SpurV06Request {
-        coords: &coords,
-        n,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y,
-        n_y: 1,
-        x_in: None,
-        k_x: 0,
-        draws: SpurDraws::Seeded {
-            seed: 9,
-            b_inf: 99,
-            b_tune: 39,
-        },
-        q: 5,
-        nthreads: Some(1),
-    })
-    .unwrap();
-    let i0_4 = run_spur_i0_v06(&SpurV06Request {
-        coords: &coords,
-        n,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y,
-        n_y: 1,
-        x_in: None,
-        k_x: 0,
-        draws: SpurDraws::Seeded {
-            seed: 9,
-            b_inf: 99,
-            b_tune: 39,
-        },
-        q: 5,
-        nthreads: Some(4),
-    })
-    .unwrap();
+    let draws = SpurDraws::Seeded {
+        seed: 9,
+        b_inf: 99,
+        b_tune: 39,
+    };
+    let i0_1 = run_spur_i0(&spur_req(&coords, n, 1, &y, 1, None, draws, 5, Some(1))).unwrap();
+    let i0_4 = run_spur_i0(&spur_req(&coords, n, 1, &y, 1, None, draws, 5, Some(4))).unwrap();
     assert!((i0_1.lr[0] - i0_4.lr[0]).abs() < 1e-13);
     assert_eq!(i0_1.max_exceedance_count, i0_4.max_exceedance_count);
 
-    let hl_1 = run_spur_halflife_v06(&spatial_core::SpurHalfLifeV06Request {
-        coords: &coords,
-        n,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y,
-        draws: HalfLifeDraws::Seeded { seed: 9, b: 99 },
-        q: 5,
-        level: 0.95,
-        nthreads: Some(1),
-    })
-    .unwrap();
-    let hl_4 = run_spur_halflife_v06(&spatial_core::SpurHalfLifeV06Request {
-        coords: &coords,
-        n,
-        d: 1,
-        metric: Metric::Euclidean,
-        y: &y,
-        draws: HalfLifeDraws::Seeded { seed: 9, b: 99 },
-        q: 5,
-        level: 0.95,
-        nthreads: Some(4),
-    })
-    .unwrap();
+    let hl_draws = HalfLifeDraws::Seeded { seed: 9, b: 99 };
+    let hl_1 = run_spur_halflife(&hl_req(&coords, n, 1, &y, hl_draws, 5, 0.95, Some(1))).unwrap();
+    let hl_4 = run_spur_halflife(&hl_req(&coords, n, 1, &y, hl_draws, 5, 0.95, Some(4))).unwrap();
     assert_eq!(hl_1.components.len(), hl_4.components.len());
     assert_eq!(hl_1.trace.len(), hl_4.trace.len());
 }
@@ -1102,28 +1089,28 @@ fn v11_release_benchmark_100k_halflife() {
             [t, (t * 5.0).sin() * 0.4]
         })
         .collect();
-    let y: Vec<f64> = (0..n).map(|i| (i as f64 * 0.25).sin() + 0.02 * (i as f64)).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| (i as f64 * 0.25).sin() + 0.02 * (i as f64))
+        .collect();
     let t0 = std::time::Instant::now();
-    let out = run_spur_halflife_v06(&spatial_core::SpurHalfLifeV06Request {
-        coords: &coords,
+    let out = run_spur_halflife(&hl_req(
+        &coords,
         n,
-        d: 2,
-        metric: Metric::Euclidean,
-        y: &y,
-        draws: HalfLifeDraws::Seeded {
+        2,
+        &y,
+        HalfLifeDraws::Seeded {
             seed: 12345,
             b: 100_000,
         },
-        q: 15,
-        level: 0.95,
-        nthreads: None,
-    })
+        15,
+        0.95,
+        None,
+    ))
     .unwrap();
-    let elapsed = t0.elapsed();
     assert_eq!(out.draw_provenance.b_inference, 100_000);
     println!(
         "V11 release B=100,000 q=15 half-life elapsed={:.3}s trace={} components={:?}",
-        elapsed.as_secs_f64(),
+        t0.elapsed().as_secs_f64(),
         out.trace.len(),
         out.components
     );
@@ -1135,34 +1122,17 @@ fn v11_prepared_halflife_reuses_preparation_across_points() {
     let coords: Vec<f64> = (0..n)
         .flat_map(|i| [(i as f64) * 0.1, ((i as f64) * 1.1).sin() * 0.3])
         .collect();
-    let y: Vec<f64> = (0..n).map(|i| (i as f64 * 0.3).sin() + 0.05 * (i as f64)).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| (i as f64 * 0.3).sin() + 0.05 * (i as f64))
+        .collect();
     let draws = HalfLifeDraws::Seeded { seed: 42, b: 199 };
-    let mut prepared = PreparedHalfLife::prepare(
-        &coords,
-        n,
-        2,
-        Metric::Euclidean,
-        &y,
-        draws,
-        6,
-    )
-    .unwrap();
+    let mut prepared =
+        PreparedHalfLife::prepare(&coords, n, 2, Metric::Euclidean, &y, draws, 6).unwrap();
     for &h0 in &[0.0, 0.05, 0.25, 1.5, f64::INFINITY] {
         let p1 = prepared.evaluate_point(h0, 0.95).unwrap();
         let p2 = prepared.evaluate_point(h0, 0.95).unwrap();
-        let direct = run_spur_halflife_point(&spatial_core::SpurHalfLifePointRequest {
-            coords: &coords,
-            n,
-            d: 2,
-            metric: Metric::Euclidean,
-            y: &y,
-            draws,
-            q: 6,
-            h0_norm: h0,
-            level: 0.95,
-            nthreads: Some(1),
-        })
-        .unwrap();
+        let direct =
+            run_spur_halflife_point(&hl_pt_req(&coords, n, 2, &y, draws, 6, h0, 0.95)).unwrap();
         assert_eq!(p1.exceedance_count, direct.exceedance_count);
         assert_eq!(p1.accepted, direct.accepted);
         assert!((p1.pvalue - direct.pvalue).abs() < 1e-15);
@@ -1170,6 +1140,7 @@ fn v11_prepared_halflife_reuses_preparation_across_points() {
         assert_eq!(p2.exceedance_count, p1.exceedance_count);
         assert!((p2.pvalue - p1.pvalue).abs() < 1e-15);
     }
+    assert_eq!(prepared.evaluations_performed(), 5);
 }
 
 #[test]
@@ -1180,9 +1151,10 @@ fn v11_release_benchmarks_scpc_i0_transforms() {
         let mut x = Vec::with_capacity(n * 2);
         let mut y = Vec::with_capacity(n);
         for i in 0..n {
-            let gx = (i % 100) as f64 + 0.03 * ((i as f64) * 0.7).sin();
-            let gy = (i / 100) as f64 + 0.03 * ((i as f64) * 1.3).cos();
-            coords.extend_from_slice(&[gx, gy]);
+            coords.extend_from_slice(&[
+                (i % 100) as f64 + 0.03 * ((i as f64) * 0.7).sin(),
+                (i / 100) as f64 + 0.03 * ((i as f64) * 1.3).cos(),
+            ]);
             let xv = ((i as f64) * 0.17).sin() + 0.01 * ((i % 17) as f64);
             x.extend_from_slice(&[1.0, xv]);
             y.push(0.5 + 1.2 * xv + 0.25 * ((i as f64) * 0.41).cos());
@@ -1190,39 +1162,20 @@ fn v11_release_benchmarks_scpc_i0_transforms() {
         (coords, x, y)
     };
 
-    // 1. Exact SCPC n=200 and n=709 (Chetty-scale).
     for &n in &[200usize, 709usize] {
         let (coords, x, y) = make_design(n);
-        let (coef, bread, scores) = ols_scores_and_bread(&x, &y, n, 2);
         let t0 = std::time::Instant::now();
-        let out = run_fitted_scpc(
-            ScpcPreparation {
-                n_sites: n,
-                n_obs: n,
-                n_scores: 2,
-                coefficients: &coef[1..2],
-                bread: &bread[2..4],
-                scores: &scores,
-                design: Some(&x),
-                design_cols: 2,
-                instruments: None,
-                instrument_cols: 0,
-                direction_design: None,
-                cluster_ids: None,
-                fixed_effects: None,
-            },
+        let out = scpc_ols(
             &coords,
             2,
             Metric::Euclidean,
-            ScpcOptions {
-                inference: ScpcInference::ConditionalOls,
-                geometry: ScpcGeometry::Exact,
-                avc: 0.03,
-                cvs: true,
-                cv_tolerance: 0.001,
-                nthreads: None,
-            },
-            false,
+            &x,
+            &y,
+            0.03,
+            ScpcGeometry::Exact,
+            ScpcInference::ConditionalOls,
+            None,
+            true,
             None,
         )
         .unwrap();
@@ -1235,42 +1188,23 @@ fn v11_release_benchmarks_scpc_i0_transforms() {
         );
     }
 
-    // 2. Nystrom SCPC n=5000, landmarks=1000, samples=20.
     let n_ny = 5000usize;
     let (coords_ny, x_ny, y_ny) = make_design(n_ny);
-    let (coef_ny, bread_ny, scores_ny) = ols_scores_and_bread(&x_ny, &y_ny, n_ny, 2);
     let t0_ny = std::time::Instant::now();
-    let out_ny = run_fitted_scpc(
-        ScpcPreparation {
-            n_sites: n_ny,
-            n_obs: n_ny,
-            n_scores: 2,
-            coefficients: &coef_ny[1..2],
-            bread: &bread_ny[2..4],
-            scores: &scores_ny,
-            design: Some(&x_ny),
-            design_cols: 2,
-            instruments: None,
-            instrument_cols: 0,
-            direction_design: None,
-            cluster_ids: None,
-            fixed_effects: None,
-        },
+    let out_ny = scpc_ols(
         &coords_ny,
         2,
         Metric::Euclidean,
-        ScpcOptions {
-            inference: ScpcInference::ConditionalOls,
-            geometry: ScpcGeometry::Nystrom {
-                seed: 1,
-                landmarks: 1000,
-                samples: 20,
-            },
-            avc: 0.03,
-            cvs: false,
-            cv_tolerance: 0.001,
-            nthreads: None,
+        &x_ny,
+        &y_ny,
+        0.03,
+        ScpcGeometry::Nystrom {
+            seed: 1,
+            landmarks: 1000,
+            samples: 20,
         },
+        ScpcInference::ConditionalOls,
+        None,
         false,
         None,
     )
@@ -1282,27 +1216,24 @@ fn v11_release_benchmarks_scpc_i0_transforms() {
         out_ny.scpcstats[1]
     );
 
-    // 3. Full SPUR I(0) at B=100,000, B_tune=100,000, q=15, n=60 and n=200 over 1.10 log-rate mesh.
     for &n in &[60usize, 200usize] {
         let (coords, _, y) = make_design(n);
         let t0_i0 = std::time::Instant::now();
-        let out_i0 = run_spur_i0_v06(&SpurV06Request {
-            coords: &coords,
+        let out_i0 = run_spur_i0(&spur_req(
+            &coords,
             n,
-            d: 2,
-            metric: Metric::Euclidean,
-            y: &y,
-            n_y: 1,
-            x_in: None,
-            k_x: 0,
-            draws: SpurDraws::Seeded {
+            2,
+            &y,
+            1,
+            None,
+            SpurDraws::Seeded {
                 seed: 42,
                 b_inf: 100_000,
                 b_tune: 100_000,
             },
-            q: 15,
-            nthreads: None,
-        })
+            15,
+            None,
+        ))
         .unwrap();
         println!(
             "V11 SPUR I(0) n={n} q=15 B=100,000 elapsed={:.3}s mesh_pts={} lr={:.4} p={:.5}",
@@ -1313,7 +1244,6 @@ fn v11_release_benchmarks_scpc_i0_transforms() {
         );
     }
 
-    // 4. Local & LBM-GLS transforms at n=1000.
     let n_tr = 1000usize;
     let (coords_tr, _, y_tr) = make_design(n_tr);
     for (label, kind) in [
@@ -1340,4 +1270,140 @@ fn v11_release_benchmarks_scpc_i0_transforms() {
             out_tr.whitening_rank
         );
     }
+}
+
+#[test]
+fn regression_fixes_version_short_halflife_point_null_cache_and_unconditional_fe() {
+    assert_eq!(SPEC_VERSION, "0.6.0");
+    let coords: Vec<f64> = (0..16).map(|i| (i as f64) / 15.0).collect();
+    let y: Vec<f64> = coords.iter().map(|&s| s + 0.3 * (6.0 * s).cos()).collect();
+    let draws = HalfLifeDraws::Seeded { seed: 77, b: 99 };
+    for &h0 in &[1e-12 * (1.0 / 15.0), 1e30] {
+        let pt =
+            run_spur_halflife_point(&hl_pt_req(&coords, 16, 1, &y, draws, 4, h0, 0.95)).unwrap();
+        assert!(pt.pvalue.is_finite() && pt.has_count);
+    }
+
+    let coords_huge: Vec<f64> = coords.iter().map(|&v| v * 1e200).collect();
+    let err_under = run_spur_halflife_point_in_units(
+        &hl_pt_req(&coords_huge, 16, 1, &y, draws, 4, 1e-200, 0.95),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_under.kind(), ErrorKind::NumericalAccuracy);
+
+    let mut prep =
+        PreparedHalfLife::prepare(&coords, 16, 1, Metric::Euclidean, &y, draws, 4).unwrap();
+    let _ = prep.evaluate_point(0.0, 0.95).unwrap();
+    let _ = prep.evaluate_point(f64::INFINITY, 0.95).unwrap();
+    assert_eq!(prep.evaluations_performed(), 2);
+    let hl = prep.search(0.95).unwrap();
+    assert_eq!(
+        hl.trace
+            .iter()
+            .filter(|e| e.stage == HalfLifeTraceStage::Bisection)
+            .count(),
+        hl.brackets.len() * 20
+    );
+    assert_eq!(
+        prep.evaluations_performed(),
+        hl.trace.len(),
+        "endpoints should reuse point cache without duplicate evaluations"
+    );
+
+    let eq_coords = [0.0, 0.0, 1.0, 0.0, 0.5, 0.75_f64.sqrt()];
+    let eq_y = [0.0, 1.0, -0.5];
+    let eq_draws = SpurDraws::Seeded {
+        seed: 5,
+        b_inf: 39,
+        b_tune: 19,
+    };
+    let eq_i0 = run_spur_i0(&spur_req(
+        &eq_coords,
+        3,
+        2,
+        &eq_y,
+        1,
+        None,
+        eq_draws,
+        2,
+        Some(1),
+    ))
+    .unwrap();
+    assert_eq!(
+        eq_i0.calibration_status,
+        CalibrationStatus::UninformativeWithinProfile
+    );
+    assert!(eq_i0.max_exceedance_count.is_none() && eq_i0.mesh_exceedances.is_none());
+    assert!(!eq_i0
+        .advisory_flags
+        .contains(AdvisoryFlags::LOW_TUNING_POWER | AdvisoryFlags::REFERENCE_POWER_UNATTAINED));
+
+    let eq_i1 = run_spur_i1(&spur_req(
+        &eq_coords,
+        3,
+        2,
+        &eq_y,
+        1,
+        None,
+        eq_draws,
+        2,
+        Some(1),
+    ))
+    .unwrap();
+    assert!(eq_i1.exceedance_count.is_none());
+    assert!(!eq_i1
+        .advisory_flags
+        .contains(AdvisoryFlags::LOW_TUNING_POWER | AdvisoryFlags::REFERENCE_POWER_UNATTAINED));
+
+    let eq_hl = run_spur_halflife(&hl_req(
+        &eq_coords,
+        3,
+        2,
+        &eq_y,
+        HalfLifeDraws::Seeded { seed: 5, b: 39 },
+        2,
+        0.95,
+        Some(1),
+    ))
+    .unwrap();
+    assert_eq!(eq_hl.status, HalfLifeStatus::UninformativeWithinProfile);
+    assert!(eq_hl
+        .advisory_flags
+        .contains(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE));
+    assert!(!eq_hl
+        .advisory_flags
+        .contains(AdvisoryFlags::HEURISTIC_CONFIDENCE_SET));
+
+    let x_uncond: Vec<f64> = coords.iter().flat_map(|&s| [1.0, s]).collect();
+    let fe_ids: Vec<usize> = (0..16).map(|i| i % 4).collect();
+    let scpc_no_fe = scpc_ols(
+        &coords,
+        1,
+        Metric::Euclidean,
+        &x_uncond,
+        &y,
+        0.03,
+        ScpcGeometry::Exact,
+        ScpcInference::Unconditional,
+        None,
+        false,
+        Some(1),
+    )
+    .unwrap();
+    let scpc_with_fe = scpc_ols(
+        &coords,
+        1,
+        Metric::Euclidean,
+        &x_uncond,
+        &y,
+        0.03,
+        ScpcGeometry::Exact,
+        ScpcInference::Unconditional,
+        Some(&fe_ids),
+        false,
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(scpc_no_fe.scpcstats, scpc_with_fe.scpcstats);
 }

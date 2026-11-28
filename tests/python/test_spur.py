@@ -148,8 +148,8 @@ def test_nn_tolerance_preserves_ties_and_distinguishes_resolved_neighbors():
     base_1d = pd.DataFrame({"s": [0.0, 1.0, 17.0 / 8.0], "y": [0.0, 1.0, 4.0]})
     shifted_1d = base_1d.assign(s=base_1d["s"] + 1e15)
     opts_1d = {"coords_euclidean": ["s"], "transformation": "nn", "nthreads": 1}
-    assert spurtransform("y", base_1d, **opts_1d)["h_y"].iloc[0] == -1.0
-    assert spurtransform("y", shifted_1d, **opts_1d)["h_y"].iloc[0] == -1.0
+    assert np.allclose(spurtransform("y", base_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12)
+    assert np.allclose(spurtransform("y", shifted_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12)
 
     # V09(b): 0.1-degree and 0.01-degree longitude grids preserve two-sided ties under 1e-11 rule.
     for step in (0.1, 0.01):

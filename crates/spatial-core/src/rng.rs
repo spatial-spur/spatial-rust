@@ -22,13 +22,6 @@ pub enum RngStream {
     NystromSubsets = 4,
 }
 
-/// Source of Monte Carlo standard Gaussian draws (`q x b` row-major).
-#[derive(Clone, Copy, Debug)]
-pub enum DrawSource<'a> {
-    Seeded { seed: u32, b: usize },
-    Supplied { matrix: &'a [f64], q: usize, b: usize },
-}
-
 /// Construct a deterministic `ChaCha20Rng` for `(seed, stream)`.
 pub fn rng_for_stream(seed: u32, stream: RngStream) -> ChaCha20Rng {
     let mut key = [0u8; 32];
@@ -79,18 +72,20 @@ pub fn validate_and_normalize_draws(
     label: &str,
 ) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
     if rows == 0 || cols < min_cols {
-        return Err(CoreError::invalid_input("invalid draw count").with_message(format!(
-            "{label} requires rows >= 1 and at least {min_cols} columns (got {rows} x {cols})."
-        )));
+        return Err(
+            CoreError::invalid_input("invalid draw count").with_message(format!(
+                "{label} requires rows >= 1 and at least {min_cols} columns (got {rows} x {cols})."
+            )),
+        );
     }
     let expected = checked_len(&[rows, cols])?;
     if matrix.len() != expected {
-        return Err(CoreError::invalid_input("draw matrix dimension mismatch").with_message(
-            format!(
+        return Err(
+            CoreError::invalid_input("draw matrix dimension mismatch").with_message(format!(
                 "{label} length {} does not match expected {rows} x {cols} ({expected}).",
                 matrix.len()
-            ),
-        ));
+            )),
+        );
     }
     if matrix.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::invalid_input(

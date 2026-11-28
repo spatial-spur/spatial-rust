@@ -64,8 +64,8 @@ def distance_kernels(d, avc):
     if c_end <= c0:
         scales = np.array([c0])
     else:
-        steps = int(np.ceil(np.log(c_end / c0) / np.log(1.10)))
-        if steps + 2 > 512:
+        steps = int(np.ceil((np.log(c_end) - np.log(c0)) / np.log(1.10)))
+        if steps > 512:
             raise ValueError("Decay mesh exceeds 512-point budget")
         scales = np.exp(np.linspace(np.log(c0), np.log(c_end), steps + 1))
         scales[0] = c0
@@ -73,15 +73,20 @@ def distance_kernels(d, avc):
     return [np.exp(-rate * d_norm) for rate in scales] + [np.asarray(d_norm == 0, dtype=float)]
 
 
-def rejection(omega, statistic):
+def rejection(omega, statistic, *, inclusive=False):
     """Gaussian ratio tail via the characteristic function of a quadratic form."""
     values, vectors = np.linalg.eigh(omega)
     root = vectors * np.sqrt(np.maximum(values, 0))
     q = len(values) - 1
     restriction = np.diag(np.r_[1.0, np.full(q, -(statistic**2) / q)])
     eigen = np.linalg.eigvalsh(root.T @ restriction @ root)
-    eigen /= np.max(np.abs(eigen))
+    max_abs = np.max(np.abs(eigen))
+    if max_abs == 0.0:
+        return 1.0 if inclusive else 0.0
+    eigen /= max_abs
     eigen = eigen[np.abs(eigen) > 1e-14]
+    if len(eigen) == 0:
+        return 1.0 if inclusive else 0.0
     if np.all(eigen <= 0):
         return 0.0
     if np.all(eigen >= 0):
@@ -155,7 +160,7 @@ def scpc_at_dimension(y, x, d, q, avc, *, z=None, membership=None):
         families = location + conditional
         cutoffs.append(critical(families))
         endpoints.append(critical([location[-1], conditional[-1]]))
-        pvalues.append(max(rejection(omega, stat) for omega in families))
+        pvalues.append(max(rejection(omega, stat, inclusive=True) for omega in families))
     return {
         "coef": estimate,
         "se": se,

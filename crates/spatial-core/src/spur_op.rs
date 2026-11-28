@@ -8,7 +8,9 @@ use crate::contract::{
 use crate::covariance::{self, Kernel};
 use crate::distance::{Metric, UnitDiameterGeometry};
 use crate::mesh::DecayMesh;
-use crate::rng::{draw_standard_normal_matrix, validate_and_normalize_draws, RngStream, MIN_TUNING_DRAWS};
+use crate::rng::{
+    draw_standard_normal_matrix, validate_and_normalize_draws, RngStream, MIN_TUNING_DRAWS,
+};
 use crate::threads::{is_serial, run_with_threads};
 use crate::{checked_len, linalg, CoreError};
 use rayon::prelude::*;
@@ -81,10 +83,11 @@ impl<'a> SpurGeometry<'a> {
         if kernels.is_empty() {
             return Ok(Vec::new());
         }
-        let grid = covariance::project_kernels(self.n, &[mr], &[q], kernels, |i, j, ni, nj, tile| {
-            self.inner.fill_tile_norm(i, j, ni, nj, tile);
-        })?
-        .remove(0);
+        let grid =
+            covariance::project_kernels(self.n, &[mr], &[q], kernels, |i, j, ni, nj, tile| {
+                self.inner.fill_tile_norm(i, j, ni, nj, tile);
+            })?
+            .remove(0);
         Ok(grid.chunks_exact(q * q).map(<[f64]>::to_vec).collect())
     }
 
@@ -100,11 +103,6 @@ impl<'a> SpurGeometry<'a> {
     ) -> Result<Vec<f64>, CoreError> {
         if scale == f64::INFINITY {
             return self.independence_limit(mr, q);
-        }
-        if scale == 0.0 {
-            return Ok(self
-                .projected_kernels(&[Kernel::Brownian], mr, q)?
-                .remove(0));
         }
         Ok(self.projected_omega_grid(&[scale], mr, q)?.remove(0))
     }
@@ -163,8 +161,7 @@ impl<'a> SpurGeometry<'a> {
     }
 }
 
-/// Draw source specification for 0.6.0 canonical SPUR operations (`SpurTestRequest` supports
-/// both supplied `emat` and core-owned `uint32` seeded ChaCha20 streams).
+/// Draw source specification for 0.6.0 canonical SPUR operations.
 #[derive(Clone, Copy, Debug)]
 pub enum SpurDraws<'a> {
     Seeded {
@@ -184,27 +181,10 @@ pub enum SpurDraws<'a> {
     },
 }
 
+/// Canonical 0.6.0 SPUR diagnostic request supporting separate inference/tuning counts
+/// and core-owned RNG.
 #[derive(Clone, Copy, Debug)]
-pub struct SpurTestRequest<'a> {
-    pub coords: &'a [f64],
-    pub n: usize,
-    pub d: usize,
-    pub metric: Metric,
-    pub y: &'a [f64],
-    pub n_y: usize,
-    pub x_in: Option<&'a [f64]>,
-    pub k_x: usize,
-    /// Row-major `(2q) x nrep` supplied draws when using the legacy 0.5.0 bridge shape.
-    /// Null draws precede independent tuning draws.
-    pub emat: &'a [f64],
-    pub q: usize,
-    pub nrep: usize,
-    pub nthreads: Option<usize>,
-}
-
-/// Canonical 0.6.0 request supporting separate inference/tuning counts and core-owned RNG.
-#[derive(Clone, Copy, Debug)]
-pub struct SpurV06Request<'a> {
+pub struct SpurRequest<'a> {
     pub coords: &'a [f64],
     pub n: usize,
     pub d: usize,
@@ -234,8 +214,8 @@ pub struct SpurI0Output {
     pub mesh_rates_norm: Vec<f64>,
     pub mesh_rates_phys: Vec<f64>,
     pub mesh_is_exact_limit: Vec<bool>,
-    pub mesh_exceedances: Vec<usize>,
-    pub max_exceedance_count: Vec<usize>,
+    pub mesh_exceedances: Option<Vec<usize>>,
+    pub max_exceedance_count: Option<Vec<usize>>,
     pub reject_10: Vec<bool>,
     pub reject_05: Vec<bool>,
     pub reject_01: Vec<bool>,
@@ -247,6 +227,7 @@ pub struct SpurI0Output {
     pub calibration_status: CalibrationStatus,
     pub tuning_status: TuningStatus,
     pub tuning_candidates_evaluated: usize,
+    pub tuning_evaluations: Vec<(f64, f64)>,
     pub basis_metadata: BasisMetadata,
     pub draw_provenance: DrawProvenance,
     pub mesh_summary: DecayMeshSummary,
@@ -263,7 +244,7 @@ pub struct SpurI1Output {
     pub all_directions: bool,
     pub tied: bool,
     // ---- 0.6.0 canonical result & reproducibility fields ----
-    pub exceedance_count: Vec<usize>,
+    pub exceedance_count: Option<Vec<usize>>,
     pub reject_10: Vec<bool>,
     pub reject_05: Vec<bool>,
     pub reject_01: Vec<bool>,
@@ -277,6 +258,7 @@ pub struct SpurI1Output {
     pub calibration_status: CalibrationStatus,
     pub tuning_status: TuningStatus,
     pub tuning_candidates_evaluated: usize,
+    pub tuning_evaluations: Vec<(f64, f64)>,
     pub basis_metadata: BasisMetadata,
     pub draw_provenance: DrawProvenance,
     pub diameter: f64,
@@ -285,26 +267,9 @@ pub struct SpurI1Output {
     pub advisory_flags: AdvisoryFlags,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SpurPipelineRequest<'a> {
-    pub coords: &'a [f64],
-    pub n: usize,
-    pub d: usize,
-    pub metric: Metric,
-    pub y: &'a [f64],
-    pub x_in: &'a [f64],
-    pub k_x: usize,
-    pub emat: &'a [f64],
-    pub q: usize,
-    pub nrep: usize,
-    pub transform_vars: &'a [f64],
-    pub n_transform_vars: usize,
-    pub nthreads: Option<usize>,
-}
-
 /// Canonical 0.6.0 combined pipeline request supporting core-owned RNG and separate tuning draws.
 #[derive(Clone, Copy, Debug)]
-pub struct SpurPipelineV06Request<'a> {
+pub struct SpurPipelineRequest<'a> {
     pub coords: &'a [f64],
     pub n: usize,
     pub d: usize,
@@ -389,7 +354,11 @@ fn residual_project_matrix(src: &[f64], qx: &[f64], n: usize, k_x: usize, q: usi
 }
 
 /// Validate residual design via column-equilibrated thin SVD (`1e-10 * sigma_max`).
-fn orthonormal_design_basis(x_in: &[f64], n: usize, k_x: usize) -> Result<(Vec<f64>, usize), CoreError> {
+fn orthonormal_design_basis(
+    x_in: &[f64],
+    n: usize,
+    k_x: usize,
+) -> Result<(Vec<f64>, usize), CoreError> {
     if k_x == 0 || k_x >= n || x_in.len() != checked_len(&[n, k_x])? {
         return Err(CoreError::invalid_input(
             "invalid residual test design matrix dimensions",
@@ -415,11 +384,7 @@ fn orthonormal_design_basis(x_in: &[f64], n: usize, k_x: usize) -> Result<(Vec<f
         }
     }
     let svd = crate::preparation::thin_svd(&scaled, n, k_x, false)?;
-    let rank = svd
-        .s
-        .iter()
-        .take_while(|&&s| s > 1e-10 * svd.s[0])
-        .count();
+    let rank = svd.s.iter().take_while(|&&s| s > 1e-10 * svd.s[0]).count();
     if rank < k_x {
         return Err(CoreError::invalid_input(
             "design matrix is rank-deficient; residual tests require full column rank",
@@ -500,20 +465,12 @@ pub(super) fn factor_omega_spectral(raw: &[f64], q: usize) -> Result<SpectralFac
             "SPUR covariance matrix is not positive definite",
         ));
     }
-    let pd_floor = 4.0 * f64::EPSILON * lmax;
+    let pd_floor = f64::EPSILON * lmax;
     for &lam in &eigen.values {
-        if !lam.is_finite() || lam <= 0.0 || lam < pd_floor {
-            if lam <= 0.0 {
-                return Err(CoreError::degenerate(
-                    "SPUR covariance matrix is not positive definite",
-                ));
-            }
-            // Reject negative/zero eigenvalues; positive sub-roundoff eigenvalue also non-PD.
-            if lam <= f64::EPSILON * lmax {
-                return Err(CoreError::degenerate(
-                    "SPUR covariance matrix is numerically singular",
-                ));
-            }
+        if !lam.is_finite() || lam <= pd_floor {
+            return Err(CoreError::degenerate(
+                "SPUR covariance matrix is not positive definite",
+            ));
         }
     }
 
@@ -582,6 +539,45 @@ struct TuningEvaluator<'a> {
     cutoff_rank: usize,
 }
 
+fn accumulate_quad_forms(
+    mat_a: &[f64],
+    mat_b: &[f64],
+    emat: &[f64],
+    q: usize,
+    nrep: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut qa = vec![0.0_f64; nrep];
+    let mut qb = vec![0.0_f64; nrep];
+    let tile_cols = TILE_COLS.min(nrep);
+    let mut buf_a = vec![0.0_f64; q * tile_cols];
+    let mut buf_b = vec![0.0_f64; q * tile_cols];
+    let mut tile_e = (nrep > TILE_COLS).then(|| vec![0.0_f64; q * TILE_COLS]);
+    for start in (0..nrep).step_by(TILE_COLS) {
+        let cols = (nrep - start).min(TILE_COLS);
+        let e_slice: &[f64] = if cols == nrep {
+            &emat[..q * cols]
+        } else {
+            let te = tile_e.as_mut().unwrap();
+            for r in 0..q {
+                te[r * cols..(r + 1) * cols]
+                    .copy_from_slice(&emat[r * nrep + start..r * nrep + start + cols]);
+            }
+            &te[..q * cols]
+        };
+        linalg::multiply(mat_a, e_slice, &mut buf_a[..q * cols], q, q, cols, false);
+        linalg::multiply(mat_b, e_slice, &mut buf_b[..q * cols], q, q, cols, false);
+        for r in 0..q {
+            let ra = &buf_a[r * cols..(r + 1) * cols];
+            let rb = &buf_b[r * cols..(r + 1) * cols];
+            for c in 0..cols {
+                qa[start + c] += ra[c] * ra[c];
+                qb[start + c] += rb[c] * rb[c];
+            }
+        }
+    }
+    (qa, qb)
+}
+
 impl<'a> TuningEvaluator<'a> {
     fn new(
         ref_factor: &'a SpectralFactor,
@@ -610,16 +606,12 @@ impl<'a> TuningEvaluator<'a> {
     }
 
     fn eval_power(&self, om_a_raw: &[f64]) -> Result<f64, CoreError> {
-        let q = self.q;
-        let b = self.b_tune;
+        let (q, b) = (self.q, self.b_tune);
         let alt = factor_omega_spectral(om_a_raw, q)?;
         // Conservative zero-power rule if shape agrees with reference within 1e-12 (`spur.md` §5.2).
         if shape_frob_distance(&self.ref_factor.shape, &alt.shape) <= SHAPE_FROB_TOL {
             return Ok(0.0);
         }
-
-        // Null draw statistic T(H_0^{1/2} e) = ||e||^2 / ||H_a^{-1/2} H_0^{1/2} e||^2
-        // Alt  draw statistic T(H_a^{1/2} e) = ||H_0^{-1/2} H_a^{1/2} e||^2 / ||e||^2
         let mut m_null = vec![0.0_f64; q * q];
         let mut m_alt = vec![0.0_f64; q * q];
         linalg::multiply(
@@ -640,45 +632,8 @@ impl<'a> TuningEvaluator<'a> {
             q,
             false,
         );
-
-        let mut qa_null = vec![0.0_f64; b];
-        let mut q0_alt = vec![0.0_f64; b];
-        let mut buf_a = vec![0.0_f64; q * TILE_COLS.min(b)];
-        let mut buf_0 = vec![0.0_f64; q * TILE_COLS.min(b)];
-        let mut tile_e = if b > TILE_COLS {
-            vec![0.0_f64; q * TILE_COLS]
-        } else {
-            Vec::new()
-        };
-
-        for start in (0..b).step_by(TILE_COLS) {
-            let cols = (b - start).min(TILE_COLS);
-            let e_slice: &[f64] = if cols == b {
-                &self.emat_tune[..q * cols]
-            } else {
-                for r in 0..q {
-                    tile_e[r * cols..(r + 1) * cols]
-                        .copy_from_slice(&self.emat_tune[r * b + start..r * b + start + cols]);
-                }
-                &tile_e[..q * cols]
-            };
-            linalg::multiply(&m_null, e_slice, &mut buf_a[..q * cols], q, q, cols, false);
-            linalg::multiply(&m_alt, e_slice, &mut buf_0[..q * cols], q, q, cols, false);
-            for r in 0..q {
-                let ra = &buf_a[r * cols..(r + 1) * cols];
-                let r0 = &buf_0[r * cols..(r + 1) * cols];
-                for c in 0..cols {
-                    qa_null[start + c] += ra[c] * ra[c];
-                    q0_alt[start + c] += r0[c] * r0[c];
-                }
-            }
-        }
-
-        let mut null_stats = vec![0.0_f64; b];
-        for k in 0..b {
-            null_stats[k] = self.e_sq[k] / qa_null[k];
-        }
-        // Same rank cutoff as inference: k = floor((B_tune + 1) / 20); strictly above cutoff.
+        let (qa_null, q0_alt) = accumulate_quad_forms(&m_null, &m_alt, self.emat_tune, q, b);
+        let mut null_stats: Vec<f64> = (0..b).map(|k| self.e_sq[k] / qa_null[k]).collect();
         let cutoff = *null_stats
             .select_nth_unstable_by(b - self.cutoff_rank, f64::total_cmp)
             .1;
@@ -689,11 +644,21 @@ impl<'a> TuningEvaluator<'a> {
     }
 }
 
+type TuningEvaluationList = Vec<(f64, f64)>;
+
+struct PreparedLbmBasis {
+    basis_r: Vec<f64>,
+    meta: BasisMetadata,
+    tied: bool,
+    mr: Vec<f64>,
+    om_bm: Vec<f64>,
+}
+
 /// Bounded 0.6.0 strength search (`spec/0.6.0/spur.md` §5.2):
 /// evaluates `w = 1.0`, `w = 0.5`, then up to 19 bisection midpoints (`<= 20` interior candidates).
 fn bounded_strength_search(
     build_shape_and_power: impl Fn(f64) -> Result<f64, CoreError>,
-) -> Result<(f64, f64, TuningStatus, usize), CoreError> {
+) -> Result<(f64, f64, TuningStatus, TuningEvaluationList), CoreError> {
     let mut evaluated: Vec<(f64, f64)> = Vec::with_capacity(TUNING_MAX_INTERIOR_CANDIDATES + 1);
 
     // 1. Evaluate w = 1.0 (exact strong endpoint) and w = 0.5.
@@ -723,7 +688,7 @@ fn bounded_strength_search(
         .collect();
     if !near.is_empty() {
         let (w, pow) = select_best(&near);
-        return Ok((w, pow, TuningStatus::TargetAttained, evaluated.len()));
+        return Ok((w, pow, TuningStatus::TargetAttained, evaluated));
     }
 
     // 3. Find adjacent sign bracket in { (0, 0.0), (0.5, p_05), (1.0, p_1) }.
@@ -737,7 +702,7 @@ fn bounded_strength_search(
 
     let Some((mut w_lo, mut _p_lo, mut w_hi, mut _p_hi)) = bracket else {
         let (w, pow) = select_best(&evaluated);
-        return Ok((w, pow, TuningStatus::NoEvaluatedBracket, evaluated.len()));
+        return Ok((w, pow, TuningStatus::NoEvaluatedBracket, evaluated));
     };
 
     // 4. Arithmetic midpoint bisection within remaining interior budget.
@@ -758,7 +723,7 @@ fn bounded_strength_search(
                     .filter(|&(_, p)| (p - 0.5).abs() <= TUNING_POWER_TOL)
                     .collect::<Vec<_>>(),
             );
-            return Ok((w, pow, TuningStatus::TargetAttained, evaluated.len()));
+            return Ok((w, pow, TuningStatus::TargetAttained, evaluated));
         }
         if p_mid < 0.5 {
             w_lo = w_mid;
@@ -770,7 +735,7 @@ fn bounded_strength_search(
     }
 
     let (w, pow) = select_best(&evaluated);
-    Ok((w, pow, TuningStatus::TargetToleranceNotMet, evaluated.len()))
+    Ok((w, pow, TuningStatus::TargetToleranceNotMet, evaluated))
 }
 
 fn select_leading_basis(
@@ -780,14 +745,13 @@ fn select_leading_basis(
 ) -> Result<(Vec<f64>, BasisMetadata, bool), CoreError> {
     let n = geom.n;
     let eigen = basis::symmetric_eigenpairs_with_op_size(sigdm, n, q, n)?;
-    select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, eigen.used_partial_solver, geom)
+    select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom)
 }
 
 fn select_leading_subspace(
     values: &[f64],
     vectors: &[f64],
     next: Option<f64>,
-    used_partial_solver: bool,
     geom: &SpurGeometry<'_>,
 ) -> Result<(Vec<f64>, BasisMetadata, bool), CoreError> {
     let n = geom.n;
@@ -797,7 +761,8 @@ fn select_leading_subspace(
     let rank_in_prefix = values.iter().take_while(|&&v| v > pos_thresh).count();
     if rank_in_prefix < q {
         return Err(CoreError::invalid_input("insufficient positive rank").with_message(format!(
-            "SPUR covariance basis has insufficient positive rank for requested q={q}. Positive rank is {rank_in_prefix}. {}",
+            "SPUR covariance basis has insufficient positive rank for requested q={q} (positive rank {rank_in_prefix}, lambda_max={lead:.3e}, tau_floor={:.3e}). {}",
+            basis::tau_floor(n),
             geom.site_summary()
         )));
     }
@@ -805,7 +770,8 @@ fn select_leading_subspace(
     if blocks.cutoff_tied {
         return Err(
             CoreError::tied("requested q splits a tied eigenspace").with_message(format!(
-                "Requested q splits a tied eigenspace (q={q}). Choose q at an eigenvalue gap. {}",
+                "Requested q={q} splits a tied eigenspace; eligible complete block boundaries: {:?}. {}",
+                blocks.ends,
                 geom.site_summary()
             )),
         );
@@ -820,8 +786,6 @@ fn select_leading_subspace(
     }
     let (lb, total_pos, all_pos) = if blocks.more_positive {
         (q + 1, None, Some(false))
-    } else if used_partial_solver {
-        (q, Some(q), Some(true))
     } else {
         (q, Some(q), Some(true))
     };
@@ -853,9 +817,8 @@ fn project_scaled_y_cols(
             .fold(0.0_f64, f64::max);
         if !p_max.is_finite() || p_max == 0.0 {
             return Err(
-                CoreError::degenerate("projected SPUR response column has zero norm").with_message(
-                    format!("projected SPUR response column {j} has zero norm"),
-                ),
+                CoreError::degenerate("projected SPUR response column has zero norm")
+                    .with_message(format!("projected SPUR response column {j} has zero norm")),
             );
         }
         let p_norm = p_max
@@ -864,23 +827,23 @@ fn project_scaled_y_cols(
                 .sum::<f64>()
                 .sqrt();
         if !p_norm.is_finite() || p_norm <= 1e-12 * y_norms[j] {
-            return Err(
-                CoreError::degenerate("projected SPUR response column is indistinguishable from zero")
-                    .with_message(format!(
-                        "projected SPUR response column {j} is indistinguishable from zero"
-                    )),
-            );
+            return Err(CoreError::degenerate(
+                "projected SPUR response column is indistinguishable from zero",
+            )
+            .with_message(format!(
+                "projected SPUR response column {j} is indistinguishable from zero"
+            )));
         }
     }
     Ok(p_mat)
 }
 
-fn offset_response_column(
+fn center_scaled_y_column(
     y: &[f64],
+    n: usize,
     n_y: usize,
     j: usize,
-    col: &mut [f64],
-) -> Result<f64, CoreError> {
+) -> Result<(Vec<f64>, f64), CoreError> {
     let (min, max) = y
         .chunks_exact(n_y)
         .map(|row| row[j])
@@ -890,13 +853,61 @@ fn offset_response_column(
     if min == max {
         return Err(CoreError::degenerate(
             "response Y has zero variation; SPUR inference requires non-constant Y",
-        ));
+        )
+        .with_message(format!(
+            "response Y column {j} has zero variation; SPUR inference requires non-constant Y"
+        )));
     }
     let anchor = min.midpoint(max);
-    for (value, row) in col.iter_mut().zip(y.chunks_exact(n_y)) {
-        *value = row[j] - anchor;
+    let mut col = vec![0.0_f64; n];
+    let mut scale = 0.0_f64;
+    for (dst, row) in col.iter_mut().zip(y.chunks_exact(n_y)) {
+        let shifted = row[j] - anchor;
+        scale = scale.max(shifted.abs());
+        *dst = shifted;
     }
-    Ok(anchor)
+    if !scale.is_finite() || scale == 0.0 {
+        return Err(CoreError::degenerate(
+            "response Y has zero variation; SPUR inference requires non-constant Y",
+        )
+        .with_message(format!(
+            "response Y column {j} has zero variation; SPUR inference requires non-constant Y"
+        )));
+    }
+    let mut sum = 0.0_f64;
+    for v in &mut col {
+        *v /= scale;
+        sum += *v;
+    }
+    let mean = sum / (n as f64);
+    let mut max_abs = 0.0_f64;
+    for v in &mut col {
+        *v -= mean;
+        max_abs = max_abs.max(v.abs());
+    }
+    if !max_abs.is_finite() || max_abs == 0.0 {
+        return Err(CoreError::degenerate(
+            "response Y has zero variation; SPUR inference requires non-constant Y",
+        )
+        .with_message(format!(
+            "response Y column {j} has zero variation; SPUR inference requires non-constant Y"
+        )));
+    }
+    let norm = max_abs
+        * col
+            .iter()
+            .map(|v| (v / max_abs).powi(2))
+            .sum::<f64>()
+            .sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return Err(CoreError::degenerate(
+            "response Y has zero variation; SPUR inference requires non-constant Y",
+        )
+        .with_message(format!(
+            "response Y column {j} has zero variation; SPUR inference requires non-constant Y"
+        )));
+    }
+    Ok((col, norm))
 }
 
 pub(super) fn prepare_y_projections(
@@ -913,23 +924,14 @@ pub(super) fn prepare_y_projections(
         return Err(CoreError::invalid_input("response Y values must be finite"));
     }
     let mut y_dm = vec![0.0; y.len()];
-    let mut col = vec![0.0; n];
+    let mut y_dm_norm = vec![0.0_f64; n_y];
     for j in 0..n_y {
-        offset_response_column(y, n_y, j, &mut col)?;
-        let scale = col.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let (col, norm) = center_scaled_y_column(y, n, n_y, j)?;
         for (row, value) in y_dm.chunks_exact_mut(n_y).zip(&col) {
-            row[j] = value / scale;
+            row[j] = *value;
         }
+        y_dm_norm[j] = norm;
     }
-    center_columns(&mut y_dm, n, n_y);
-    let y_dm_norm: Vec<_> = (0..n_y)
-        .map(|j| {
-            y_dm.chunks_exact(n_y)
-                .map(|row| row[j].powi(2))
-                .sum::<f64>()
-                .sqrt()
-        })
-        .collect();
     project_scaled_y_cols(&y_dm, &y_dm_norm, n, n_y, basis_r, q)
 }
 
@@ -949,45 +951,29 @@ fn prepare_residual_y_projections(
     }
     let mut y_res = vec![0.0_f64; n * n_y];
     let mut y_res_norm = vec![0.0_f64; n_y];
-    let mut col = vec![0.0_f64; n];
-    let max_constant_residual = design
-        .constant_residual
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max);
     let k_x = design.qx.len() / n;
 
     for j in 0..n_y {
-        let anchor = offset_response_column(y, n_y, j, &mut col)?;
-        let scale = col
-            .iter()
-            .map(|v| v.abs())
-            .fold(anchor.abs() * max_constant_residual, f64::max);
-        for v in &mut col {
-            *v /= scale;
-        }
-        for (value, constant) in col.iter_mut().zip(&design.constant_residual) {
-            *value += (anchor * constant) / scale;
-        }
-        let col_norm = col.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let (col, col_norm) = center_scaled_y_column(y, n, n_y, j)?;
         let u_once = residual_project_matrix(&col, &design.qx, n, k_x, 1);
         let u = residual_project_matrix(&u_once, &design.qx, n, k_x, 1);
         let u_max = u.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         if !u_max.is_finite() || u_max == 0.0 {
             return Err(CoreError::degenerate(
                 "residualized response Y has zero variation; SPUR inference requires variation orthogonal to X",
-            ));
+            )
+            .with_message(format!(
+                "residualized response Y column {j} has zero variation orthogonal to X"
+            )));
         }
         let u_norm = u_max * u.iter().map(|v| (v / u_max).powi(2)).sum::<f64>().sqrt();
-        let allowance = if design.constant_residual.is_empty() {
-            0.0
-        } else {
-            (8.0 * f64::EPSILON * anchor.abs() / scale) * (n as f64).sqrt()
-        };
-        if !u_norm.is_finite() || u_norm <= 1e-12 * col_norm + allowance {
+        if !u_norm.is_finite() || u_norm <= 1e-12 * col_norm {
             return Err(CoreError::degenerate(
                 "residualized response Y has zero variation; SPUR inference requires variation orthogonal to X",
-            ));
+            )
+            .with_message(format!(
+                "residualized response Y column {j} has zero variation orthogonal to X"
+            )));
         }
         for i in 0..n {
             y_res[i * n_y + j] = u[i] / u_max;
@@ -1006,10 +992,7 @@ fn eval_sim_lr_ratio(
     q: usize,
     nrep: usize,
 ) -> Vec<f64> {
-    // Draw coloring: Z_b = H_null^{1/2} E_b (unique symmetric square root!).
-    // Test statistic: T(Z_b) = ||H_ref^{-1/2} H_null^{1/2} E_b||^2 / ||H_alt^{-1/2} H_null^{1/2} E_b||^2.
-    let mut a_ho = vec![0.0_f64; q * q];
-    let mut a_ha = vec![0.0_f64; q * q];
+    let (mut a_ho, mut a_ha) = (vec![0.0_f64; q * q], vec![0.0_f64; q * q]);
     linalg::multiply(
         &ho_ref.sym_inv_sqrt,
         &om_null.sym_sqrt,
@@ -1028,46 +1011,8 @@ fn eval_sim_lr_ratio(
         q,
         false,
     );
-
-    let mut lr_ho = vec![0.0_f64; nrep];
-    let mut tile_e = if nrep > TILE_COLS {
-        vec![0.0_f64; q * TILE_COLS]
-    } else {
-        Vec::new()
-    };
-    let mut buf_ho = vec![0.0_f64; q * TILE_COLS.min(nrep)];
-    let mut buf_ha = vec![0.0_f64; q * TILE_COLS.min(nrep)];
-    let mut q_ho = vec![0.0_f64; TILE_COLS.min(nrep)];
-    let mut q_ha = vec![0.0_f64; TILE_COLS.min(nrep)];
-
-    for start in (0..nrep).step_by(TILE_COLS) {
-        let cols = (nrep - start).min(TILE_COLS);
-        let e_slice: &[f64] = if cols == nrep {
-            &emat[..q * cols]
-        } else {
-            for r in 0..q {
-                tile_e[r * cols..(r + 1) * cols]
-                    .copy_from_slice(&emat[r * nrep + start..r * nrep + start + cols]);
-            }
-            &tile_e[..q * cols]
-        };
-        linalg::multiply(&a_ho, e_slice, &mut buf_ho[..q * cols], q, q, cols, false);
-        linalg::multiply(&a_ha, e_slice, &mut buf_ha[..q * cols], q, q, cols, false);
-        q_ho[..cols].fill(0.0);
-        q_ha[..cols].fill(0.0);
-        for r in 0..q {
-            let rho = &buf_ho[r * cols..(r + 1) * cols];
-            let rha = &buf_ha[r * cols..(r + 1) * cols];
-            for c in 0..cols {
-                q_ho[c] += rho[c] * rho[c];
-                q_ha[c] += rha[c] * rha[c];
-            }
-        }
-        for c in 0..cols {
-            lr_ho[start + c] = q_ho[c] / q_ha[c];
-        }
-    }
-    lr_ho
+    let (q_ho, q_ha) = accumulate_quad_forms(&a_ho, &a_ha, emat, q, nrep);
+    (0..nrep).map(|c| q_ho[c] / q_ha[c]).collect()
 }
 
 fn eval_observed_lr(
@@ -1101,13 +1046,52 @@ struct PreparedDraws {
     provenance: DrawProvenance,
 }
 
+fn add_tuning_advisories(
+    advisories: &mut AdvisoryFlags,
+    tune_power: f64,
+    tune_status: TuningStatus,
+) {
+    if tune_power < TUNING_LOW_POWER_WARN {
+        advisories.insert(AdvisoryFlags::LOW_TUNING_POWER);
+    }
+    if tune_status != TuningStatus::TargetAttained {
+        advisories.insert(AdvisoryFlags::REFERENCE_POWER_UNATTAINED);
+    }
+}
+
+fn rejection_flags(counts: &[usize], b_inf: usize) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    let r = |den| {
+        counts
+            .iter()
+            .map(|&cnt| reject_mc_exact(cnt, b_inf, 1, den))
+            .collect()
+    };
+    (r(10), r(20), r(100))
+}
+
+fn summarize_sim_lr(
+    lr: &[f64],
+    lr_ho: &mut [f64],
+    b_inf: usize,
+) -> (Vec<f64>, Vec<usize>, Vec<f64>) {
+    let counts: Vec<usize> = lr
+        .iter()
+        .map(|&obs_lr| monte_carlo_count_ge(lr_ho, obs_lr))
+        .collect();
+    let pvals: Vec<f64> = counts
+        .iter()
+        .map(|&cnt| (cnt + 1) as f64 / (b_inf + 1) as f64)
+        .collect();
+    (monte_carlo_cutoffs(lr_ho), counts, pvals)
+}
+
 fn resolve_draws(draws: SpurDraws<'_>, n: usize, q: usize) -> Result<PreparedDraws, CoreError> {
     if q < 2 || q >= n {
         return Err(CoreError::invalid_input("invalid SPUR dimension").with_message(format!(
             "SPUR inference requires 2 <= q < n (requested q={q}, n={n}); q = 1 has no covariance-shape information"
         )));
     }
-    match draws {
+    let (inf, b_inf, tune, b_tune, seed) = match draws {
         SpurDraws::Seeded {
             seed,
             b_inf,
@@ -1123,32 +1107,21 @@ fn resolve_draws(draws: SpurDraws<'_>, n: usize, q: usize) -> Result<PreparedDra
                     "SPUR tuning draw count B_tune must be at least 19 for a finite 5% cutoff",
                 ));
             }
-            let inf = draw_standard_normal_matrix(q, b_inf, seed, RngStream::SpurInference)?;
-            let tune = draw_standard_normal_matrix(q, b_tune, seed, RngStream::SpurTuning)?;
-            Ok(PreparedDraws {
-                inf,
+            (
+                draw_standard_normal_matrix(q, b_inf, seed, RngStream::SpurInference)?,
                 b_inf,
-                tune,
+                draw_standard_normal_matrix(q, b_tune, seed, RngStream::SpurTuning)?,
                 b_tune,
-                provenance: DrawProvenance {
-                    source_is_seeded: true,
-                    seed: Some(seed),
-                    b_inference: b_inf,
-                    b_tuning: Some(b_tune),
-                },
-            })
+                Some(seed),
+            )
         }
         SpurDraws::SuppliedCombined { emat, nrep } => {
-            if nrep < MIN_TUNING_DRAWS {
-                return Err(CoreError::invalid_input(
-                    "supplied combined draw count nrep must be at least 19",
-                ));
-            }
-            let expected = checked_len(&[2, q, nrep])?;
-            if emat.len() != expected {
-                return Err(CoreError::invalid_input(
-                    "emat has wrong dimensions for (2*q) x nrep",
-                ));
+            if nrep < MIN_TUNING_DRAWS || emat.len() != checked_len(&[2, q, nrep])? {
+                return Err(CoreError::invalid_input(if nrep < MIN_TUNING_DRAWS {
+                    "supplied combined draw count nrep must be at least 19"
+                } else {
+                    "emat has wrong dimensions for (2*q) x nrep"
+                }));
             }
             let (raw_inf, raw_tune) = emat.split_at(q * nrep);
             let (inf, _) =
@@ -1160,18 +1133,7 @@ fn resolve_draws(draws: SpurDraws<'_>, n: usize, q: usize) -> Result<PreparedDra
                 MIN_TUNING_DRAWS,
                 "SPUR tuning draws",
             )?;
-            Ok(PreparedDraws {
-                inf,
-                b_inf: nrep,
-                tune,
-                b_tune: nrep,
-                provenance: DrawProvenance {
-                    source_is_seeded: false,
-                    seed: None,
-                    b_inference: nrep,
-                    b_tuning: Some(nrep),
-                },
-            })
+            (inf, nrep, tune, nrep, None)
         }
         SpurDraws::SuppliedSeparate {
             emat_inf,
@@ -1188,20 +1150,21 @@ fn resolve_draws(draws: SpurDraws<'_>, n: usize, q: usize) -> Result<PreparedDra
                 MIN_TUNING_DRAWS,
                 "SPUR tuning draws",
             )?;
-            Ok(PreparedDraws {
-                inf,
-                b_inf,
-                tune,
-                b_tune,
-                provenance: DrawProvenance {
-                    source_is_seeded: false,
-                    seed: None,
-                    b_inference: b_inf,
-                    b_tuning: Some(b_tune),
-                },
-            })
+            (inf, b_inf, tune, b_tune, None)
         }
-    }
+    };
+    Ok(PreparedDraws {
+        inf,
+        b_inf,
+        tune,
+        b_tune,
+        provenance: DrawProvenance {
+            source_is_seeded: seed.is_some(),
+            seed,
+            b_inference: b_inf,
+            b_tuning: Some(b_tune),
+        },
+    })
 }
 
 fn base_advisories(meta: &BasisMetadata) -> AdvisoryFlags {
@@ -1244,11 +1207,6 @@ fn run_spur_i0_from_basis(
         DecayMesh::build(&geom.inner, RHO_I0_MAX, true)?
     };
     let mut advisories = base_advisories(&meta);
-    if mesh.summary.calibration_status == CalibrationStatus::ExactLimitOnly {
-        advisories.insert(AdvisoryFlags::EXACT_LIMIT_ONLY);
-    } else {
-        advisories.insert(AdvisoryFlags::FINITE_MESH_CALIBRATION);
-    }
 
     // Reference correlation rho* = 0.001 (fallback to exact K(infinity) if f >= 0.001).
     let (c_star_norm, c_star_phys, ref_is_inf) = if floor < RHO_I0_REF {
@@ -1261,177 +1219,170 @@ fn run_spur_i0_from_basis(
     let ho_f = factor_omega_spectral(&om_star, q)?;
     let bm_f = factor_omega_spectral(om_bm, q)?;
 
-    // Check pre-tuning shape equivalence between reference H* and Brownian H_B (`spur.md` §7).
-    if shape_frob_distance(&ho_f.shape, &bm_f.shape) <= SHAPE_FROB_TOL {
-        advisories.insert(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE);
-        let m_pts = mesh.total_points();
-        let mesh_is_exact: Vec<bool> = (0..mesh.rates_norm.len())
-            .map(|_| false)
-            .chain(std::iter::once(true))
-            .collect();
-        return Ok(SpurI0Output {
-            lr: vec![f64::NAN; n_y],
-            pvalue: vec![1.0; n_y],
-            cvalue: vec![f64::INFINITY; 3],
-            ha_param: f64::NAN,
-            best_tuning_power: None,
-            all_directions: meta.all_positive_directions_used.unwrap_or(false),
-            pvalue_mat: vec![1.0; m_pts * n_y],
-            cvalue_mat: vec![f64::INFINITY; m_pts * 3],
-            rho_grid: mesh.achieved_avc.clone(),
-            tied,
-            mesh_rates_norm: mesh.rates_norm,
-            mesh_rates_phys: mesh.rates_phys,
-            mesh_is_exact_limit: mesh_is_exact,
-            mesh_exceedances: vec![draws.b_inf; m_pts * n_y],
-            max_exceedance_count: vec![draws.b_inf; n_y],
-            reject_10: vec![false; n_y],
-            reject_05: vec![false; n_y],
-            reject_01: vec![false; n_y],
-            worst_mesh_index: vec![0; n_y],
-            alternative_strength: f64::NAN,
-            reference_c_star_norm: c_star_norm,
-            reference_c_star_phys: c_star_phys,
-            reference_is_exact_limit: ref_is_inf,
-            calibration_status: CalibrationStatus::UninformativeWithinProfile,
-            tuning_status: TuningStatus::UninformativeWithinProfile,
-            tuning_candidates_evaluated: 0,
-            basis_metadata: meta,
-            draw_provenance: draws.provenance,
-            mesh_summary: mesh.summary,
-            advisory_flags: advisories,
-        });
-    }
-
-    // 20-candidate bounded strength tuning on H_{0,a}(w) = (1 - w) H* + w H_B.
-    let tuner = TuningEvaluator::new(&ho_f, &draws.tune, q, draws.b_tune)?;
-    let mix_shape = |w: f64| -> Vec<f64> {
-        ho_f.shape
-            .iter()
-            .zip(&bm_f.shape)
-            .map(|(&h0, &hb)| (1.0 - w) * h0 + w * hb)
-            .collect()
-    };
-    let (w_a, tune_power, tune_status, tune_evals) =
-        bounded_strength_search(|w| tuner.eval_power(&mix_shape(w)))?;
-
-    if tune_power < TUNING_LOW_POWER_WARN {
-        advisories.insert(AdvisoryFlags::LOW_TUNING_POWER);
-    }
-    if tune_status != TuningStatus::TargetAttained {
-        advisories.insert(AdvisoryFlags::REFERENCE_POWER_UNATTAINED);
-    }
-
-    let om_ha = mix_shape(w_a);
-    let ha_f = factor_omega_spectral(&om_ha, q)?;
-    let lr = eval_observed_lr(&ho_f, &ha_f, p_mat, q, n_y)?;
-
-    // Build nuisance covariances across finite mesh + K(infinity).
-    let mut om_grid = if mesh.rates_norm.is_empty() {
-        Vec::new()
-    } else {
-        geom.projected_omega_grid(&mesh.rates_norm, mr, q)?
-    };
-    om_grid.push(geom.independence_limit(mr, q)?);
     let mesh_is_exact: Vec<bool> = (0..mesh.rates_norm.len())
         .map(|_| false)
         .chain(std::iter::once(true))
         .collect();
+    let m_pts = mesh.total_points();
 
-    let eval_grid_point = |omega: &Vec<f64>| -> Result<(Vec<f64>, Vec<usize>, Vec<f64>), CoreError> {
-        let null_f = factor_omega_spectral(omega, q)?;
-        let mut lr_ho = eval_sim_lr_ratio(&null_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
-        let counts: Vec<usize> = lr
-            .iter()
-            .map(|&obs_lr| monte_carlo_count_ge(&lr_ho, obs_lr))
-            .collect();
-        let pvals: Vec<f64> = counts
-            .iter()
-            .map(|&cnt| (cnt + 1) as f64 / (draws.b_inf + 1) as f64)
-            .collect();
-        let cvs = monte_carlo_cutoffs(&mut lr_ho);
-        Ok((cvs, counts, pvals))
-    };
+    // Pre-tuning shape equivalence check (`spur.md` §7), else 20-candidate bounded strength tuning.
+    let (lr, w_a, tune_power, tune_status, tune_evals, ha_f_opt) =
+        if shape_frob_distance(&ho_f.shape, &bm_f.shape) <= SHAPE_FROB_TOL {
+            (
+                vec![f64::NAN; n_y],
+                f64::NAN,
+                0.0,
+                TuningStatus::UninformativeWithinProfile,
+                Vec::new(),
+                None,
+            )
+        } else {
+            let tuner = TuningEvaluator::new(&ho_f, &draws.tune, q, draws.b_tune)?;
+            let mix_shape = |w: f64| -> Vec<f64> {
+                ho_f.shape
+                    .iter()
+                    .zip(&bm_f.shape)
+                    .map(|(&h0, &hb)| (1.0 - w) * h0 + w * hb)
+                    .collect()
+            };
+            let (w_a, tune_power, tune_status, tune_evals) =
+                bounded_strength_search(|w| tuner.eval_power(&mix_shape(w)))?;
+            let ha_f = factor_omega_spectral(&mix_shape(w_a), q)?;
+            let lr = eval_observed_lr(&ho_f, &ha_f, p_mat, q, n_y)?;
+            let ha_opt =
+                (shape_frob_distance(&ho_f.shape, &ha_f.shape) > SHAPE_FROB_TOL).then_some(ha_f);
+            (lr, w_a, tune_power, tune_status, tune_evals, ha_opt)
+        };
 
-    let grid_results: Vec<(Vec<f64>, Vec<usize>, Vec<f64>)> = if is_serial() {
-        om_grid
-            .iter()
-            .map(eval_grid_point)
-            .collect::<Result<Vec<_>, _>>()?
+    let (
+        pvalue,
+        cvalue,
+        best_tuning_power,
+        pvalue_mat,
+        cvalue_mat,
+        mesh_exceedances,
+        max_exceedance_count,
+        rej,
+        worst_mesh_index,
+        calibration_status,
+        tuning_status,
+    ) = if let Some(ha_f) = ha_f_opt {
+        advisories.insert(
+            if mesh.summary.calibration_status == CalibrationStatus::ExactLimitOnly {
+                AdvisoryFlags::EXACT_LIMIT_ONLY
+            } else {
+                AdvisoryFlags::FINITE_MESH_CALIBRATION
+            },
+        );
+        add_tuning_advisories(&mut advisories, tune_power, tune_status);
+
+        // Build nuisance covariances across finite mesh + K(infinity).
+        let mut om_grid = if mesh.rates_norm.is_empty() {
+            Vec::new()
+        } else {
+            geom.projected_omega_grid(&mesh.rates_norm, mr, q)?
+        };
+        om_grid.push(geom.independence_limit(mr, q)?);
+
+        let eval_grid_point = |omega: &Vec<f64>| -> Result<_, CoreError> {
+            let null_f = factor_omega_spectral(omega, q)?;
+            let mut lr_ho = eval_sim_lr_ratio(&null_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
+            Ok(summarize_sim_lr(&lr, &mut lr_ho, draws.b_inf))
+        };
+        let grid_results: Vec<_> = if is_serial() {
+            om_grid
+                .iter()
+                .map(eval_grid_point)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            om_grid
+                .par_iter()
+                .map(eval_grid_point)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut cvalue_mat = vec![0.0_f64; m_pts * 3];
+        let mut pvalue_mat = vec![0.0_f64; m_pts * n_y];
+        let mut mesh_exceedances = vec![0usize; m_pts * n_y];
+        let mut cvalue = vec![f64::NEG_INFINITY; 3];
+        let mut pvalue = vec![0.0_f64; n_y];
+        let mut max_exceedance_count = vec![0usize; n_y];
+        let mut worst_mesh_index = vec![0usize; n_y];
+
+        for (ir, (cvs, counts, pvals)) in grid_results.into_iter().enumerate() {
+            for k in 0..3 {
+                cvalue_mat[ir * 3 + k] = cvs[k];
+                cvalue[k] = cvalue[k].max(cvs[k]);
+            }
+            for j in 0..n_y {
+                mesh_exceedances[ir * n_y + j] = counts[j];
+                pvalue_mat[ir * n_y + j] = pvals[j];
+                if ir == 0 || counts[j] > max_exceedance_count[j] {
+                    max_exceedance_count[j] = counts[j];
+                    pvalue[j] = pvals[j];
+                    worst_mesh_index[j] = ir;
+                }
+            }
+        }
+        let rej = rejection_flags(&max_exceedance_count, draws.b_inf);
+        (
+            pvalue,
+            cvalue,
+            Some(tune_power),
+            pvalue_mat,
+            cvalue_mat,
+            Some(mesh_exceedances),
+            Some(max_exceedance_count),
+            rej,
+            worst_mesh_index,
+            mesh.summary.calibration_status,
+            tune_status,
+        )
     } else {
-        om_grid
-            .par_iter()
-            .map(eval_grid_point)
-            .collect::<Result<Vec<_>, _>>()?
+        advisories.insert(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE);
+        (
+            vec![1.0; n_y],
+            vec![f64::INFINITY; 3],
+            None,
+            vec![1.0; m_pts * n_y],
+            vec![f64::INFINITY; m_pts * 3],
+            None,
+            None,
+            (vec![false; n_y], vec![false; n_y], vec![false; n_y]),
+            vec![0; n_y],
+            CalibrationStatus::UninformativeWithinProfile,
+            TuningStatus::UninformativeWithinProfile,
+        )
     };
-
-    let m_pts = grid_results.len();
-    let mut cvalue_mat = vec![0.0_f64; m_pts * 3];
-    let mut pvalue_mat = vec![0.0_f64; m_pts * n_y];
-    let mut mesh_exceedances = vec![0usize; m_pts * n_y];
-    let mut cvalue = vec![f64::NEG_INFINITY; 3];
-    let mut pvalue = vec![0.0_f64; n_y];
-    let mut max_exceedance_count = vec![0usize; n_y];
-    let mut worst_mesh_index = vec![0usize; n_y];
-
-    for (ir, (cvs, counts, pvals)) in grid_results.into_iter().enumerate() {
-        for k in 0..3 {
-            cvalue_mat[ir * 3 + k] = cvs[k];
-            if cvs[k] > cvalue[k] {
-                cvalue[k] = cvs[k];
-            }
-        }
-        for j in 0..n_y {
-            mesh_exceedances[ir * n_y + j] = counts[j];
-            pvalue_mat[ir * n_y + j] = pvals[j];
-            if ir == 0 || counts[j] > max_exceedance_count[j] {
-                max_exceedance_count[j] = counts[j];
-                pvalue[j] = pvals[j];
-                worst_mesh_index[j] = ir;
-            }
-        }
-    }
-
-    let reject_01: Vec<bool> = max_exceedance_count
-        .iter()
-        .map(|&cnt| reject_mc_exact(cnt, draws.b_inf, 1, 100))
-        .collect();
-    let reject_05: Vec<bool> = max_exceedance_count
-        .iter()
-        .map(|&cnt| reject_mc_exact(cnt, draws.b_inf, 1, 20))
-        .collect();
-    let reject_10: Vec<bool> = max_exceedance_count
-        .iter()
-        .map(|&cnt| reject_mc_exact(cnt, draws.b_inf, 1, 10))
-        .collect();
 
     Ok(SpurI0Output {
         lr,
         pvalue,
         cvalue,
         ha_param: w_a,
-        best_tuning_power: Some(tune_power),
+        best_tuning_power,
         all_directions: meta.all_positive_directions_used.unwrap_or(false),
         pvalue_mat,
         cvalue_mat,
-        rho_grid: mesh.achieved_avc.clone(),
+        rho_grid: mesh.achieved_avc,
         tied,
         mesh_rates_norm: mesh.rates_norm,
         mesh_rates_phys: mesh.rates_phys,
         mesh_is_exact_limit: mesh_is_exact,
         mesh_exceedances,
         max_exceedance_count,
-        reject_10,
-        reject_05,
-        reject_01,
+        reject_10: rej.0,
+        reject_05: rej.1,
+        reject_01: rej.2,
         worst_mesh_index,
         alternative_strength: w_a,
         reference_c_star_norm: c_star_norm,
         reference_c_star_phys: c_star_phys,
         reference_is_exact_limit: ref_is_inf,
-        calibration_status: mesh.summary.calibration_status,
-        tuning_status: tune_status,
-        tuning_candidates_evaluated: tune_evals,
+        calibration_status,
+        tuning_status,
+        tuning_candidates_evaluated: tune_evals.len(),
+        tuning_evaluations: tune_evals,
         basis_metadata: meta,
         draw_provenance: draws.provenance,
         mesh_summary: mesh.summary,
@@ -1463,6 +1414,11 @@ fn run_spur_i1_from_basis(
     }
     let c_ref_norm = (geom.n as f64) / (2.0 * tr_omega_b);
     let c_ref_phys = geom.inner.rate_to_physical(c_ref_norm);
+    if !c_ref_norm.is_finite() || c_ref_norm <= 0.0 || !c_ref_phys.is_finite() {
+        return Err(CoreError::numerical_accuracy(
+            "SPUR I(1) reference decay rate exceeded floating-point range",
+        ));
+    }
 
     let omega_at_w = |w: f64| -> Result<(Vec<f64>, f64, bool), CoreError> {
         if w >= 1.0 {
@@ -1470,10 +1426,11 @@ fn run_spur_i1_from_basis(
         } else {
             let c_w = c_ref_norm * (w / (1.0 - w));
             if !c_w.is_finite() {
-                Ok((geom.independence_limit(mr, q)?, f64::INFINITY, true))
-            } else {
-                Ok((geom.projected_omega_from_mr(c_w, mr, q)?, c_w, false))
+                return Err(CoreError::numerical_accuracy(
+                    "SPUR I(1) decay parameter c(w) exceeded floating-point range",
+                ));
             }
+            Ok((geom.projected_omega_from_mr(c_w, mr, q)?, c_w, false))
         }
     };
 
@@ -1483,18 +1440,17 @@ fn run_spur_i1_from_basis(
         tuner.eval_power(&om_w)
     })?;
 
-    if tune_power < TUNING_LOW_POWER_WARN {
-        advisories.insert(AdvisoryFlags::LOW_TUNING_POWER);
-    }
-    if tune_status != TuningStatus::TargetAttained {
-        advisories.insert(AdvisoryFlags::REFERENCE_POWER_UNATTAINED);
-    }
-
     let (om_ha, c_a_norm, alt_is_inf) = omega_at_w(w_a)?;
     let c_a_phys = if alt_is_inf {
         f64::INFINITY
     } else {
-        geom.inner.rate_to_physical(c_a_norm)
+        let p = geom.inner.rate_to_physical(c_a_norm);
+        if !p.is_finite() {
+            return Err(CoreError::numerical_accuracy(
+                "SPUR I(1) physical decay rate c_a_phys exceeded floating-point range",
+            ));
+        }
+        p
     };
     let achieved_avc = if alt_is_inf {
         Some(geom.inner.colocation_fraction)
@@ -1509,74 +1465,53 @@ fn run_spur_i1_from_basis(
     let lr = eval_observed_lr(&ho_f, &ha_f, p_mat, q, n_y)?;
 
     // Check uninformative equivalence for the finally selected pair (`spur.md` §7).
-    if shape_frob_distance(&ho_f.shape, &ha_f.shape) <= SHAPE_FROB_TOL {
+    let (
+        pvalue,
+        cvalue,
+        best_tuning_power,
+        exceedance_count,
+        rej,
+        calibration_status,
+        tuning_status,
+    ) = if shape_frob_distance(&ho_f.shape, &ha_f.shape) <= SHAPE_FROB_TOL {
         advisories.insert(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE);
-        return Ok(SpurI1Output {
-            lr,
-            pvalue: vec![1.0; n_y],
-            cvalue: vec![f64::INFINITY; 3],
-            ha_param: w_a,
-            best_tuning_power: Some(tune_power),
-            all_directions: meta.all_positive_directions_used.unwrap_or(false),
-            tied,
-            exceedance_count: vec![draws.b_inf; n_y],
-            reject_10: vec![false; n_y],
-            reject_05: vec![false; n_y],
-            reject_01: vec![false; n_y],
-            alternative_strength: w_a,
-            c_ref_norm,
-            c_ref_phys,
-            c_a_norm,
-            c_a_phys,
-            achieved_avc,
-            alternative_is_exact_limit: alt_is_inf,
-            calibration_status: CalibrationStatus::UninformativeWithinProfile,
-            tuning_status: TuningStatus::UninformativeWithinProfile,
-            tuning_candidates_evaluated: tune_evals,
-            basis_metadata: meta,
-            draw_provenance: draws.provenance,
-            diameter: geom.inner.diameter,
-            distance_units: geom.inner.metric().distance_units(),
-            rate_units: geom.inner.metric().rate_units(),
-            advisory_flags: advisories,
-        });
-    }
-
-    let mut lr_ho = eval_sim_lr_ratio(&ho_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
-    let exceedance_count: Vec<usize> = lr
-        .iter()
-        .map(|&obs_lr| monte_carlo_count_ge(&lr_ho, obs_lr))
-        .collect();
-    let pvalue: Vec<f64> = exceedance_count
-        .iter()
-        .map(|&cnt| (cnt + 1) as f64 / (draws.b_inf + 1) as f64)
-        .collect();
-    let cvalue = monte_carlo_cutoffs(&mut lr_ho);
-    let reject_01: Vec<bool> = exceedance_count
-        .iter()
-        .map(|&cnt| reject_mc_exact(cnt, draws.b_inf, 1, 100))
-        .collect();
-    let reject_05: Vec<bool> = exceedance_count
-        .iter()
-        .map(|&cnt| reject_mc_exact(cnt, draws.b_inf, 1, 20))
-        .collect();
-    let reject_10: Vec<bool> = exceedance_count
-        .iter()
-        .map(|&cnt| reject_mc_exact(cnt, draws.b_inf, 1, 10))
-        .collect();
+        (
+            vec![1.0; n_y],
+            vec![f64::INFINITY; 3],
+            None,
+            None,
+            (vec![false; n_y], vec![false; n_y], vec![false; n_y]),
+            CalibrationStatus::UninformativeWithinProfile,
+            TuningStatus::UninformativeWithinProfile,
+        )
+    } else {
+        add_tuning_advisories(&mut advisories, tune_power, tune_status);
+        let mut lr_ho = eval_sim_lr_ratio(&ho_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
+        let (cvalue, exceedance_count, pvalue) = summarize_sim_lr(&lr, &mut lr_ho, draws.b_inf);
+        let rej = rejection_flags(&exceedance_count, draws.b_inf);
+        (
+            pvalue,
+            cvalue,
+            Some(tune_power),
+            Some(exceedance_count),
+            rej,
+            CalibrationStatus::PointNull,
+            tune_status,
+        )
+    };
 
     Ok(SpurI1Output {
         lr,
         pvalue,
         cvalue,
         ha_param: w_a,
-        best_tuning_power: Some(tune_power),
+        best_tuning_power,
         all_directions: meta.all_positive_directions_used.unwrap_or(false),
         tied,
         exceedance_count,
-        reject_10,
-        reject_05,
-        reject_01,
+        reject_10: rej.0,
+        reject_05: rej.1,
+        reject_01: rej.2,
         alternative_strength: w_a,
         c_ref_norm,
         c_ref_phys,
@@ -1584,9 +1519,10 @@ fn run_spur_i1_from_basis(
         c_a_phys,
         achieved_avc,
         alternative_is_exact_limit: alt_is_inf,
-        calibration_status: CalibrationStatus::FiniteGrid,
-        tuning_status: tune_status,
-        tuning_candidates_evaluated: tune_evals,
+        calibration_status,
+        tuning_status,
+        tuning_candidates_evaluated: tune_evals.len(),
+        tuning_evaluations: tune_evals,
         basis_metadata: meta,
         draw_provenance: draws.provenance,
         diameter: geom.inner.diameter,
@@ -1600,24 +1536,20 @@ fn prepare_lbm_basis(
     sigdm_bm: &[f64],
     geom: &SpurGeometry<'_>,
     q: usize,
-) -> Result<(Vec<f64>, BasisMetadata, bool, Vec<f64>, Vec<f64>), CoreError> {
+) -> Result<PreparedLbmBasis, CoreError> {
     let (basis_r, meta, tied) = select_leading_basis(sigdm_bm, geom, q)?;
-    prepare_lbm_projections(basis_r, meta, tied, geom, q)
-}
-
-fn prepare_lbm_projections(
-    basis_r: Vec<f64>,
-    meta: BasisMetadata,
-    tied: bool,
-    geom: &SpurGeometry<'_>,
-    q: usize,
-) -> Result<(Vec<f64>, BasisMetadata, bool, Vec<f64>, Vec<f64>), CoreError> {
     let mut mr = basis_r.clone();
     center_columns(&mut mr, geom.n, q);
     let om_bm = geom
         .projected_kernels(&[Kernel::Brownian], &mr, q)?
         .remove(0);
-    Ok((basis_r, meta, tied, mr, om_bm))
+    Ok(PreparedLbmBasis {
+        basis_r,
+        meta,
+        tied,
+        mr,
+        om_bm,
+    })
 }
 
 struct ResidBasis {
@@ -1631,7 +1563,6 @@ struct ResidBasis {
 
 struct ResidDesign {
     qx: Vec<f64>,
-    constant_residual: Vec<f64>,
 }
 
 fn prepare_resid_design(
@@ -1651,7 +1582,7 @@ fn prepare_resid_design(
     }
     let unit_constant = vec![(n as f64).sqrt().recip(); n];
     let unit_once = residual_project_matrix(&unit_constant, &qx, n, k_x, 1);
-    let mut constant_residual = residual_project_matrix(&unit_once, &qx, n, k_x, 1);
+    let constant_residual = residual_project_matrix(&unit_once, &qx, n, k_x, 1);
     let norm_sq = constant_residual.iter().map(|v| v * v).sum::<f64>();
     let bound = 64.0 * f64::EPSILON * (rank.max(1) as f64);
     if norm_sq.sqrt() > bound {
@@ -1659,17 +1590,7 @@ fn prepare_resid_design(
             "SPUR residual tests require a design spanning a constant vector",
         ));
     }
-    if norm_sq <= (8.0 * f64::EPSILON).powi(2) {
-        constant_residual.clear();
-    } else {
-        for value in &mut constant_residual {
-            *value *= (n as f64).sqrt();
-        }
-    }
-    Ok(ResidDesign {
-        qx,
-        constant_residual,
-    })
+    Ok(ResidDesign { qx })
 }
 
 fn prepare_resid_basis(
@@ -1697,29 +1618,45 @@ fn prepare_resid_basis(
     })
 }
 
-pub fn run_spur_i0_v06(req: &SpurV06Request<'_>) -> Result<SpurI0Output, CoreError> {
+fn run_spur_level<T: Send>(
+    req: &SpurRequest<'_>,
+    f: impl FnOnce(
+            &SpurGeometry<'_>,
+            BasisMetadata,
+            bool,
+            &[f64],
+            &[f64],
+            &[f64],
+            usize,
+            &PreparedDraws,
+        ) -> Result<T, CoreError>
+        + Send,
+) -> Result<T, CoreError> {
     let draws = resolve_draws(req.draws, req.n, req.q)?;
     run_with_threads(req.nthreads, || {
         let geom = SpurGeometry::from_coords(req.coords, req.n, req.d, req.metric)?;
-        let (basis_r, meta, tied, mr, om_bm) =
-            prepare_lbm_basis(&geom.sigma_lbm_dm()?, &geom, req.q)?;
-        let p_mat = prepare_y_projections(req.y, req.n, req.n_y, &basis_r, req.q)?;
-        run_spur_i0_from_basis(&geom, meta, tied, &mr, &om_bm, &p_mat, req.n_y, &draws)
+        let lbm = prepare_lbm_basis(&geom.sigma_lbm_dm()?, &geom, req.q)?;
+        let p_mat = prepare_y_projections(req.y, req.n, req.n_y, &lbm.basis_r, req.q)?;
+        f(
+            &geom, lbm.meta, lbm.tied, &lbm.mr, &lbm.om_bm, &p_mat, req.n_y, &draws,
+        )
     })?
 }
 
-pub fn run_spur_i1_v06(req: &SpurV06Request<'_>) -> Result<SpurI1Output, CoreError> {
-    let draws = resolve_draws(req.draws, req.n, req.q)?;
-    run_with_threads(req.nthreads, || {
-        let geom = SpurGeometry::from_coords(req.coords, req.n, req.d, req.metric)?;
-        let (basis_r, meta, tied, mr, om_bm) =
-            prepare_lbm_basis(&geom.sigma_lbm_dm()?, &geom, req.q)?;
-        let p_mat = prepare_y_projections(req.y, req.n, req.n_y, &basis_r, req.q)?;
-        run_spur_i1_from_basis(&geom, meta, tied, &mr, &om_bm, &p_mat, req.n_y, &draws)
-    })?
-}
-
-pub fn run_spur_i0_resid_v06(req: &SpurV06Request<'_>) -> Result<SpurI0Output, CoreError> {
+fn run_spur_resid<T: Send>(
+    req: &SpurRequest<'_>,
+    f: impl FnOnce(
+            &SpurGeometry<'_>,
+            BasisMetadata,
+            bool,
+            &[f64],
+            &[f64],
+            &[f64],
+            usize,
+            &PreparedDraws,
+        ) -> Result<T, CoreError>
+        + Send,
+) -> Result<T, CoreError> {
     let draws = resolve_draws(req.draws, req.n, req.q)?;
     let x_in = req
         .x_in
@@ -1736,7 +1673,7 @@ pub fn run_spur_i0_resid_v06(req: &SpurV06Request<'_>) -> Result<SpurI0Output, C
             &resid.design,
             req.q,
         )?;
-        run_spur_i0_from_basis(
+        f(
             &geom,
             resid.meta,
             resid.tied,
@@ -1749,74 +1686,23 @@ pub fn run_spur_i0_resid_v06(req: &SpurV06Request<'_>) -> Result<SpurI0Output, C
     })?
 }
 
-pub fn run_spur_i1_resid_v06(req: &SpurV06Request<'_>) -> Result<SpurI1Output, CoreError> {
-    let draws = resolve_draws(req.draws, req.n, req.q)?;
-    let x_in = req
-        .x_in
-        .ok_or_else(|| CoreError::invalid_input("residual test requires X_in design matrix"))?;
-    run_with_threads(req.nthreads, || {
-        let design = prepare_resid_design(x_in, req.n, req.k_x, req.q)?;
-        let geom = SpurGeometry::from_coords(req.coords, req.n, req.d, req.metric)?;
-        let resid = prepare_resid_basis(&geom, design, req.q)?;
-        let p_mat = prepare_residual_y_projections(
-            req.y,
-            req.n,
-            req.n_y,
-            &resid.basis_r,
-            &resid.design,
-            req.q,
-        )?;
-        run_spur_i1_from_basis(
-            &geom,
-            resid.meta,
-            resid.tied,
-            &resid.mr,
-            &resid.om_bm,
-            &p_mat,
-            req.n_y,
-            &draws,
-        )
-    })?
+pub fn run_spur_i0(req: &SpurRequest<'_>) -> Result<SpurI0Output, CoreError> {
+    run_spur_level(req, run_spur_i0_from_basis)
 }
 
-fn to_v06<'a>(req: &'a SpurTestRequest<'a>) -> SpurV06Request<'a> {
-    SpurV06Request {
-        coords: req.coords,
-        n: req.n,
-        d: req.d,
-        metric: req.metric,
-        y: req.y,
-        n_y: req.n_y,
-        x_in: req.x_in,
-        k_x: req.k_x,
-        draws: SpurDraws::SuppliedCombined {
-            emat: req.emat,
-            nrep: req.nrep,
-        },
-        q: req.q,
-        nthreads: req.nthreads,
-    }
+pub fn run_spur_i1(req: &SpurRequest<'_>) -> Result<SpurI1Output, CoreError> {
+    run_spur_level(req, run_spur_i1_from_basis)
 }
 
-pub fn run_spur_i0(req: &SpurTestRequest<'_>) -> Result<SpurI0Output, CoreError> {
-    run_spur_i0_v06(&to_v06(req))
+pub fn run_spur_i0_resid(req: &SpurRequest<'_>) -> Result<SpurI0Output, CoreError> {
+    run_spur_resid(req, run_spur_i0_from_basis)
 }
 
-pub fn run_spur_i1(req: &SpurTestRequest<'_>) -> Result<SpurI1Output, CoreError> {
-    run_spur_i1_v06(&to_v06(req))
+pub fn run_spur_i1_resid(req: &SpurRequest<'_>) -> Result<SpurI1Output, CoreError> {
+    run_spur_resid(req, run_spur_i1_from_basis)
 }
 
-pub fn run_spur_i0_resid(req: &SpurTestRequest<'_>) -> Result<SpurI0Output, CoreError> {
-    run_spur_i0_resid_v06(&to_v06(req))
-}
-
-pub fn run_spur_i1_resid(req: &SpurTestRequest<'_>) -> Result<SpurI1Output, CoreError> {
-    run_spur_i1_resid_v06(&to_v06(req))
-}
-
-pub fn run_spur_pipeline_v06(
-    req: &SpurPipelineV06Request<'_>,
-) -> Result<SpurPipelineOutput, CoreError> {
+pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOutput, CoreError> {
     let draws = resolve_draws(req.draws, req.n, req.q)?;
     if req.y.len() != req.n || req.y.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::invalid_input(
@@ -1836,8 +1722,10 @@ pub fn run_spur_pipeline_v06(
         let design = prepare_resid_design(req.x_in, req.n, req.k_x, req.q)?;
         let geom = SpurGeometry::from_coords(req.coords, req.n, req.d, req.metric)?;
         let mut sigdm_lbm = geom.sigma_lbm_dm()?;
-        let (basis_lbm, meta_lbm, tied_lbm, mr_lbm, om_lbm) =
-            prepare_lbm_basis(&sigdm_lbm, &geom, req.q)?;
+        // Reuse the single `sigdm_lbm` matrix for both the standalone-identical LBM basis
+        // (`select_leading_basis`, matching `run_spur_i0`/`run_spur_i1` bit-for-bit on supplied draws)
+        // and the full eigendecomposition needed for the LBM-GLS transform.
+        let lbm = prepare_lbm_basis(&sigdm_lbm, &geom, req.q)?;
         let decomposition = basis::dense_eigenpairs(&mut sigdm_lbm, req.n, req.n)?;
         drop(sigdm_lbm);
         let (transformed_vars, whitening_rank) = apply_lbmgls_eigen_with_rank(
@@ -1847,11 +1735,14 @@ pub fn run_spur_pipeline_v06(
             req.n_transform_vars,
         )?;
         drop(decomposition);
-        let p_lbm = prepare_y_projections(req.y, req.n, 1, &basis_lbm, req.q)?;
-        let i0 =
-            run_spur_i0_from_basis(&geom, meta_lbm, tied_lbm, &mr_lbm, &om_lbm, &p_lbm, 1, &draws)?;
-        let i1 =
-            run_spur_i1_from_basis(&geom, meta_lbm, tied_lbm, &mr_lbm, &om_lbm, &p_lbm, 1, &draws)?;
+
+        let p_lbm = prepare_y_projections(req.y, req.n, 1, &lbm.basis_r, req.q)?;
+        let i0 = run_spur_i0_from_basis(
+            &geom, lbm.meta, lbm.tied, &lbm.mr, &lbm.om_bm, &p_lbm, 1, &draws,
+        )?;
+        let i1 = run_spur_i1_from_basis(
+            &geom, lbm.meta, lbm.tied, &lbm.mr, &lbm.om_bm, &p_lbm, 1, &draws,
+        )?;
 
         let resid = prepare_resid_basis(&geom, design, req.q)?;
         let p_res =
@@ -1886,26 +1777,6 @@ pub fn run_spur_pipeline_v06(
             whitening_rank,
         })
     })?
-}
-
-pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOutput, CoreError> {
-    run_spur_pipeline_v06(&SpurPipelineV06Request {
-        coords: req.coords,
-        n: req.n,
-        d: req.d,
-        metric: req.metric,
-        y: req.y,
-        x_in: req.x_in,
-        k_x: req.k_x,
-        draws: SpurDraws::SuppliedCombined {
-            emat: req.emat,
-            nrep: req.nrep,
-        },
-        q: req.q,
-        transform_vars: req.transform_vars,
-        n_transform_vars: req.n_transform_vars,
-        nthreads: req.nthreads,
-    })
 }
 
 #[cfg(test)]
