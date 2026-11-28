@@ -2079,3 +2079,270 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
             && (pipe.i0.ha_param - i0_ind.ha_param).abs() < 1e-11
     );
 }
+
+#[test]
+#[ignore]
+#[allow(clippy::type_complexity)]
+fn v08_release_gate_060_vs_050_vs_oracle() {
+    let next_u = |s: &mut u64| -> f64 {
+        *s = s.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = *s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let next_n = |s: &mut u64| -> f64 {
+        let (u1, u2) = (next_u(s).max(1e-15), next_u(s));
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    };
+    let (n, q, b, seed, alpha) = (80usize, 15usize, 100_000usize, 42u32, 0.05_f64);
+    let mut rs = 101u64;
+    let c_ord: Vec<f64> = (0..n * 2).map(|_| next_u(&mut rs)).collect();
+    let x_ord: Vec<f64> = (0..n).map(|_| next_n(&mut rs)).collect();
+    let y_ord: Vec<f64> = (0..n)
+        .map(|i| 0.5 * x_ord[i] + 0.8 * next_n(&mut rs))
+        .collect();
+    let mut c_cl: Vec<f64> = (0..8)
+        .flat_map(|_| {
+            let (cx, cy) = (0.1 + 0.8 * next_u(&mut rs), 0.1 + 0.8 * next_u(&mut rs));
+            (0..10).flat_map(move |_| [cx, cy]).collect::<Vec<_>>()
+        })
+        .collect();
+    for v in &mut c_cl {
+        *v += 0.02 * next_n(&mut rs);
+    }
+    let mut y_cl: Vec<f64> = (0..8)
+        .flat_map(|_| {
+            let m = next_n(&mut rs);
+            vec![m; 10]
+        })
+        .collect();
+    for v in &mut y_cl {
+        *v += 0.25 * next_n(&mut rs);
+    }
+    let mut c_cp = c_ord.clone();
+    c_cp[2] = c_cp[0] + 1e-4;
+    c_cp[3] = c_cp[1];
+    let mut y_cp: Vec<f64> = (0..n)
+        .map(|i| (c_cp[i * 2] * 6.0).sin() + 0.15 * next_n(&mut rs))
+        .collect();
+    y_cp[1] = y_cp[0] + 0.02;
+    let dmat_ord = distance_matrix(&c_ord, n, 2, Metric::Euclidean).unwrap();
+    let diam_ord = dmat_ord.iter().copied().fold(0.0_f64, f64::max);
+    let mut k_mat: Vec<f64> = dmat_ord
+        .iter()
+        .map(|&d| {
+            let r = d / (0.18 * diam_ord);
+            (-r).exp() * (1.0 + r)
+        })
+        .collect();
+    for i in 0..n {
+        k_mat[i * n + i] += 1e-8;
+    }
+    let k_sqrt = factor_omega_spectral(&k_mat, n).unwrap().sym_sqrt;
+    let z_b: Vec<f64> = (0..n).map(|_| next_n(&mut rs)).collect();
+    let mut y_b = vec![0.0_f64; n];
+    linalg::multiply(&k_sqrt, &z_b, &mut y_b, n, n, 1, false);
+    let ch_txt = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../python/spatial_spur/data/chetty.csv"
+    ))
+    .unwrap();
+    let (mut c_ch, mut y_ch) = (Vec::new(), Vec::new());
+    for line in ch_txt.lines().skip(1) {
+        let cols: Vec<&str> = line.split(',').collect();
+        if let (Ok(lat), Ok(lon), Ok(am), Ok(_)) = (
+            cols[3].parse::<f64>(),
+            cols[4].parse::<f64>(),
+            cols[6].parse::<f64>(),
+            cols[12].parse::<f64>(),
+        ) {
+            c_ch.extend_from_slice(&[lon, lat]);
+            y_ch.push(am);
+        }
+    }
+    let ch_n = y_ch.len();
+    let cases: [(&str, &[f64], usize, Metric, &[f64]); 5] = [
+        ("ordinary_n80", &c_ord, n, Metric::Euclidean, &y_ord),
+        ("clustered_n80", &c_cl, n, Metric::Euclidean, &y_cl),
+        ("close_pair_n80", &c_cp, n, Metric::Euclidean, &y_cp),
+        (
+            "borderline_matern_exp_n80",
+            &c_ord,
+            n,
+            Metric::Euclidean,
+            &y_b,
+        ),
+        ("chetty_n709", &c_ch, ch_n, Metric::GreatCircleLonLat, &y_ch),
+    ];
+
+    for (name, coords, cn, metric, y) in cases {
+        let t0 = std::time::Instant::now();
+        let out060 = run_spur_halflife(&SpurHalfLifeRequest {
+            coords,
+            n: cn,
+            d: 2,
+            metric,
+            y,
+            draws: HalfLifeDraws::Seeded { seed, b },
+            q,
+            level: 0.95,
+            nthreads: None,
+        })
+        .unwrap();
+        let dt060 = t0.elapsed().as_secs_f64();
+        let c060: Vec<[f64; 2]> = out060
+            .component_details
+            .iter()
+            .map(|c| [c.t_lo, c.t_hi])
+            .collect();
+
+        let run_sched =
+            |t_init: Vec<f64>, rounds: usize| -> (Vec<[f64; 2]>, usize, f64, Vec<(f64, bool)>) {
+                let tw = std::time::Instant::now();
+                let mut prep = PreparedHalfLife::prepare(
+                    coords,
+                    cn,
+                    2,
+                    metric,
+                    y,
+                    HalfLifeDraws::Seeded { seed, b },
+                    q,
+                )
+                .unwrap();
+                let mut ts = t_init;
+                ts.sort_by(f64::total_cmp);
+                ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
+                let eval_ts = |p: &mut PreparedHalfLife<'_>, vals: &[f64]| -> Vec<f64> {
+                    let hs: Vec<f64> = vals
+                        .iter()
+                        .map(|&t| {
+                            if t >= 1.0 {
+                                f64::INFINITY
+                            } else {
+                                t / (1.0 - t)
+                            }
+                        })
+                        .collect();
+                    p.evaluate_h_batch(&hs)
+                        .unwrap()
+                        .into_iter()
+                        .map(|c| (c + 1) as f64 / (b + 1) as f64)
+                        .collect()
+                };
+                let p_init = eval_ts(&mut prep, &ts);
+                let init_pairs: Vec<(f64, bool)> = ts
+                    .iter()
+                    .copied()
+                    .zip(p_init.iter().map(|&p| p > alpha))
+                    .collect();
+                let mut pts: Vec<(f64, f64)> = ts.into_iter().zip(p_init).collect();
+                for _ in 0..rounds {
+                    let mids: Vec<f64> = pts
+                        .windows(2)
+                        .filter(|w| {
+                            ((w[0].1 > alpha) != (w[1].1 > alpha))
+                                || (w[0].1 - alpha).abs().min((w[1].1 - alpha).abs()) <= 0.03
+                        })
+                        .map(|w| 0.5 * (w[0].0 + w[1].0))
+                        .filter(|&m| !pts.iter().any(|x| (x.0 - m).abs() <= 1e-15))
+                        .collect();
+                    if mids.is_empty() {
+                        break;
+                    }
+                    let mp = eval_ts(&mut prep, &mids);
+                    pts.extend(mids.into_iter().zip(mp));
+                    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+                }
+                let mut tr: Vec<(f64, f64, bool)> = pts
+                    .windows(2)
+                    .filter(|w| (w[0].1 > alpha) != (w[1].1 > alpha))
+                    .map(|w| (w[0].0, w[1].0, w[0].1 > alpha))
+                    .collect();
+                for _ in 0..20 {
+                    if tr.is_empty() {
+                        break;
+                    }
+                    let mids: Vec<f64> = tr.iter().map(|&(lo, hi, _)| 0.5 * (lo + hi)).collect();
+                    let m_pvs = eval_ts(&mut prep, &mids);
+                    for ((lo, hi, la), (&m, pv)) in tr.iter_mut().zip(mids.iter().zip(m_pvs)) {
+                        if (pv > alpha) == *la {
+                            *lo = m;
+                        } else {
+                            *hi = m;
+                        }
+                    }
+                }
+                let mut comps = Vec::new();
+                let mut open = (pts[0].1 > alpha).then_some(0.0);
+                for &(lo, hi, la) in &tr {
+                    if la {
+                        comps.push([open.unwrap(), hi]);
+                        open = None;
+                    } else {
+                        open = Some(lo);
+                    }
+                }
+                if let Some(lo) = open {
+                    comps.push([lo, 1.0]);
+                }
+                (
+                    comps,
+                    prep.evaluations_performed(),
+                    tw.elapsed().as_secs_f64(),
+                    init_pairs,
+                )
+            };
+
+        let h_min = SpurGeometry::from_coords(coords, cn, 2, metric)
+            .unwrap()
+            .inner
+            .d_min_norm
+            / 32.0;
+        let h_max = 1e6_f64;
+        let n_den = ((24.0 * (h_max / h_min).log2()).ceil() as usize).max(1);
+        let mut t_den = vec![0.0, 1.0];
+        t_den.extend((0..=n_den).map(|k| {
+            let h = h_min * (h_max / h_min).powf(k as f64 / n_den as f64);
+            h / (1.0 + h)
+        }));
+        let (c_orac, ev_orac, dt_orac, orac_pts) = run_sched(t_den, 0);
+
+        let mut t_050: Vec<f64> = (0..=256).map(|k| k as f64 / 256.0).collect();
+        let (lo_hi, hi_lo) = ((h_min * 2.0).max(1.0 / 256.0), 256.0_f64);
+        t_050.extend((0..16).map(|k| {
+            let h = h_min * (lo_hi / h_min).powf(k as f64 / 15.0);
+            h / (1.0 + h)
+        }));
+        t_050.extend((0..16).map(|k| {
+            let h = hi_lo * (h_max / hi_lo).powf(k as f64 / 15.0);
+            h / (1.0 + h)
+        }));
+        let (c_050, ev_050, dt_050, _) = run_sched(t_050, 3);
+
+        let in_c =
+            |t: f64, cs: &[[f64; 2]]| cs.iter().any(|&[l, h]| t >= l - 1e-12 && t <= h + 1e-12);
+        let (omit6, gap6) = (
+            orac_pts
+                .iter()
+                .filter(|&&(t, a)| a && !in_c(t, &c060))
+                .count(),
+            orac_pts
+                .iter()
+                .filter(|&&(t, a)| !a && in_c(t, &c060))
+                .count(),
+        );
+        let (omit5, gap5) = (
+            orac_pts
+                .iter()
+                .filter(|&&(t, a)| a && !in_c(t, &c_050))
+                .count(),
+            orac_pts
+                .iter()
+                .filter(|&&(t, a)| !a && in_c(t, &c_050))
+                .count(),
+        );
+        println!("{name:26} 0.6.0=({:3}, {dt060:.2}s, omit={omit6}, gap={gap6}, comps={}) | 0.5.0=({ev_050:4}, {dt_050:.2}s, omit={omit5}, gap={gap5}, comps={}) | oracle=({ev_orac:4}, {dt_orac:.2}s, comps={})", out060.trace.len(), c060.len(), c_050.len(), c_orac.len());
+        assert!(c060.len() == c_orac.len() && omit6 == 0 && gap6 == 0);
+    }
+}

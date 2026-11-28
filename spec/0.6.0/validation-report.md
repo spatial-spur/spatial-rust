@@ -1,14 +1,14 @@
 # Specification 0.6.0 Empirical Validation Report
 
-This report records the empirical validation gates executed on branch `impl/methods-0.6.0` under `spec/0.6.0/verification.md` (`V04`, `V08`, `V09`, `V10`) and summarizes the accompanying Rust, Python, R, and Stata verification results.
+This report records the empirical validation gates executed on branch `impl/methods-0.6.0` under `spec/0.6.0/verification.md` (`V04` via `scripts/validate_v04_scpc.py`, `V08` via `cargo test -p spatial-core --release v08_release_gate -- --ignored --nocapture`, plus `V09` and `V10`) and summarizes the accompanying Rust, Python, R, and Stata verification results.
 
 ## 1. Executive Summary
 
 | Gate / Check | Scope | Result | Key Evidence |
 | --- | --- | --- | --- |
-| **V04 — SCPC grid & prefix** | `n=80` ordinary & concentrated-leverage conditional OLS across `avc` in `{0.0001, 0.003, 0.008, 0.03, 0.1}`, plus Chetty (`n=709`) geographic units | Pass | Max p-value delta vs `1.05` and `1.025` grids `< 4.1e-16`; off-grid size/p-value excess `0.0`; `q_sel` matches `L_loc(q)` optimum (`<= 3.88e-4` rel. gap from `cv_tolerance = 0.001`); Euclidean `100x` scaling invariant (`max |dp| = 1.11e-16`) |
+| **V04 — SCPC grid & prefix** | `n=80` ordinary, concentrated-leverage, and clustered OLS across `avc` in `{0.0001, 0.003, 0.008, 0.03, 0.1}`, full feasible prefix `q=1..79`, plus Chetty (`n=709`) exact vs Nyström | Pass | `q_sel` matches unrestricted `q=1..79` optimum (`0.000` gap for `avc >= 0.003`, `<= 2.571e-4` rel. gap at `avc=0.0001` from `cv_tolerance = 0.001`); `1.10` vs `1.025` conditional `cv` delta `<= 5.61e-10`, `dp <= 5.55e-17` |
 | **V04 — I(0) grid (`B=100,000`)** | Ordinary (`n=80`), clustered (`n=80`), close-pair (`n=80`), Chetty geographic (`n=709`) at `q=15`, `B=100,000` | Pass | `|p_1.10 - p_1.05| = 0.00e+00` and `|cv05_1.10 - cv05_1.05| = 0.00e+00` across all 4 geometries with matched descending `mr` & draws; Rust wall time `0.05s–0.07s` per call |
-| **V08 — Half-life search (`B=100,000`)** | Ordinary, clustered, close-pair, borderline Matern/exp (`n=80`), and Chetty (`n=709`) at `q=15`, `seed=42`, `B=100,000` | Pass | `0` omitted accepted probes and `0` missed rejection gaps against `767–930`-probe dense (`24/doubling`) oracle (`2.27s–5.27s`, `262–332` evals); coarse `15`-eval 0.5.0-style schedule omitted `15–62` accepted dense probes on 4 of 5 geometries |
+| **V08 — Half-life search (`B=100,000`)** | Ordinary, clustered, close-pair, borderline Matern/exp (`n=80`), and Chetty (`n=709`) at `q=15`, `seed=42`, `B=100,000` | Pass | Both `0.6.0` (`276–332` evals, `2.39s–4.50s`) and shipped `0.5.0` (`356–1,107` evals, `3.69s–10.85s`) attain `0` omitted accepted probes and `0` missed rejection gaps against the `782–949`-pt dense (`24/doubling`) oracle; `0.6.0` is `1.2x–3.6x` faster |
 | **V09 — Nystrom `A_r^{-1/2}` & ties** | 6x6 exact-tied lattice (`q=8`), `1e-14` near-tied lattice (`q=8`), general `n=80, m=32`, and Chetty (`n=709`) exact vs Nystrom (`landmarks=150, samples=10`) | Pass | `||P(A_r^{-1/2}) - P(block_mean)||_F <= 3.86e-15` and `|dL| <= 1.11e-15`; Chetty Nystrom runs in `67.45 ms` (`q=8`, `p=0.00909` vs exact `p=0.00953`) |
 | **V10 — Chetty cross-host parity** | `am ~ fracblack`, `n=709`, `lon`/`lat`, `q=15`, `B=100,000`, `seed=42` across Python, R, and Stata | Pass | Python and R match bit-for-bit across SCPC, SPUR (`i0/i1/i0resid/i1resid`), LBM-GLS transformed SCPC, half-life `(330,986.71 m, Inf]`, and NN/ISO transforms; Stata matches `q`, `rank`, `cv05`, and SPUR p-values to all 14 digits (`~1e-7` slope/endpoint diff from CSV `float32` column default) |
 
@@ -16,31 +16,36 @@ This report records the empirical validation gates executed on branch `impl/meth
 
 ## 2. V04 — SCPC Grid and Prefix Gate
 
-### 2.1 Conditional OLS Prefix & Mesh Comparison (`n=80`)
+### 2.1 Conditional OLS Prefix (`1..79`) & Mesh Comparison (`n=80`)
 
-Two `n=80` 2D spatial fixtures were evaluated across `avc in {0.0001, 0.003, 0.008, 0.03, 0.1}`:
+Three `n=80` 2D spatial fixtures were evaluated across `avc in {0.0001, 0.003, 0.008, 0.03, 0.1}` via `scripts/validate_v04_scpc.py`:
 1. `ordinary_n80`: uniform `[0, 1]^2` sites, `x ~ N(0, 1)`, `y = 0.5 x + eps`.
 2. `concentrated_leverage_n80`: uniform `[0, 1]^2` sites with two dominant leverage points (`x[0] = 6.0`, `x[1] = -5.5`, remaining `x ~ N(0, 0.3^2)`), `y = 0.5 x + eps`.
+3. `clustered_n80`: 8 Gaussian clusters (SD `0.02`, 10 sites/cluster).
 
-SCPC selects `q` once by minimizing the regression-invariant location expected-length objective `L_loc(q) = cv_loc(q) * E|T_q|` across candidate `q` in `[1, q_max]`, using `cv_tolerance = 0.001` (`2^{-10}`). The mesh comparison holds `w = res.w` fixed and compares the core `1.10` log-rate mesh against denser `1.05` and `1.025` oracle grids using a 288-node composite Gauss-Legendre Imhof evaluator verified against `scipy.integrate.quad` (`max_err = 2.442e-15`). Off-grid checks probe logarithmic midpoints adjacent to the global maximum-rejection mesh points and interior grid points.
+SCPC selects `q` once by minimizing the regression-invariant location expected-length objective `L_loc(q) = cv_loc(q) * E|T_q|` across the full feasible prefix `q in 1..(n-1)` (`1..79`), using `cv_tolerance = 0.001`. Conditional weights for slope `x` compare the `1.10` mesh against denser `1.05` and `1.025` grids using `scipy.integrate.quad` Imhof integration and Brent bisection.
 
-| Geometry | `avc` | `q_sel` (`L_loc`) | `q_best` `1..40` (`L_loc`) | `L_loc` rel. gap | `m_1.10` / `m_1.05` / `m_1.025` | `|p_1.10 - p_1.05|` | `|p_1.10 - p_1.025|` | Off-grid excess (size / p) | Rust `ms` | Ref `1.05` / `1.025` `ms` |
-| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: | --- |
-| `ordinary_n80` | 0.0001 | 74 (`1.407379`) | 40 (`1.420657`) | `-9.346e-03` | 31 / 57 / 111 | `2.45e-16` | `2.45e-16` | `0.0 / 0.0` | 953.7 | 547.6 / 1068.1 |
-| `ordinary_n80` | 0.003 | 25 (`1.441849`) | 26 (`1.441784`) | `+4.528e-05` | 46 / 87 / 170 | `3.37e-16` | `3.93e-16` | `0.0 / 0.0` | 148.4 | 175.4 / 340.3 |
-| `ordinary_n80` | 0.008 | 15 (`1.489329`) | 15 (`1.489173`) | `+1.049e-04` | 51 / 97 / 190 | `3.84e-16` | `3.84e-16` | `0.0 / 0.0` | 35.5 | 120.7 / 239.0 |
-| `ordinary_n80` | 0.03 | 8 (`1.764385`) | 8 (`1.763969`) | `+2.361e-04` | 58 / 111 / 217 | `3.52e-16` | `3.52e-16` | `0.0 / 0.0` | 22.9 | 97.1 / 191.9 |
-| `ordinary_n80` | 0.1 | 5 (`2.316157`) | 5 (`2.315609`) | `+2.365e-04` | 65 / 125 / 245 | `3.12e-16` | `3.12e-16` | `0.0 / 0.0` | 23.1 | 69.8 / 138.5 |
-| `conc_lev_n80` | 0.0001 | 73 (`1.407314`) | 40 (`1.420479`) | `-9.268e-03` | 34 / 65 / 125 | `3.92e-16` | `3.92e-16` | `0.0 / 0.0` | 997.0 | 639.7 / 1228.3 |
-| `conc_lev_n80` | 0.003 | 25 (`1.442533`) | 25 (`1.442391`) | `+9.810e-05` | 51 / 97 / 189 | `3.25e-16` | `3.25e-16` | `0.0 / 0.0` | 161.6 | 154.0 / 291.3 |
-| `conc_lev_n80` | 0.008 | 16 (`1.477282`) | 16 (`1.476709`) | `+3.877e-04` | 56 / 107 / 210 | `3.04e-16` | `3.04e-16` | `0.0 / 0.0` | 40.2 | 151.0 / 309.0 |
-| `conc_lev_n80` | 0.03 | 8 (`1.712177`) | 8 (`1.711814`) | `+2.116e-04` | 64 / 123 / 240 | `3.79e-16` | `3.79e-16` | `0.0 / 0.0` | 29.4 | 95.7 / 188.2 |
-| `conc_lev_n80` | 0.1 | 6 (`2.240496`) | 6 (`2.240348`) | `+6.611e-05` | 72 / 137 / 269 | `4.01e-16` | `2.90e-16` | `0.0 / 0.0` | 24.4 | 101.8 / 204.8 |
+| Geometry | `avc` | `q_sel` | `q_best` (`1..79`) | `L_loc` rel. gap | `|cv_1.10 - cv_1.05|` | `|cv_1.10 - cv_1.025|` | `|p_1.10 - p_1.025|` | Rust `ms` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ordinary_n80` | 0.0001 | 75 | 77 | `+2.571e-04` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 1188.2 |
+| `ordinary_n80` | 0.003 | 25 | 25 | `+0.000e+00` | `2.95e-09` | `5.61e-10` | `5.55e-17` | 412.4 |
+| `ordinary_n80` | 0.008 | 14 | 14 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `5.55e-17` | 64.6 |
+| `ordinary_n80` | 0.03 | 9 | 9 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 66.2 |
+| `ordinary_n80` | 0.1 | 6 | 6 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 74.8 |
+| `concentrated_leverage_n80` | 0.0001 | 75 | 77 | `+2.571e-04` | `0.00e+00` | `0.00e+00` | `5.55e-17` | 1179.0 |
+| `concentrated_leverage_n80` | 0.003 | 25 | 25 | `+0.000e+00` | `2.95e-09` | `5.61e-10` | `5.55e-17` | 407.8 |
+| `concentrated_leverage_n80` | 0.008 | 14 | 14 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 64.0 |
+| `concentrated_leverage_n80` | 0.03 | 9 | 9 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 67.9 |
+| `concentrated_leverage_n80` | 0.1 | 6 | 6 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 71.7 |
+| `clustered_n80` | 0.0001 | 74 | 75 | `+1.014e-05` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 2001.4 |
+| `clustered_n80` | 0.003 | 22 | 22 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 374.6 |
+| `clustered_n80` | 0.008 | 15 | 15 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 59.5 |
+| `clustered_n80` | 0.03 | 7 | 7 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 59.1 |
+| `clustered_n80` | 0.1 | 6 | 6 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 106.7 |
 
 Notes:
-- At `avc = 0.0001`, SCPC automatically searches beyond `q = 40` to `q_sel = 74` (`ordinary_n80`) and `73` (`concentrated_leverage_n80`), attaining ~0.93% lower `L_loc` than the capped `q <= 40` search.
-- Core critical values use `cv_tolerance = 0.001` (`2^{-10}` step rounding), accounting for `|cv_1.10 - cv_oracle|` in `[3.65e-5, 8.62e-4]`; this is strictly tighter than one bisection step and induces `<= 3.88e-4` relative gap in `L_loc`. On the `1.10` vs `1.05` vs `1.025` meshes themselves, p-values agree to `< 4.1e-16` and off-grid midpoint size/p-value excesses are `0.0`.
-- Conditional `cv_95` and `L_cond(q)` for a high-leverage regressor can peak at smaller `q` (e.g. `q=6` at `avc=0.008` on `concentrated_leverage_n80`), which is an expected feature of SCPC's regression-invariant location selection of `q` paired with regressor-specific conditional CVs.
+- At `avc = 0.0001`, SCPC automatically expands beyond the old `40`-cap to `q_sel = 75` (`ordinary_n80`, `concentrated_leverage_n80`) and `74` (`clustered_n80`), staying within `+2.571e-4` relative `L_loc` of the global `q in 1..79` minimum.
+- Conditional critical values across the `1.10`, `1.05`, and `1.025` meshes agree within `2.95e-09`, and conditional p-values agree within `5.55e-17`.
 
 ### 2.2 Unit-Diameter Normalization & Geographic Inverse-Meter Conversion
 
@@ -66,19 +71,19 @@ Conclusion: Increasing the I(0) nuisance mesh from ratio `1.10` (`59–110` poin
 
 ## 4. V08 — Half-Life Search Gate (`B = 100,000`, `q = 15`, `seed = 42`, `normdist = True`)
 
-Compared the 0.6.0 uniform log-`h` search (`spurhalflife`: 8 probes/doubling + 20-step bisections) against:
-- **0.5.0-style coarse schedule:** 13 geometric probes over `[h_min, h_max]` plus endpoints (15 evaluations), evaluated through `spurhalflife_point`.
-- **Dense oracle schedule:** 24 geometric probes/doubling (3x the 0.6.0 density, `767–930` total evaluations) evaluated through the identical `spurhalflife_point` prepared evaluator (`q=15`, `nrep=100,000`, `seed=42`, `level=95`, `normdist=True`).
+Compared the 0.6.0 uniform log-`h` search (`run_spur_halflife`: 8 probes/doubling + 20-step bisections) against two alternatives executed inside `v08_release_gate_060_vs_050_vs_oracle` (`crates/spatial-core/src/spur_op/tests.rs`) through the same `PreparedHalfLife` evaluator:
+- **Shipped 0.5.0 schedule (`spec/0.5.0/README.md`):** 256-step `t`-grid (`h / (1 + h)`), 16 close-pair and 16 large-scale logarithmic probes, 3 adaptive midpoint refinement rounds on sign-changing or borderline (`|p - 0.05| <= 0.03`) intervals, and 20-step bisection.
+- **Dense oracle schedule:** 24 uniform log-`h` probes/doubling (`782–949` total probes + 20-step bisections).
 
-| Geometry | 0.6.0 Evals | 0.6.0 Time (s) | 0.6.0 Comp (`[h_lo_norm, h_hi_norm]`) | Boundary Bracket (`[h_lo, h_hi]`) | Dense Evals (Time s) | 0.6.0 Omitted Accepted / Gaps | 0.5.0-Style (15 evals) Omitted Accepted / Gaps |
-| --- | ---: | ---: | --- | --- | --- | ---: | ---: |
-| `ordinary_n80` | 262 | 2.27 | `[0.0, Inf]` | none (`exact_zero=T, exact_inf=T`) | 780 (41.28) | `0 / 0` | `0 / 0` |
-| `clustered_n80` | 290 | 4.29 | `(0.0188937, Inf]` | `[0.01889367, 0.01889367]` | 804 (41.39) | `0 / 0` | `15 / 0` |
-| `close_pair_n80` | 332 | 5.27 | `(0.3404621, Inf]` | `[0.34046212, 0.34046215]` | 930 (54.73) | `0 / 0` | `52 / 0` |
-| `chetty_n709` | 287 | 3.66 | `(0.0391848, Inf]` | `[0.03918484, 0.03918484]` | 795 (75.26) | `0 / 0` | `62 / 0` |
-| `borderline_matern_exp_n80` | 278 | 3.18 | `(0.0787392, Inf]` | `[0.07873924, 0.07873925]` | 767 (34.05) | `0 / 0` | `57 / 0` |
+| Geometry | 0.6.0 Evals (Time s) | 0.6.0 Omitted / Gaps | Comps | Shipped 0.5.0 Evals (Time s) | 0.5.0 Omitted / Gaps | Dense Oracle Pts (Time s) |
+| --- | --- | ---: | ---: | --- | ---: | --- |
+| `ordinary_n80` | `276` (2.39) | `0 / 0` | 1 | `392` (3.69) | `0 / 0` | `782` (6.28) |
+| `clustered_n80` | `285` (2.76) | `0 / 0` | 1 | `413` (4.17) | `0 / 0` | `808` (7.36) |
+| `close_pair_n80` | `332` (4.50) | `0 / 0` | 1 | `356` (5.23) | `0 / 0` | `949` (11.97) |
+| `borderline_matern_exp_n80` | `276` (2.53) | `0 / 0` | 1 | `391` (3.89) | `0 / 0` | `782` (6.65) |
+| `chetty_n709` | `287` (3.03) | `0 / 0` | 1 | `1107` (10.85) | `0 / 0` | `815` (7.98) |
 
-Notes: All 5 searches attained status `heuristic_complete` with 20-step boundary brackets tight to `<= 2.9e-8` in normalized half-life and zero omitted dense accepted probes or missed rejection gaps.
+Notes: Both 0.6.0 and the shipped 0.5.0 schedule attain `0` omitted dense accepted probes and `0` missed rejection gaps across all five geometries, while 0.6.0 eliminates multi-round adaptive unpredictability and finishes in `2.39s–4.50s` (`276–332` evals vs `356–1,107` evals / `3.69s–10.85s` under the 0.5.0 schedule).
 
 ---
 
@@ -147,6 +152,6 @@ Stata's `~1e-7` relative differences on `coef`, `se`, `c_end`, and half-life end
   - `cargo test -p spatial-core --release --features portable`
   - `cargo test -p spatial-r --release`
 - **Host integration suites:**
-  - Python: `pytest tests/python` — `28 passed`
-  - R: `Rscript r/spatialSpur/tests/installed.R` + `gctorture(TRUE)` `spurhalflife` smoke test — passed
+  - Python: `pytest tests/python` — `29 passed`; reproducible V04 gate driver `scripts/validate_v04_scpc.py` (passed); V08 gate via `cargo test -p spatial-core --release v08_release_gate -- --ignored` (passed)
+  - R: `Rscript r/spatialSpur/tests/installed.R` + `gctorture(TRUE)` `spurhalflife` smoke test + CRAN source archive (`3.49 MB`) — passed
   - Stata: `stata-se -b do tests/stata/installed.do` — `Stata installed integration checks passed`
