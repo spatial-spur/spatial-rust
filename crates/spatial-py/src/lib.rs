@@ -760,6 +760,7 @@ fn build_spur_i1_dict<'py>(py: Python<'py>, out: SpurI1Output) -> PyResult<Bound
 fn build_spur_halflife_dict<'py>(
     py: Python<'py>,
     out: SpurHalfLifeOutput,
+    normdist: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let comp_list = PyList::empty_bound(py);
     for c in &out.component_details {
@@ -790,13 +791,19 @@ fn build_spur_halflife_dict<'py>(
             "left_accepted" => br.left_accepted, "bisection_steps" => br.bisection_steps,
         )?)?;
     }
+    let components = out.component_bounds(normdist);
+    let (ci_lower, ci_upper) = components.first().map_or((f64::NAN, f64::NAN), |c| {
+        (c[0], components.last().unwrap()[1])
+    });
+    let (hl_grid, pv_mat) = out.initial_grid(normdist);
+    let (exact_inf, advisories) = out.resolved_inf(normdist);
     py_dict!(py;
-        "ci_lower" => out.ci_lower,
-        "ci_upper" => out.ci_upper,
+        "ci_lower" => ci_lower,
+        "ci_upper" => ci_upper,
         "max_dist" => out.max_dist,
-        "pv_mat" => vec_to_pyarray1(py, out.pv_mat),
-        "hl_grid_ho" => vec_to_pyarray1(py, out.hl_grid_ho),
-        "components" => out.components,
+        "pv_mat" => vec_to_pyarray1(py, pv_mat),
+        "hl_grid_ho" => vec_to_pyarray1(py, hl_grid),
+        "components" => components,
         "all_directions" => out.all_directions,
         "tied" => out.tied,
         "status" => out.status.as_str(),
@@ -807,14 +814,14 @@ fn build_spur_halflife_dict<'py>(
         "basis_metadata" => basis_metadata_dict(py, &out.basis_metadata)?,
         "draw_provenance" => draw_provenance_dict(py, &out.draw_provenance)?,
         "exact_zero" => endpoint_state_dict(py, &out.exact_zero)?,
-        "exact_inf" => endpoint_state_dict(py, &out.exact_inf)?,
-        "exact_inf_accepted" => out.exact_inf.accepted,
-        "upper_bound_is_inf" => out.exact_inf.bound_is_extreme,
+        "exact_inf" => endpoint_state_dict(py, &exact_inf)?,
+        "exact_inf_accepted" => exact_inf.accepted,
+        "upper_bound_is_inf" => exact_inf.bound_is_extreme,
         "component_details" => comp_list,
         "trace" => trace_list,
         "brackets" => bracket_list,
-        "advisory_flags" => out.advisory_flags.0,
-        "advisories" => out.advisory_flags.labels(),
+        "advisory_flags" => advisories.0,
+        "advisories" => advisories.labels(),
     )
 }
 
@@ -1201,7 +1208,7 @@ fn parse_hl_inputs<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, y, q, nrep = None, seed = None, draws = None, level = 0.95, latlong = false, nthreads = None))]
+#[pyo3(signature = (coords, y, q, nrep = None, seed = None, draws = None, level = 0.95, normdist = true, latlong = false, nthreads = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_spur_halflife<'py>(
     py: Python<'py>,
@@ -1212,6 +1219,7 @@ fn run_spur_halflife<'py>(
     #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
     draws: Option<Bound<'py, PyAny>>,
     #[pyo3(from_py_with = "extract_f64")] level: f64,
+    normdist: bool,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1231,7 +1239,7 @@ fn run_spur_halflife<'py>(
         })
     })?
     .map_err(map_core_err)?;
-    build_spur_halflife_dict(py, output)
+    build_spur_halflife_dict(py, output, normdist)
 }
 
 #[pyfunction]

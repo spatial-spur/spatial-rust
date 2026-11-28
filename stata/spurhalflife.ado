@@ -70,22 +70,10 @@ program spurhalflife, rclass sortpreserve
     matrix `components' = J(65,4,.)
     matrix `ep_info' = J(1,9,.)
     _spatial_spur invoke, vars("`coords' `varlist'") sample(`touse') ///
-        command(`"spur_halflife `d' `ll' `q' `nrep' `seed_arg' `level' "`nthreads'" "`use_file'" `lower' `upper' `diameter' `info' `components' `count' `ep_info'"')
+        command(`"spur_halflife `d' `ll' `q' `nrep' `seed_arg' `level' "`nthreads'" "`use_file'" `lower' `upper' `diameter' `info' `components' `count' `ep_info' `normal'"')
     local native_hl_status "`r(hl_status)'"
     local units = cond(`"`r(dist_units)'"' != "", `"`r(dist_units)'"', cond(`ll', "meters", "input_units"))
     local count_value = scalar(`count')
-    if !`normal' {
-        scalar `lower' = scalar(`lower') * scalar(`diameter')
-        scalar `upper' = scalar(`upper') * scalar(`diameter')
-        if `count_value' > 0 {
-            forvalues i = 1/`count_value' {
-                matrix `components'[`i', 1] = `components'[`i', 1] * scalar(`diameter')
-                if !missing(`components'[`i', 2]) {
-                    matrix `components'[`i', 2] = `components'[`i', 2] * scalar(`diameter')
-                }
-            }
-        }
-    }
     local display_units = cond(`normal', "sample diameters", "`units'")
     di as text "`level'% spatial half-life detected numerical confidence set (`display_units'; status=`native_hl_status')"
     if `count_value' > 0 {

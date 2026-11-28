@@ -700,8 +700,10 @@ fn v06_v07_permutation_invariance_outlier_i1_and_rational_boundaries() {
         run_spur_halflife(&hl_req(&coords_a, n, 2, &y_a, hl_draws, q, 0.90, Some(1))).unwrap();
     let hl_b =
         run_spur_halflife(&hl_req(&coords_b, n, 2, &y_b, hl_draws, q, 0.90, Some(1))).unwrap();
-    assert_eq!(hl_a.components.len(), hl_b.components.len());
-    for (ca, cb) in hl_a.components.iter().zip(&hl_b.components) {
+    let comps_a = hl_a.component_bounds(true);
+    let comps_b = hl_b.component_bounds(true);
+    assert_eq!(comps_a.len(), comps_b.len());
+    for (ca, cb) in comps_a.iter().zip(&comps_b) {
         assert!((ca[0] - cb[0]).abs() <= 1e-11 * ca[0].max(1.0));
         if ca[1].is_infinite() {
             assert!(cb[1].is_infinite());
@@ -1114,7 +1116,10 @@ fn v11_thread_count_invariance_across_scpc_spur_and_halflife() {
     let hl_draws = HalfLifeDraws::Seeded { seed: 9, b: 99 };
     let hl_1 = run_spur_halflife(&hl_req(&coords, n, 1, &y, hl_draws, 5, 0.95, Some(1))).unwrap();
     let hl_4 = run_spur_halflife(&hl_req(&coords, n, 1, &y, hl_draws, 5, 0.95, Some(4))).unwrap();
-    assert_eq!(hl_1.components.len(), hl_4.components.len());
+    assert_eq!(
+        hl_1.component_bounds(true).len(),
+        hl_4.component_bounds(true).len()
+    );
     assert_eq!(hl_1.trace.len(), hl_4.trace.len());
 }
 
@@ -1151,7 +1156,7 @@ fn v11_release_benchmark_100k_halflife() {
         "V11 release B=100,000 q=15 half-life elapsed={:.3}s trace={} components={:?}",
         t0.elapsed().as_secs_f64(),
         out.trace.len(),
-        out.components
+        out.component_bounds(true)
     );
 }
 

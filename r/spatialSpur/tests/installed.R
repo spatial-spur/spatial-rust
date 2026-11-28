@@ -270,6 +270,29 @@ tuned_25 <- withCallingHandlers(
 )
 stopifnot(any(grepl("unattainable", w_out)),
           is.numeric(tuned_25$best_tuning_power),
-          is.finite(tuned_25$best_tuning_power))
+          is.finite(tuned_25$best_tuning_power),
+          is.matrix(tuned_25$tuning_evaluations),
+          nrow(tuned_25$tuning_evaluations) >= 2L,
+          length(tuned_25$worst_mesh_index) == 1L)
+
+u_ov <- seq(0, 1, length.out = 48L)
+d_ov <- data.frame(s = (u_ov * 2 - 1) * 0.85e308, y = sin(u_ov * 12))
+hl_ov_norm <- spurhalflife("y", d_ov, coords_euclidean = "s", q = 8L, nrep = 4999L, level = 85,
+                           seed = 42L, normdist = TRUE, nthreads = 1L)
+hl_ov_phys <- withCallingHandlers(
+  spurhalflife("y", d_ov, coords_euclidean = "s", q = 8L, nrep = 4999L, level = 85, seed = 42L,
+               normdist = FALSE, nthreads = 1L),
+  warning = function(w) invokeRestart("muffleWarning")
+)
+stopifnot(
+  is.finite(hl_ov_norm$hl_ci_upper),
+  !hl_ov_norm$upper_bound_is_inf,
+  is.infinite(hl_ov_phys$hl_ci_upper),
+  isTRUE(hl_ov_phys$upper_bound_is_inf),
+  !isTRUE(hl_ov_phys$exact_inf$accepted),
+  "endpoint_resolution_limit" %in% hl_ov_phys$advisories,
+  length(hl_ov_phys$trace$t) >= 20L,
+  length(hl_ov_phys$brackets) >= 1L
+)
 
 cat("R installed integration checks passed\n")

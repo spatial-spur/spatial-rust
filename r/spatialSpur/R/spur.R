@@ -237,15 +237,10 @@ spurhalflife <- function(formula, data, lon = NULL, lat = NULL, coords_euclidean
   sim <- .draw_blocks(q, nrep, NULL, seed, draws, NULL, FALSE, execution$rng_id)
   out <- .handle_native_result(.Call(wrap__rust_run_spur_halflife,
     coords, geographic, y, as.integer(q), sim$nrep, sim$seed, sim$draws,
-    level / 100, execution$nthreads_requested))
+    level / 100, normdist, execution$nthreads_requested))
   .warn_spur_inference(q, sim$simulation$inference_draws, level = level,
                        all_directions = out$all_directions, advisories = out$advisories)
-  divisor <- if (normdist) 1 else out$max_dist
-  out$components <- out$components * divisor
   colnames(out$components) <- c("lower", "upper")
-  out$hl_ci_lower <- out$hl_ci_lower * divisor
-  out$hl_ci_upper <- out$hl_ci_upper * divisor
-  out$hl_grid_ho <- out$hl_grid_ho * divisor
   out$level <- level
   out$normdist <- normdist
   out$normalization <- "sample diameter"

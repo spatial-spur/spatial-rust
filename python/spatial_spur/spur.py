@@ -616,6 +616,7 @@ def spurhalflife(
         seed=sim.seed,
         draws=d_inf,
         level=level / 100,
+        normdist=normdist,
         latlong=geographic,
         nthreads=execution["nthreads_requested"],
     )
@@ -628,17 +629,16 @@ def spurhalflife(
         advisories=out["advisories"],
     )
     diameter = out["max_dist"]
-    factor = 1.0 if normdist else diameter
     return HalfLifeResult(
-        out["ci_lower"] * factor,
-        out["ci_upper"] * factor,
+        out["ci_lower"],
+        out["ci_upper"],
         diameter,
         level,
         normdist,
         out["distance_units"],
         out["pv_mat"],
-        out["hl_grid_ho"] * factor,
-        np.asarray(out["components"], dtype=float).reshape(-1, 2) * factor,
+        out["hl_grid_ho"],
+        np.asarray(out["components"], dtype=float).reshape(-1, 2),
         out["tied"],
         out["all_directions"],
         sim,
@@ -653,7 +653,7 @@ def spurhalflife(
         exact_inf=dict(out["exact_inf"]),
         exact_inf_accepted=bool(out["exact_inf_accepted"]),
         upper_bound_is_inf=bool(out["upper_bound_is_inf"]),
-        component_details=_scale_component_details(out["component_details"], factor),
+        component_details=_scale_component_details(out["component_details"], 1.0),
         trace=tuple(dict(item) for item in out["trace"]),
         brackets=tuple(dict(item) for item in out["brackets"]),
         advisory_flags=int(out["advisory_flags"]),

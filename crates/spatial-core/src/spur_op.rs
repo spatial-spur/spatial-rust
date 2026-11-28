@@ -1178,18 +1178,7 @@ fn base_advisories(meta: &BasisMetadata) -> AdvisoryFlags {
     flags
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_spur_i0_from_basis(
-    geom: &SpurGeometry<'_>,
-    meta: BasisMetadata,
-    tied: bool,
-    mr: &[f64],
-    om_bm: &[f64],
-    p_mat: &[f64],
-    n_y: usize,
-    draws: &PreparedDraws,
-) -> Result<SpurI0Output, CoreError> {
-    let q = meta.q_effective;
+fn prepare_i0_cal(geom: &SpurGeometry<'_>) -> Result<(DecayMesh, f64, f64, bool), CoreError> {
     let floor = geom.inner.colocation_fraction;
     if floor > RHO_I0_MAX {
         return Err(
@@ -1199,22 +1188,42 @@ fn run_spur_i0_from_basis(
             )),
         );
     }
-
-    // Build I(0) nuisance mesh (`f == 0.03` exact-limit-only, `f < 0.03` unified `1.10` mesh).
     let mesh = if floor == RHO_I0_MAX {
         DecayMesh::exact_limit_only(&geom.inner, RHO_I0_MAX)
     } else {
         DecayMesh::build(&geom.inner, RHO_I0_MAX, true)?
     };
-    let mut advisories = base_advisories(&meta);
-
-    // Reference correlation rho* = 0.001 (fallback to exact K(infinity) if f >= 0.001).
     let (c_star_norm, c_star_phys, ref_is_inf) = if floor < RHO_I0_REF {
         let cal_star = crate::calibration::calibrate_geometry(&geom.inner, RHO_I0_REF)?;
         (cal_star.c_norm, cal_star.c_phys, false)
     } else {
         (f64::INFINITY, f64::INFINITY, true)
     };
+    Ok((mesh, c_star_norm, c_star_phys, ref_is_inf))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_spur_i0_from_basis(
+    geom: &SpurGeometry<'_>,
+    i0_cal: Option<&(DecayMesh, f64, f64, bool)>,
+    meta: BasisMetadata,
+    tied: bool,
+    mr: &[f64],
+    om_bm: &[f64],
+    p_mat: &[f64],
+    n_y: usize,
+    draws: &PreparedDraws,
+) -> Result<SpurI0Output, CoreError> {
+    let q = meta.q_effective;
+    let owned_cal;
+    let (mesh, c_star_norm, c_star_phys, ref_is_inf) = match i0_cal {
+        Some((m, cn, cp, ri)) => (m, *cn, *cp, *ri),
+        None => {
+            owned_cal = prepare_i0_cal(geom)?;
+            (&owned_cal.0, owned_cal.1, owned_cal.2, owned_cal.3)
+        }
+    };
+    let mut advisories = base_advisories(&meta);
     let om_star = geom.projected_omega_from_mr(c_star_norm, mr, q)?;
     let ho_f = factor_omega_spectral(&om_star, q)?;
     let bm_f = factor_omega_spectral(om_bm, q)?;
@@ -1364,10 +1373,10 @@ fn run_spur_i0_from_basis(
         all_directions: meta.all_positive_directions_used.unwrap_or(false),
         pvalue_mat,
         cvalue_mat,
-        rho_grid: mesh.achieved_avc,
+        rho_grid: mesh.achieved_avc.clone(),
         tied,
-        mesh_rates_norm: mesh.rates_norm,
-        mesh_rates_phys: mesh.rates_phys,
+        mesh_rates_norm: mesh.rates_norm.clone(),
+        mesh_rates_phys: mesh.rates_phys.clone(),
         mesh_is_exact_limit: mesh_is_exact,
         mesh_exceedances,
         max_exceedance_count,
@@ -1385,7 +1394,7 @@ fn run_spur_i0_from_basis(
         tuning_evaluations: tune_evals,
         basis_metadata: meta,
         draw_provenance: draws.provenance,
-        mesh_summary: mesh.summary,
+        mesh_summary: mesh.summary.clone(),
         advisory_flags: advisories,
     })
 }
@@ -1532,17 +1541,26 @@ fn run_spur_i1_from_basis(
     })
 }
 
+fn lbm_mr_and_omega(
+    geom: &SpurGeometry<'_>,
+    basis_r: &[f64],
+    q: usize,
+) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
+    let mut mr = basis_r.to_vec();
+    center_columns(&mut mr, geom.n, q);
+    let om_bm = geom
+        .projected_kernels(&[Kernel::Brownian], &mr, q)?
+        .remove(0);
+    Ok((mr, om_bm))
+}
+
 fn prepare_lbm_basis(
     sigdm_bm: &[f64],
     geom: &SpurGeometry<'_>,
     q: usize,
 ) -> Result<PreparedLbmBasis, CoreError> {
     let (basis_r, meta, tied) = select_leading_basis(sigdm_bm, geom, q)?;
-    let mut mr = basis_r.clone();
-    center_columns(&mut mr, geom.n, q);
-    let om_bm = geom
-        .projected_kernels(&[Kernel::Brownian], &mr, q)?
-        .remove(0);
+    let (mr, om_bm) = lbm_mr_and_omega(geom, &basis_r, q)?;
     Ok(PreparedLbmBasis {
         basis_r,
         meta,
@@ -1687,7 +1705,9 @@ fn run_spur_resid<T: Send>(
 }
 
 pub fn run_spur_i0(req: &SpurRequest<'_>) -> Result<SpurI0Output, CoreError> {
-    run_spur_level(req, run_spur_i0_from_basis)
+    run_spur_level(req, |g, m, t, mr, om, p, ny, d| {
+        run_spur_i0_from_basis(g, None, m, t, mr, om, p, ny, d)
+    })
 }
 
 pub fn run_spur_i1(req: &SpurRequest<'_>) -> Result<SpurI1Output, CoreError> {
@@ -1695,7 +1715,9 @@ pub fn run_spur_i1(req: &SpurRequest<'_>) -> Result<SpurI1Output, CoreError> {
 }
 
 pub fn run_spur_i0_resid(req: &SpurRequest<'_>) -> Result<SpurI0Output, CoreError> {
-    run_spur_resid(req, run_spur_i0_from_basis)
+    run_spur_resid(req, |g, m, t, mr, om, p, ny, d| {
+        run_spur_i0_from_basis(g, None, m, t, mr, om, p, ny, d)
+    })
 }
 
 pub fn run_spur_i1_resid(req: &SpurRequest<'_>) -> Result<SpurI1Output, CoreError> {
@@ -1722,12 +1744,16 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
         let design = prepare_resid_design(req.x_in, req.n, req.k_x, req.q)?;
         let geom = SpurGeometry::from_coords(req.coords, req.n, req.d, req.metric)?;
         let mut sigdm_lbm = geom.sigma_lbm_dm()?;
-        // Reuse the single `sigdm_lbm` matrix for both the standalone-identical LBM basis
-        // (`select_leading_basis`, matching `run_spur_i0`/`run_spur_i1` bit-for-bit on supplied draws)
-        // and the full eigendecomposition needed for the LBM-GLS transform.
-        let lbm = prepare_lbm_basis(&sigdm_lbm, &geom, req.q)?;
+        // Solve the Brownian eigensystem once for both LBM inference and LBM-GLS whitening.
         let decomposition = basis::dense_eigenpairs(&mut sigdm_lbm, req.n, req.n)?;
         drop(sigdm_lbm);
+        let (basis_r, meta, tied) = select_leading_subspace(
+            &decomposition.values[..req.q],
+            &decomposition.vectors[..req.q * req.n],
+            decomposition.values.get(req.q).copied(),
+            &geom,
+        )?;
+        let (mr, om_bm) = lbm_mr_and_omega(&geom, &basis_r, req.q)?;
         let (transformed_vars, whitening_rank) = apply_lbmgls_eigen_with_rank(
             &decomposition,
             req.n,
@@ -1736,19 +1762,27 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
         )?;
         drop(decomposition);
 
-        let p_lbm = prepare_y_projections(req.y, req.n, 1, &lbm.basis_r, req.q)?;
+        let i0_cal = prepare_i0_cal(&geom)?;
+        let p_lbm = prepare_y_projections(req.y, req.n, 1, &basis_r, req.q)?;
         let i0 = run_spur_i0_from_basis(
-            &geom, lbm.meta, lbm.tied, &lbm.mr, &lbm.om_bm, &p_lbm, 1, &draws,
+            &geom,
+            Some(&i0_cal),
+            meta,
+            tied,
+            &mr,
+            &om_bm,
+            &p_lbm,
+            1,
+            &draws,
         )?;
-        let i1 = run_spur_i1_from_basis(
-            &geom, lbm.meta, lbm.tied, &lbm.mr, &lbm.om_bm, &p_lbm, 1, &draws,
-        )?;
+        let i1 = run_spur_i1_from_basis(&geom, meta, tied, &mr, &om_bm, &p_lbm, 1, &draws)?;
 
         let resid = prepare_resid_basis(&geom, design, req.q)?;
         let p_res =
             prepare_residual_y_projections(req.y, req.n, 1, &resid.basis_r, &resid.design, req.q)?;
         let i0resid = run_spur_i0_from_basis(
             &geom,
+            Some(&i0_cal),
             resid.meta,
             resid.tied,
             &resid.mr,

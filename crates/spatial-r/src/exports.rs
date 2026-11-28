@@ -392,15 +392,21 @@ unsafe fn build_r_hl_bracket(br: &HalfLifeBracket) -> Result<SEXP, String> {
     b.finish()
 }
 
-unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput) -> Result<SEXP, String> {
+unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput, normdist: bool) -> Result<SEXP, String> {
     let mut b = RListBuilder::new();
-    let n_components = out.components.len();
-    let bounds: Vec<f64> = out.components.into_iter().flatten().collect();
-    b.real("hl_ci_lower", out.ci_lower);
-    b.real("hl_ci_upper", out.ci_upper);
+    let comp_bounds = out.component_bounds(normdist);
+    let (ci_lower, ci_upper) = comp_bounds.first().map_or((f64::NAN, f64::NAN), |c| {
+        (c[0], comp_bounds.last().unwrap()[1])
+    });
+    let n_components = comp_bounds.len();
+    let bounds: Vec<f64> = comp_bounds.into_iter().flatten().collect();
+    let (hl_grid, pv_mat) = out.initial_grid(normdist);
+    let (exact_inf, advisories) = out.resolved_inf(normdist);
+    b.real("hl_ci_lower", ci_lower);
+    b.real("hl_ci_upper", ci_upper);
     b.real("max_dist", out.max_dist);
-    b.real_vec("pv_mat", &out.pv_mat)?;
-    b.real_vec("hl_grid_ho", &out.hl_grid_ho)?;
+    b.real_vec("pv_mat", &pv_mat)?;
+    b.real_vec("hl_grid_ho", &hl_grid)?;
     b.real_mat("components", &bounds, n_components, 2)?;
     b.bool("tied", out.tied);
     b.bool("all_directions", out.all_directions);
@@ -418,9 +424,9 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput) -> Result<SEXP, String> 
         build_r_draw_provenance(&out.draw_provenance)?,
     );
     b.push("exact_zero", build_r_endpoint_state(&out.exact_zero)?);
-    b.push("exact_inf", build_r_endpoint_state(&out.exact_inf)?);
-    b.bool("exact_inf_accepted", out.exact_inf.accepted);
-    b.bool("upper_bound_is_inf", out.exact_inf.bound_is_extreme);
+    b.push("exact_inf", build_r_endpoint_state(&exact_inf)?);
+    b.bool("exact_inf_accepted", exact_inf.accepted);
+    b.bool("upper_bound_is_inf", exact_inf.bound_is_extreme);
 
     let comp_items: Vec<SEXP> = out
         .component_details
@@ -470,8 +476,8 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput) -> Result<SEXP, String> 
         .map(|br| Ok(b.guard.protect(build_r_hl_bracket(br)?)))
         .collect::<Result<_, String>>()?;
     b.push("brackets", make_unnamed_list(&br_items)?);
-    b.real("advisory_flags", f64::from(out.advisory_flags.0));
-    b.str_vec("advisories", &out.advisory_flags.labels())?;
+    b.real("advisory_flags", f64::from(advisories.0));
+    b.str_vec("advisories", &advisories.labels())?;
     b.finish()
 }
 
@@ -918,11 +924,13 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife(
     seed: SEXP,
     draws: SEXP,
     level: SEXP,
+    normdist: SEXP,
     nthreads: SEXP,
 ) -> SEXP {
     wrap_call(|| {
         let (coords_rm, n, d, metric, y_vec, q_usize, r_draws, level, nthreads_usize) =
             parse_r_hl_common(coords, latlong, y, q, nrep, seed, draws, level, nthreads)?;
+        let normdist = as_bool(normdist, "normdist")?;
         let out = run_spur_halflife(&SpurHalfLifeRequest {
             coords: &coords_rm,
             n,
@@ -934,7 +942,7 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife(
             level,
             nthreads: nthreads_usize,
         })?;
-        Ok(build_r_spur_hl_list(out)?)
+        Ok(build_r_spur_hl_list(out, normdist)?)
     })
 }
 

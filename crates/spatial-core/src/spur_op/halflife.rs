@@ -156,12 +156,7 @@ pub struct SpurHalfLifePointOutput {
 
 #[derive(Clone, Debug)]
 pub struct SpurHalfLifeOutput {
-    pub ci_lower: f64,
-    pub ci_upper: f64,
-    pub components: Vec<[f64; 2]>,
     pub max_dist: f64,
-    pub pv_mat: Vec<f64>,
-    pub hl_grid_ho: Vec<f64>,
     pub tied: bool,
     pub all_directions: bool,
     // ---- 0.6.0 canonical confidence-set & audit metadata ----
@@ -178,6 +173,44 @@ pub struct SpurHalfLifeOutput {
     pub trace: Vec<HalfLifeTraceEntry>,
     pub brackets: Vec<HalfLifeBracket>,
     pub advisory_flags: AdvisoryFlags,
+}
+
+impl SpurHalfLifeOutput {
+    pub fn component_bounds(&self, normdist: bool) -> Vec<[f64; 2]> {
+        self.component_details
+            .iter()
+            .map(|c| {
+                if normdist {
+                    [c.h_lo_norm, c.h_hi_norm]
+                } else {
+                    [c.h_lo_phys, c.h_hi_phys]
+                }
+            })
+            .collect()
+    }
+
+    pub fn initial_grid(&self, normdist: bool) -> (Vec<f64>, Vec<f64>) {
+        self.trace
+            .iter()
+            .filter(|e| e.stage != HalfLifeTraceStage::Bisection)
+            .map(|e| {
+                (
+                    if normdist { e.h_norm } else { e.h_phys },
+                    e.pvalue.unwrap_or(f64::NAN),
+                )
+            })
+            .unzip()
+    }
+
+    pub fn resolved_inf(&self, normdist: bool) -> (HalfLifeEndpointState, AdvisoryFlags) {
+        let mut ep = self.exact_inf;
+        ep.bound_is_extreme |= !normdist && self.exact_inf.inf_from_overflow;
+        let mut flags = self.advisory_flags;
+        if ep.bound_is_extreme && !ep.accepted {
+            flags.insert(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT);
+        }
+        (ep, flags)
+    }
 }
 
 #[inline(always)]
@@ -627,12 +660,7 @@ fn bypass_halflife_output(
         true,
     );
     SpurHalfLifeOutput {
-        ci_lower: 0.0,
-        ci_upper: f64::INFINITY,
-        components: vec![[0.0, f64::INFINITY]],
         max_dist: diameter,
-        pv_mat: Vec::new(),
-        hl_grid_ho: Vec::new(),
         tied,
         all_directions: basis_metadata.all_positive_directions_used.unwrap_or(false),
         status,
@@ -671,6 +699,7 @@ pub struct PreparedHalfLife<'a> {
     max_tile: usize,
     packed: bool,
     uninformative_within_profile: bool,
+    factor_cache: BTreeMap<u64, SpectralFactor>,
     point_cache: BTreeMap<u64, usize>,
     evaluations_performed: usize,
 }
@@ -799,9 +828,35 @@ fn validate_halflife_eligibility<'a>(
     })
 }
 
+fn factor_omegas(oms: &[Vec<f64>], q: usize) -> Result<Vec<SpectralFactor>, CoreError> {
+    if is_serial() {
+        oms.iter().map(|om| factor_omega_spectral(om, q)).collect()
+    } else {
+        oms.par_iter()
+            .map(|om| factor_omega_spectral(om, q))
+            .collect()
+    }
+}
+
+fn dedup_missing<V>(hs: &[f64], map: &BTreeMap<u64, V>) -> Vec<f64> {
+    let mut missing = Vec::new();
+    for &h in hs {
+        let bits = canonical_h_bits(h);
+        if !map.contains_key(&bits) && !missing.iter().any(|&x| canonical_h_bits(x) == bits) {
+            missing.push(h);
+        }
+    }
+    missing
+}
+
 impl<'a> PreparedHalfLife<'a> {
     pub fn evaluations_performed(&self) -> usize {
         self.evaluations_performed
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_factor_count(&self) -> usize {
+        self.factor_cache.len()
     }
 
     pub fn prepare(
@@ -849,17 +904,38 @@ impl<'a> PreparedHalfLife<'a> {
             .map(|om| factor_omega_spectral(om, q))
             .collect::<Result<_, _>>()?;
 
-        let probe_h = [geom.inner.d_min_norm / 32.0, 1.0, 1e6];
-        let informative = shape_frob_distance(&om_zero_f.shape, &om_inf_f.shape) > SHAPE_FROB_TOL
+        let mut factor_cache = BTreeMap::new();
+        let cheap_informative = shape_frob_distance(&om_zero_f.shape, &om_inf_f.shape)
+            > SHAPE_FROB_TOL
             || ha_factors
                 .iter()
-                .any(|ha| shape_frob_distance(&om_zero_f.shape, &ha.shape) > SHAPE_FROB_TOL)
-            || half_life_covariances_from_h(&geom, &mr, q, &probe_h)?
+                .any(|ha| shape_frob_distance(&om_zero_f.shape, &ha.shape) > SHAPE_FROB_TOL);
+        factor_cache.insert(canonical_h_bits(0.0), om_zero_f);
+        factor_cache.insert(canonical_h_bits(f64::INFINITY), om_inf_f);
+        let informative = if cheap_informative {
+            true
+        } else {
+            let (_, h_init) = half_life_search_grid_060(geom.inner.d_min_norm)?;
+            let finite_init: Vec<f64> = h_init
+                .into_iter()
+                .filter(|&h| h > 0.0 && h.is_finite())
+                .collect();
+            let grid_factors = factor_omegas(
+                &half_life_covariances_from_h(&geom, &mr, q, &finite_init)?,
+                q,
+            )?;
+            let zero_shape = &factor_cache[&canonical_h_bits(0.0)].shape;
+            let any_info = grid_factors
                 .iter()
-                .map(|om| factor_omega_spectral(om, q))
-                .collect::<Result<Vec<_>, _>>()?
-                .iter()
-                .any(|f| shape_frob_distance(&om_zero_f.shape, &f.shape) > SHAPE_FROB_TOL);
+                .any(|f| shape_frob_distance(zero_shape, &f.shape) > SHAPE_FROB_TOL);
+            factor_cache.extend(
+                finite_init
+                    .into_iter()
+                    .map(canonical_h_bits)
+                    .zip(grid_factors),
+            );
+            any_info
+        };
 
         let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
         let q_f = q as f64;
@@ -927,6 +1003,7 @@ impl<'a> PreparedHalfLife<'a> {
             max_tile,
             packed,
             uninformative_within_profile: !informative,
+            factor_cache,
             point_cache: BTreeMap::new(),
             evaluations_performed: 0,
         })
@@ -1116,7 +1193,16 @@ impl<'a> PreparedHalfLife<'a> {
     ) -> Result<Vec<usize>, CoreError> {
         self.evaluations_performed += half_lives_norm.len();
         let q = self.basis_metadata.q_effective;
-        let covariances = half_life_covariances_from_h(&self.geom, &self.mr, q, half_lives_norm)?;
+        let missing = dedup_missing(half_lives_norm, &self.factor_cache);
+        if !missing.is_empty() {
+            let oms = half_life_covariances_from_h(&self.geom, &self.mr, q, &missing)?;
+            self.factor_cache.extend(
+                missing
+                    .into_iter()
+                    .map(canonical_h_bits)
+                    .zip(factor_omegas(&oms, q)?),
+            );
+        }
         let make_scratch = || {
             HalfLifeScratch::new(
                 q,
@@ -1125,18 +1211,17 @@ impl<'a> PreparedHalfLife<'a> {
                 self.packed.then_some(q * (q + 1) / 2),
             )
         };
-        let eval_one = |scratch: &mut HalfLifeScratch, om: &Vec<f64>| {
-            let ho = factor_omega_spectral(om, q)?;
-            self.eval_null_factor(scratch, &ho)
+        let eval_one = |scratch: &mut HalfLifeScratch, h: &f64| {
+            self.eval_null_factor(scratch, &self.factor_cache[&canonical_h_bits(*h)])
         };
         if is_serial() {
             let mut scratch = make_scratch();
-            covariances
+            half_lives_norm
                 .iter()
-                .map(|om| eval_one(&mut scratch, om))
+                .map(|h| eval_one(&mut scratch, h))
                 .collect()
         } else {
-            covariances
+            half_lives_norm
                 .par_iter()
                 .with_min_len(4)
                 .map_init(make_scratch, eval_one)
@@ -1145,15 +1230,7 @@ impl<'a> PreparedHalfLife<'a> {
     }
 
     fn ensure_cached(&mut self, hs: &[f64]) -> Result<(), CoreError> {
-        let mut missing = Vec::new();
-        for &h in hs {
-            let bits = canonical_h_bits(h);
-            if !self.point_cache.contains_key(&bits)
-                && !missing.iter().any(|&x| canonical_h_bits(x) == bits)
-            {
-                missing.push(h);
-            }
-        }
+        let missing = dedup_missing(hs, &self.point_cache);
         if !missing.is_empty() {
             for (h, cnt) in missing.iter().zip(self.evaluate_h_batch(&missing)?) {
                 self.point_cache.insert(canonical_h_bits(*h), cnt);
@@ -1303,8 +1380,6 @@ impl<'a> PreparedHalfLife<'a> {
                 stage,
             };
 
-        let mut pv_mat = Vec::with_capacity(t_init.len());
-        let mut hl_grid_ho = Vec::with_capacity(t_init.len());
         let mut init_accepted = Vec::with_capacity(t_init.len());
         for (i, (&t, &h)) in t_init.iter().zip(&h_init).enumerate() {
             let stage = if i == 0 {
@@ -1316,8 +1391,6 @@ impl<'a> PreparedHalfLife<'a> {
             };
             let cnt = self.point_cache[&canonical_h_bits(h)];
             let entry = to_entry(t, h, cnt, stage);
-            pv_mat.push(entry.pvalue.unwrap());
-            hl_grid_ho.push(entry.h_norm);
             init_accepted.push(entry.accepted);
             trace_map.insert(t.to_bits(), entry);
         }
@@ -1420,12 +1493,6 @@ impl<'a> PreparedHalfLife<'a> {
             advisories.insert(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT);
         }
 
-        let components: Vec<[f64; 2]> = component_details
-            .iter()
-            .map(|c| [c.h_lo_norm, c.h_hi_norm])
-            .collect();
-        let ci_lower = components.first().map_or(f64::NAN, |c| c[0]);
-        let ci_upper = components.last().map_or(f64::NAN, |c| c[1]);
         let ep_from = |entry: &HalfLifeTraceEntry, extreme: bool, overflow: bool, closed: bool| {
             make_endpoint(
                 true,
@@ -1449,12 +1516,7 @@ impl<'a> PreparedHalfLife<'a> {
 
         let trace: Vec<HalfLifeTraceEntry> = trace_map.into_values().collect();
         Ok(SpurHalfLifeOutput {
-            ci_lower,
-            ci_upper,
-            components,
             max_dist: diameter,
-            pv_mat,
-            hl_grid_ho,
             tied: self.tied,
             all_directions: self
                 .basis_metadata

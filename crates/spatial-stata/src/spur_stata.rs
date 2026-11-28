@@ -524,10 +524,11 @@ fn parse_hl_common(
 
 pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
     const CTX: &str = "spur_halflife";
-    let args = check_args(args, 15, CTX)?;
+    let args = check_args(args, 16, CTX)?;
     let hl = parse_hl_common(
         CTX, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
     )?;
+    let normdist = parse_bool_flag(args[15], "normdist")?;
     require_non_empty_all(
         &[
             (args[8], "ci_l_scal_name"),
@@ -552,12 +553,17 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
     })
     .map_err(format_core_error)?;
 
-    if out.components.len() > HALF_LIFE_COMPONENT_ROWS {
+    let bounds = out.component_bounds(normdist);
+    if bounds.len() > HALF_LIFE_COMPONENT_ROWS {
         return Err(format!(
             "detected {} half-life components, exceeding Stata's output capacity of {HALF_LIFE_COMPONENT_ROWS}",
-            out.components.len()
+            bounds.len()
         ));
     }
+    let (ci_lower, ci_upper) = bounds
+        .first()
+        .map_or((f64::NAN, f64::NAN), |c| (c[0], bounds.last().unwrap()[1]));
+    let (exact_inf, advisories) = out.resolved_inf(normdist);
     write_matrix_with_infinity(
         args[11],
         1,
@@ -565,13 +571,13 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
         &[
             f64::from(out.tied),
             f64::from(out.all_directions),
-            f64::from(out.advisory_flags.0),
+            f64::from(advisories.0),
         ],
     )?;
     save_scalar(args[10], out.max_dist)?;
-    save_finite_scalar(args[8], out.ci_lower)?;
-    save_finite_scalar(args[9], out.ci_upper)?;
-    save_scalar(args[13], out.components.len() as f64)?;
+    save_finite_scalar(args[8], ci_lower)?;
+    save_finite_scalar(args[9], ci_upper)?;
+    save_scalar(args[13], bounds.len() as f64)?;
     write_matrix_with_infinity(
         args[14],
         1,
@@ -580,20 +586,24 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
             f64::from(out.exact_zero.evaluated),
             f64::from(out.exact_zero.accepted),
             f64::from(out.exact_zero.bound_is_extreme),
-            f64::from(out.exact_inf.evaluated),
-            f64::from(out.exact_inf.accepted),
-            f64::from(out.exact_inf.bound_is_extreme),
+            f64::from(exact_inf.evaluated),
+            f64::from(exact_inf.accepted),
+            f64::from(exact_inf.bound_is_extreme),
             out.quadrature_panels as f64,
             out.quadrature_nodes as f64,
-            f64::from(out.advisory_flags.0),
+            f64::from(advisories.0),
         ],
     )?;
     save_macro("_native_hl_status", out.status.as_str())?;
     save_macro("_native_dist_units", out.distance_units.as_str())?;
     let mut data = vec![f64::INFINITY; HALF_LIFE_COMPONENT_ROWS * 4];
-    for (row, comp) in data.chunks_exact_mut(4).zip(&out.component_details) {
-        row[0] = comp.h_lo_norm;
-        row[1] = comp.h_hi_norm;
+    for ((row, comp), &[lo, hi]) in data
+        .chunks_exact_mut(4)
+        .zip(&out.component_details)
+        .zip(&bounds)
+    {
+        row[0] = lo;
+        row[1] = hi;
         row[2] = f64::from(comp.lower_closed);
         row[3] = f64::from(comp.upper_closed);
     }
@@ -947,7 +957,8 @@ mod tests {
             "info",
             "comp",
             "cnt",
-            "ep"
+            "ep",
+            "1"
         ])
         .unwrap_err()
         .contains("level must lie strictly in (0, 100)"));

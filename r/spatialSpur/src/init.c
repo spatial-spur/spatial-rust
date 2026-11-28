@@ -68,6 +68,7 @@ extern SEXP wrap__rust_run_spur_halflife(
     SEXP seed,
     SEXP draws,
     SEXP level,
+    SEXP normdist,
     SEXP nthreads
 );
 
@@ -125,7 +126,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"wrap__rust_run_spur_i1", (DL_FUNC) &wrap__rust_run_spur_i1, 10},
     {"wrap__rust_run_spur_i0_resid", (DL_FUNC) &wrap__rust_run_spur_i0_resid, 11},
     {"wrap__rust_run_spur_i1_resid", (DL_FUNC) &wrap__rust_run_spur_i1_resid, 11},
-    {"wrap__rust_run_spur_halflife", (DL_FUNC) &wrap__rust_run_spur_halflife, 9},
+    {"wrap__rust_run_spur_halflife", (DL_FUNC) &wrap__rust_run_spur_halflife, 10},
     {"wrap__rust_run_spur_halflife_point", (DL_FUNC) &wrap__rust_run_spur_halflife_point, 11},
     {"wrap__rust_run_spur_transform", (DL_FUNC) &wrap__rust_run_spur_transform, 8},
     {"wrap__rust_run_spur_pipeline", (DL_FUNC) &wrap__rust_run_spur_pipeline, 12},

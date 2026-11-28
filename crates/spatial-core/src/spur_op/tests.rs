@@ -448,12 +448,15 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
         nthreads: Some(2),
     })
     .unwrap();
-    assert!(hl_1.pv_mat.len() >= 20);
-    assert_eq!(hl_1.pv_mat.len(), hl_1.hl_grid_ho.len());
-    assert!(hl_1.ci_lower > 0.0);
-    assert_eq!(hl_1.ci_upper, f64::INFINITY);
-    assert_eq!(hl_1.components, hl_2.components);
-    for (&a, &b) in hl_1.pv_mat.iter().zip(&hl_2.pv_mat) {
+    let (hl1_grid, hl1_pv) = hl_1.initial_grid(true);
+    let (_, hl2_pv) = hl_2.initial_grid(true);
+    let bounds_1 = hl_1.component_bounds(true);
+    assert!(hl1_pv.len() >= 20);
+    assert_eq!(hl1_pv.len(), hl1_grid.len());
+    assert!(bounds_1[0][0] > 0.0);
+    assert_eq!(bounds_1.last().unwrap()[1], f64::INFINITY);
+    assert_eq!(bounds_1, hl_2.component_bounds(true));
+    for (&a, &b) in hl1_pv.iter().zip(&hl2_pv) {
         assert!((a - b).abs() < 1e-14);
     }
 
@@ -474,7 +477,7 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
         nthreads: Some(2),
     })
     .unwrap();
-    for (&a, &b) in hl_1.pv_mat.iter().zip(&hl_aff.pv_mat) {
+    for (&a, &b) in hl1_pv.iter().zip(&hl_aff.initial_grid(true).1) {
         assert!((a - b).abs() < 1e-12, "p_orig={a}, p_aff={b}");
     }
 
@@ -717,8 +720,11 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         equilateral_hl.status,
         crate::contract::HalfLifeStatus::UninformativeWithinProfile
     );
-    assert_eq!(equilateral_hl.components, vec![[0.0, f64::INFINITY]]);
-    assert!(equilateral_hl.pv_mat.is_empty() && equilateral_hl.trace.is_empty());
+    assert_eq!(
+        equilateral_hl.component_bounds(true),
+        vec![[0.0, f64::INFINITY]]
+    );
+    assert!(equilateral_hl.initial_grid(true).1.is_empty() && equilateral_hl.trace.is_empty());
     assert!(!equilateral_hl.exact_zero.has_count);
     let equilateral_y = [0.0, 1.0, -0.5];
     let intercept = [1.0, 1.0, 1.0];
@@ -797,7 +803,8 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         nthreads: Some(1),
     })
     .unwrap();
-    assert!(hl_3.ci_lower.is_finite() && !hl_3.ci_upper.is_nan());
+    let b3 = hl_3.component_bounds(true);
+    assert!(b3[0][0].is_finite() && !b3.last().unwrap()[1].is_nan());
 
     // Finding 5: Column scaling of X_in (1e-12 and 1e12) leaves projection and inference invariant,
     // while true rank deficiency is still rejected.
@@ -983,6 +990,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
             .map(|omega| factor_omega_spectral(omega, q_hl).unwrap())
             .collect();
         let q_f = q_hl as f64;
+        let (_, fast_pvs) = out_fast.initial_grid(true);
         for (idx, ho) in ho_f.iter().enumerate() {
             if q_hl >= 60 && idx % 10 != 0 {
                 continue;
@@ -1027,10 +1035,10 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
                 }
             }
             let ref_p = (exceed + 1) as f64 / (nrep_hl + 1) as f64;
+            let fast_p = fast_pvs[idx];
             assert!(
-                (out_fast.pv_mat[idx] - ref_p).abs() < 1e-12,
-                "q={q_hl} idx={idx}: fast={} ref={ref_p}",
-                out_fast.pv_mat[idx]
+                (fast_p - ref_p).abs() < 1e-12,
+                "q={q_hl} idx={idx}: fast={fast_p} ref={ref_p}",
             );
         }
     }
@@ -1068,8 +1076,14 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         nthreads: Some(1),
     })
     .unwrap();
-    assert!((hl_orig.ci_lower - hl_tiny.ci_lower).abs() < 1e-12);
-    assert!((hl_orig.ci_upper - hl_tiny.ci_upper).abs() < 1e-12);
+    let (bo, bt) = (
+        hl_orig.component_bounds(true),
+        hl_tiny.component_bounds(true),
+    );
+    assert!(
+        (bo[0][0] - bt[0][0]).abs() < 1e-12
+            && (bo.last().unwrap()[1] - bt.last().unwrap()[1]).abs() < 1e-12
+    );
     assert!((hl_tiny.max_dist - hl_orig.max_dist * 1e-12).abs() < 1e-22);
 
     // A large ratio can underflow its reciprocal power despite a nonzero
@@ -1666,8 +1680,10 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
                 assert!((cv_a - cv_b).abs() <= 1e-12 * cv_a.abs().max(1.0));
             }
         }
-        assert_eq!(ref_hl.components.len(), hl.components.len());
-        for (c_a, c_b) in ref_hl.components.iter().zip(&hl.components) {
+        let comps_ref = ref_hl.component_bounds(true);
+        let comps_cur = hl.component_bounds(true);
+        assert_eq!(comps_ref.len(), comps_cur.len());
+        for (c_a, c_b) in comps_ref.iter().zip(&comps_cur) {
             assert!((c_a[0] - c_b[0]).abs() <= 1e-12);
             if c_a[1].is_infinite() {
                 assert!(c_b[1].is_infinite());
@@ -1908,8 +1924,10 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         nthreads: Some(1),
     })
     .unwrap();
-    assert_eq!(hl_a.components.len(), hl_b.components.len());
-    for (ca, cb) in hl_a.components.iter().zip(&hl_b.components) {
+    let comps_a = hl_a.component_bounds(true);
+    let comps_b = hl_b.component_bounds(true);
+    assert_eq!(comps_a.len(), comps_b.len());
+    for (ca, cb) in comps_a.iter().zip(&comps_b) {
         assert!((ca[0] - cb[0]).abs() <= 1e-11 * ca[0].max(1.0));
         if ca[1].is_infinite() {
             assert!(cb[1].is_infinite());
@@ -1917,4 +1935,147 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
             assert!((ca[1] - cb[1]).abs() <= 1e-11 * ca[1].max(1.0));
         }
     }
+}
+
+#[test]
+fn halflife_physical_overflow_and_initial_grid_cache() {
+    // 1. Finite normalized upper bound overflowing in physical units sets extreme + advisory flags.
+    let n = 48usize;
+    let coords: Vec<f64> = (0..n)
+        .map(|i| ((i as f64) / ((n - 1) as f64) * 2.0 - 1.0) * 0.85e308)
+        .collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| ((i as f64) / ((n - 1) as f64) * 12.0).sin())
+        .collect();
+    let out = run_spur_halflife(&SpurHalfLifeRequest {
+        coords: &coords,
+        n,
+        d: 1,
+        metric: Metric::Euclidean,
+        y: &y,
+        draws: HalfLifeDraws::Seeded { seed: 42, b: 4999 },
+        q: 8,
+        level: 0.85,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    let hi_norm = out.component_bounds(true).last().unwrap()[1];
+    let hi_phys = out.component_bounds(false).last().unwrap()[1];
+    assert!(hi_norm.is_finite() && hi_phys.is_infinite() && !out.exact_inf.accepted);
+    assert!(!out.resolved_inf(true).0.bound_is_extreme);
+    let (ep_inf, adv_phys) = out.resolved_inf(false);
+    assert!(ep_inf.bound_is_extreme && adv_phys.contains(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT));
+
+    // 2. Full initial-grid uninformative check caches endpoint & initial factors when reused.
+    let eq = [0.0, 0.0, 1.0, 0.0, 0.5, 0.75_f64.sqrt()];
+    let mut eq_prep = PreparedHalfLife::prepare(
+        &eq,
+        3,
+        2,
+        Metric::Euclidean,
+        &[0.0, 1.0, -0.5],
+        HalfLifeDraws::Seeded { seed: 5, b: 99 },
+        2,
+    )
+    .unwrap();
+    let expected_cached = 2 + half_life_search_grid_060(1.0)
+        .unwrap()
+        .1
+        .into_iter()
+        .filter(|h| *h > 0.0 && h.is_finite())
+        .count();
+    assert_eq!(eq_prep.cached_factor_count(), expected_cached);
+    let eq_out = eq_prep.search(0.95).unwrap();
+    assert_eq!(
+        eq_out.status,
+        crate::contract::HalfLifeStatus::UninformativeWithinProfile
+    );
+    assert_eq!(eq_out.component_bounds(false), vec![[0.0, f64::INFINITY]]);
+
+    // 3. Large-n (n >= 256) pipeline shares full eigensolve and matches standalone LBM under basis rotation.
+    let (n_big, q_big, b_inf, b_tune) = (260usize, 3usize, 60usize, 39usize);
+    let coords_big: Vec<f64> = (0..n_big)
+        .flat_map(|i| {
+            let t = i as f64 / n_big as f64;
+            [t, (t * 4.0).sin() * 0.4]
+        })
+        .collect();
+    let y_big: Vec<f64> = (0..n_big).map(|i| (i as f64 * 0.21).sin()).collect();
+    let x_big: Vec<f64> = (0..n_big)
+        .flat_map(|i| [1.0, i as f64 / n_big as f64])
+        .collect();
+    let e_inf =
+        crate::rng::draw_standard_normal_matrix(q_big, b_inf, 77, crate::RngStream::SpurInference)
+            .unwrap();
+    let e_tune =
+        crate::rng::draw_standard_normal_matrix(q_big, b_tune, 77, crate::RngStream::SpurTuning)
+            .unwrap();
+    let geom_big = SpurGeometry::from_coords(&coords_big, n_big, 2, Metric::Euclidean).unwrap();
+    let decomp =
+        crate::basis::dense_eigenpairs(&mut geom_big.sigma_lbm_dm().unwrap(), n_big, n_big)
+            .unwrap();
+    let (r_pipe, _, _) = select_leading_subspace(
+        &decomp.values[..q_big],
+        &decomp.vectors[..q_big * n_big],
+        decomp.values.get(q_big).copied(),
+        &geom_big,
+    )
+    .unwrap();
+    let (r_ind, _, _) =
+        select_leading_basis(&geom_big.sigma_lbm_dm().unwrap(), &geom_big, q_big).unwrap();
+    let (mut o_mat, mut e_inf_ind, mut e_tune_ind) = (
+        vec![0.0; q_big * q_big],
+        vec![0.0; q_big * b_inf],
+        vec![0.0; q_big * b_tune],
+    );
+    linalg::multiply(&r_pipe, &r_ind, &mut o_mat, q_big, n_big, q_big, true);
+    linalg::multiply(&o_mat, &e_inf, &mut e_inf_ind, q_big, q_big, b_inf, true);
+    linalg::multiply(&o_mat, &e_tune, &mut e_tune_ind, q_big, q_big, b_tune, true);
+    let pipe = run_spur_pipeline(&SpurPipelineRequest {
+        coords: &coords_big,
+        n: n_big,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y_big,
+        x_in: &x_big,
+        k_x: 2,
+        draws: SpurDraws::SuppliedSeparate {
+            emat_inf: &e_inf,
+            b_inf,
+            emat_tune: &e_tune,
+            b_tune,
+        },
+        q: q_big,
+        transform_vars: &y_big,
+        n_transform_vars: 1,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    let i0_ind = run_spur_i0(&SpurRequest {
+        coords: &coords_big,
+        n: n_big,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y_big,
+        n_y: 1,
+        x_in: None,
+        k_x: 0,
+        draws: SpurDraws::SuppliedSeparate {
+            emat_inf: &e_inf_ind,
+            b_inf,
+            emat_tune: &e_tune_ind,
+            b_tune,
+        },
+        q: q_big,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert!(
+        (pipe.i0.lr[0] - i0_ind.lr[0]).abs() < 1e-11
+            && pipe.i0.max_exceedance_count == i0_ind.max_exceedance_count
+    );
+    assert!(
+        (pipe.i0.pvalue[0] - i0_ind.pvalue[0]).abs() < 1e-12
+            && (pipe.i0.ha_param - i0_ind.ha_param).abs() < 1e-11
+    );
 }
