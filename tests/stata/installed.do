@@ -203,6 +203,11 @@ assert "`r(backend)'" == "rust"
 
 spurhalflife y, q(4) nrep(200) normdist backend(rust) nthreads(1)
 matrix comp_norm = r(components)
+matrix tr_norm = r(trace)
+assert rowsof(tr_norm) >= 20
+assert colsof(tr_norm) == 8
+capture confirm matrix r(brackets)
+if !_rc assert colsof(r(brackets)) == 10
 local max_d = r(max_dist)
 spurhalflife y, q(4) nrep(200) backend(rust) nthreads(1)
 assert r(normdist) == 0
@@ -214,6 +219,27 @@ assert mreldif(comp_raw, comp_scaled) < 1e-12
 mata: mata clear
 mata: _sp_fd = 12345
 spurtest i0 y, q(4) nrep(200) backend(rust) nthreads(1)
+matrix m_i0 = r(mesh)
+matrix t_i0 = r(tuning_evaluations)
+assert rowsof(m_i0) >= 2 & colsof(m_i0) == 6
+assert rowsof(t_i0) >= 2 & colsof(t_i0) == 2
+assert inrange(r(worst_mesh_index), 1, rowsof(m_i0))
+assert m_i0[r(worst_mesh_index), 4] == r(exceedance_count)
+
+preserve
+clear
+set obs 48
+gen double s_1 = ((_n - 1) / 47 * 2 - 1) * 4e307
+gen double u = (_n - 1) / 47
+gen double y = sin(u * 10)
+spurhalflife y, q(8) nrep(4999) level(85) normdist backend(rust) nthreads(1)
+assert !missing(r(ci_u)) & r(upper_bound_is_inf) == 0
+local adv_norm = r(advisory_flags)
+spurhalflife y, q(8) nrep(4999) level(85) backend(rust) nthreads(1)
+assert missing(r(ci_u)) & r(upper_bound_is_inf) == 1 & r(exact_inf_accepted) == 0
+assert r(advisory_flags) > `adv_norm'
+assert rowsof(r(brackets)) >= 1 & colsof(r(brackets)) == 10
+restore
 spurhalflife y, q(4) nrep(200) backend(rust) nthreads(1)
 quietly regress y x
 scpc, cvs method(nystrom) landmarks(52) samples(4) seed(7) weights nthreads(1)

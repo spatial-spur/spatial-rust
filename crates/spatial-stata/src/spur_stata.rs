@@ -2,7 +2,7 @@
 
 use crate::stata_spi::{
     active_obs, plugin_var_count, read_f64_bin_file, read_var_matrix, save_macro, save_scalar,
-    save_scalar_or_missing, write_matrix_with_infinity, write_var_matrix,
+    save_scalar_or_missing, write_f64_bin_file, write_matrix_with_infinity, write_var_matrix,
 };
 use crate::{format_core_error, parse_bool_flag, parse_nthreads, parse_seed, parse_usize};
 use spatial_core::{
@@ -251,9 +251,11 @@ struct SpurTestSummary {
     pvalue: f64,
     cvalue: Vec<f64>,
     ha_param: f64,
-    info: [f64; 8],
+    info: [f64; 9],
     cal_status: &'static str,
     tune_status: &'static str,
+    mesh_rows: Vec<f64>,
+    tune_rows: Vec<f64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -266,7 +268,8 @@ fn diagnostic_info(
     r01: bool,
     r05: bool,
     r10: bool,
-) -> [f64; 8] {
+    worst_idx_1b: Option<usize>,
+) -> [f64; 9] {
     [
         f64::from(tied),
         f64::from(all),
@@ -276,10 +279,47 @@ fn diagnostic_info(
         f64::from(r01),
         f64::from(r05),
         f64::from(r10),
+        worst_idx_1b.map_or(f64::INFINITY, |idx| idx as f64),
     ]
 }
 
-fn summarize_i0(out: spatial_core::SpurI0Output) -> SpurTestSummary {
+fn summarize_i0(out: spatial_core::SpurI0Output, need_tables: bool) -> SpurTestSummary {
+    let worst = out
+        .mesh_exceedances
+        .is_some()
+        .then(|| out.worst_mesh_index.first().copied().map(|i| i + 1))
+        .flatten();
+    let mesh_rows = if need_tables {
+        out.mesh_exceedances.as_ref().map_or_else(Vec::new, |exc| {
+            let fin = out.mesh_rates_norm.len();
+            exc.iter()
+                .enumerate()
+                .take(out.rho_grid.len())
+                .flat_map(|(ir, &count)| {
+                    let exact = out.mesh_is_exact_limit.get(ir).copied().unwrap_or(false);
+                    let inf = exact || ir >= fin;
+                    [
+                        if inf {
+                            f64::INFINITY
+                        } else {
+                            out.mesh_rates_norm[ir]
+                        },
+                        if inf {
+                            f64::INFINITY
+                        } else {
+                            out.mesh_rates_phys[ir]
+                        },
+                        out.rho_grid[ir],
+                        count as f64,
+                        out.pvalue_mat[ir],
+                        f64::from(exact),
+                    ]
+                })
+                .collect()
+        })
+    } else {
+        Vec::new()
+    };
     SpurTestSummary {
         lr: out.lr[0],
         pvalue: out.pvalue[0],
@@ -296,13 +336,23 @@ fn summarize_i0(out: spatial_core::SpurI0Output) -> SpurTestSummary {
             out.reject_01[0],
             out.reject_05[0],
             out.reject_10[0],
+            worst,
         ),
         cal_status: out.calibration_status.as_str(),
         tune_status: out.tuning_status.as_str(),
+        mesh_rows,
+        tune_rows: if need_tables {
+            out.tuning_evaluations
+                .iter()
+                .flat_map(|&(s, p)| [s, p])
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
-fn summarize_i1(out: spatial_core::SpurI1Output) -> SpurTestSummary {
+fn summarize_i1(out: spatial_core::SpurI1Output, need_tables: bool) -> SpurTestSummary {
     SpurTestSummary {
         lr: out.lr[0],
         pvalue: out.pvalue[0],
@@ -319,9 +369,19 @@ fn summarize_i1(out: spatial_core::SpurI1Output) -> SpurTestSummary {
             out.reject_01[0],
             out.reject_05[0],
             out.reject_10[0],
+            None,
         ),
         cal_status: out.calibration_status.as_str(),
         tune_status: out.tuning_status.as_str(),
+        mesh_rows: Vec::new(),
+        tune_rows: if need_tables {
+            out.tuning_evaluations
+                .iter()
+                .flat_map(|&(s, p)| [s, p])
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -369,7 +429,7 @@ fn save_finite_scalar(name: &str, v: f64) -> Result<(), String> {
 
 pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<(), String> {
     let ctx = flavor.label();
-    let args = check_args(args, 16, ctx)?;
+    let args = check_args(args, 18, ctx)?;
     let d = parse_usize(args[0], "d")?;
     let k_x_raw = parse_usize(args[1], "k_x_raw")?;
     let include_intercept = parse_bool_flag(args[2], "include_intercept")?;
@@ -402,6 +462,8 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
             (args[13], "p_scal_name"),
             (args[14], "ha_scal_name"),
             (args[15], "info_mat_name"),
+            (args[16], "mesh_path"),
+            (args[17], "tune_eval_path"),
         ],
         ctx,
     )?;
@@ -438,21 +500,23 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
     };
 
     let summary = match flavor {
-        SpurTestFlavor::I0 => summarize_i0(run_spur_i0(&req).map_err(format_core_error)?),
-        SpurTestFlavor::I1 => summarize_i1(run_spur_i1(&req).map_err(format_core_error)?),
+        SpurTestFlavor::I0 => summarize_i0(run_spur_i0(&req).map_err(format_core_error)?, true),
+        SpurTestFlavor::I1 => summarize_i1(run_spur_i1(&req).map_err(format_core_error)?, true),
         SpurTestFlavor::I0Resid => {
-            summarize_i0(run_spur_i0_resid(&req).map_err(format_core_error)?)
+            summarize_i0(run_spur_i0_resid(&req).map_err(format_core_error)?, true)
         }
         SpurTestFlavor::I1Resid => {
-            summarize_i1(run_spur_i1_resid(&req).map_err(format_core_error)?)
+            summarize_i1(run_spur_i1_resid(&req).map_err(format_core_error)?, true)
         }
     };
 
-    write_matrix_with_infinity(args[15], 1, 8, &summary.info)?;
+    write_matrix_with_infinity(args[15], 1, 9, &summary.info)?;
     write_matrix_with_infinity(args[11], 3, 1, &summary.cvalue)?;
     save_finite_scalar(args[12], summary.lr)?;
     save_finite_scalar(args[13], summary.pvalue)?;
     save_finite_scalar(args[14], summary.ha_param)?;
+    write_f64_bin_file(args[16], summary.mesh_rows.len() / 6, 6, &summary.mesh_rows)?;
+    write_f64_bin_file(args[17], summary.tune_rows.len() / 2, 2, &summary.tune_rows)?;
     save_macro("_native_cal_status", summary.cal_status)?;
     save_macro("_native_tune_status", summary.tune_status)
 }
@@ -524,7 +588,7 @@ fn parse_hl_common(
 
 pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
     const CTX: &str = "spur_halflife";
-    let args = check_args(args, 16, CTX)?;
+    let args = check_args(args, 18, CTX)?;
     let hl = parse_hl_common(
         CTX, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
     )?;
@@ -536,6 +600,8 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
             (args[10], "max_dist_scal_name"),
             (args[11], "info_mat_name"),
             (args[14], "ep_mat_name"),
+            (args[16], "trace_path"),
+            (args[17], "brackets_path"),
         ],
         CTX,
     )?;
@@ -607,7 +673,44 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
         row[2] = f64::from(comp.lower_closed);
         row[3] = f64::from(comp.upper_closed);
     }
-    write_matrix_with_infinity(args[12], HALF_LIFE_COMPONENT_ROWS, 4, &data)
+    write_matrix_with_infinity(args[12], HALF_LIFE_COMPONENT_ROWS, 4, &data)?;
+
+    let trace_rows: Vec<f64> = out
+        .trace
+        .iter()
+        .flat_map(|e| {
+            [
+                e.t,
+                e.h_norm,
+                e.h_phys,
+                e.exceedance_count.map_or(f64::INFINITY, |c| c as f64),
+                e.b_draws as f64,
+                e.pvalue.unwrap_or(f64::INFINITY),
+                f64::from(e.accepted),
+                (e.stage as u32) as f64,
+            ]
+        })
+        .collect();
+    write_f64_bin_file(args[16], out.trace.len(), 8, &trace_rows)?;
+    let bracket_rows: Vec<f64> = out
+        .brackets
+        .iter()
+        .flat_map(|br| {
+            [
+                br.initial_t_lo,
+                br.initial_t_hi,
+                br.final_t_lo,
+                br.final_t_hi,
+                br.h_lo_norm,
+                br.h_hi_norm,
+                br.h_lo_phys,
+                br.h_hi_phys,
+                f64::from(br.left_accepted),
+                br.bisection_steps as f64,
+            ]
+        })
+        .collect();
+    write_f64_bin_file(args[17], out.brackets.len(), 10, &bracket_rows)
 }
 
 pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
@@ -850,12 +953,15 @@ pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
     .map_err(format_core_error)?;
 
     let summaries = [
-        summarize_i0(out.i0),
-        summarize_i1(out.i1),
-        summarize_i0(out.i0resid),
-        summarize_i1(out.i1resid),
+        summarize_i0(out.i0, false),
+        summarize_i1(out.i1, false),
+        summarize_i0(out.i0resid, false),
+        summarize_i1(out.i1resid, false),
     ];
-    let info: Vec<f64> = summaries.iter().flat_map(|s| s.info).collect();
+    let info: Vec<f64> = summaries
+        .iter()
+        .flat_map(|s| s.info[..8].iter().copied())
+        .collect();
     let to_storable = |v: f64| if v.is_finite() { v } else { f64::INFINITY };
     let diag: Vec<f64> = summaries
         .iter()
@@ -909,14 +1015,16 @@ mod tests {
         // Non-residual test rejects k_x_raw > 0 or include_intercept = 1
         assert!(dispatch(&[
             "spur_i0", "2", "1", "0", "1", "15", "100", "-1", "42", "-1", "_", "_", "cv", "st",
-            "p", "ha", "t"
+            "p", "ha", "t", "m.bin", "tu.bin"
         ])
-        .is_err());
+        .unwrap_err()
+        .contains("requires k_x_raw=0"));
         assert!(dispatch(&[
             "spur_i1", "2", "0", "1", "1", "15", "100", "-1", "42", "-1", "_", "_", "cv", "st",
-            "p", "ha", "t"
+            "p", "ha", "t", "m.bin", "tu.bin"
         ])
-        .is_err());
+        .unwrap_err()
+        .contains("requires k_x_raw=0"));
 
         // Residual test with empty regressor + no intercept errors cleanly
         assert!(dispatch(&[
@@ -936,9 +1044,12 @@ mod tests {
             "st",
             "p",
             "ha",
-            "t"
+            "t",
+            "m.bin",
+            "tu.bin"
         ])
-        .is_err());
+        .unwrap_err()
+        .contains("requires at least one regressor"));
 
         // Invalid halflife level
         assert!(dispatch(&[
@@ -958,7 +1069,9 @@ mod tests {
             "comp",
             "cnt",
             "ep",
-            "1"
+            "1",
+            "t.bin",
+            "b.bin"
         ])
         .unwrap_err()
         .contains("level must lie strictly in (0, 100)"));

@@ -377,3 +377,20 @@ def test_nystrom_single_sample_does_not_stop_at_initial_limit():
         nthreads=1,
     )
     assert out.q > 10
+
+
+def test_pyfixest_ordinary_factor_i_matches_C_while_varying_slopes_fail():
+    pf = pytest.importorskip("pyfixest")
+    d = fixture(36)
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    for extra in ("", " | h"):
+        fit_i = pf.feols(f"y ~ x + i(g){extra}", d)
+        fit_c = pf.feols(f"y ~ x + C(g){extra}", d)
+        res_i = scpc(fit_i, d, **opts)
+        res_c = scpc(fit_c, d, **opts)
+        np.testing.assert_allclose(res_i.scpcstats, res_c.scpcstats)
+
+    fit_slope = pf.feols("y ~ x | g", d)
+    fit_slope._has_varying_slopes = True
+    with pytest.raises(ValueError, match="varying-slope"):
+        scpc(fit_slope, d, **opts)

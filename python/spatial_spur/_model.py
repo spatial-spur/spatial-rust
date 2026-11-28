@@ -155,7 +155,6 @@ def _extract_pyfixest(model) -> Fit:
         raise ValueError("SCPC does not support regression offsets")
     if (
         getattr(model, "_has_varying_slopes", False)
-        or bool(getattr(model, "_icovars", None))
         or (len(fml_parts) >= 2 and "[" in fml_parts[1])
     ):
         raise ValueError("SCPC does not support varying-slope absorbed effects")

@@ -374,6 +374,43 @@ pub fn read_f64_bin_file(path: &str, expected_len: usize, label: &str) -> Result
     Ok(out)
 }
 
+/// Write a row-major `rows x cols` matrix to `path` as `[rows_f64, cols_f64, data...]` LE binary64,
+/// mapping non-storable entries (`inf`/`NaN`) to Stata's missing value (`SV_missval`).
+pub fn write_f64_bin_file(
+    path: &str,
+    rows: usize,
+    cols: usize,
+    data: &[f64],
+) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| "binary matrix size overflow".to_string())?;
+    if data.len() != expected {
+        return Err(format!(
+            "binary matrix buffer length {} does not match {rows}x{cols}",
+            data.len()
+        ));
+    }
+    let file = File::create(path).map_err(|e| format!("failed to create '{path}': {e}"))?;
+    let mut writer = BufWriter::new(file);
+    for hdr in [rows as f64, cols as f64] {
+        writer
+            .write_all(&hdr.to_le_bytes())
+            .map_err(|e| format!("failed to write header to '{path}': {e}"))?;
+    }
+    let miss = unsafe { st_missval() };
+    for &val in data {
+        let out = if storable(val) { val } else { miss };
+        writer
+            .write_all(&out.to_le_bytes())
+            .map_err(|e| format!("failed to write matrix to '{path}': {e}"))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("failed to flush '{path}': {e}"))
+}
+
 /// Store a row-major `rows x cols` slice into an existing Stata matrix.
 ///
 /// Stata SPI v3 `SF_mat_store` uses 1-based row/col indices (`1..=rows`, `1..=cols`).

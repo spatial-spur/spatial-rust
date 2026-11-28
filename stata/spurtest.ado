@@ -42,11 +42,12 @@ program spurtest, rclass sortpreserve
     local seed_arg = trim(string(`seed', "%15.0f"))
     local native = "spur_" + subinstr("`test'", "resid", "_resid", .)
     local ll = "`latlong'" != ""
-    tempname critical statistic pvalue alternative info
+    tempname critical statistic pvalue alternative info meshmat tunemat
+    tempfile meshfile tunefile
     matrix `critical' = J(3,1,.)
-    matrix `info' = J(1,8,.)
+    matrix `info' = J(1,9,.)
     _spatial_spur invoke, vars("`coords' `y' `x'") sample(`touse') ///
-        command(`"`native' `d' `p' `residual' `ll' `q' `nrep' "`nrep_tune'" `seed_arg' "`nthreads'" "`use_file'" "`use_tune'" `critical' `statistic' `pvalue' `alternative' `info'"')
+        command(`"`native' `d' `p' `residual' `ll' `q' `nrep' "`nrep_tune'" `seed_arg' "`nthreads'" "`use_file'" "`use_tune'" `critical' `statistic' `pvalue' `alternative' `info' "`meshfile'" "`tunefile'""')
     local native_cal_status "`r(cal_status)'"
     local native_tune_status "`r(tune_status)'"
     di as text "SPUR `test' statistic " as result %8.4f scalar(`statistic') ///
@@ -55,6 +56,19 @@ program spurtest, rclass sortpreserve
     local power = `info'[1,3]
     local adv = `info'[1,4]
     _spatial_spur advisory, q(`q') nrep(`nrep') alldir(`alldir') power(`power') testname("SPUR `test'") flags(`adv')
+    _spatial_spur loadmat, matrix(`meshmat') file("`meshfile'")
+    capture confirm matrix `meshmat'
+    if !_rc {
+        matrix colnames `meshmat' = c_norm c_phys target_rho exceedance_count p exact_limit
+        return matrix mesh = `meshmat'
+    }
+    _spatial_spur loadmat, matrix(`tunemat') file("`tunefile'")
+    capture confirm matrix `tunemat'
+    if !_rc {
+        matrix colnames `tunemat' = strength power
+        return matrix tuning_evaluations = `tunemat'
+    }
+    if !missing(`info'[1,9]) return scalar worst_mesh_index = `info'[1,9]
     return scalar p = scalar(`pvalue')
     return scalar teststat = scalar(`statistic')
     return scalar ha_param = scalar(`alternative')

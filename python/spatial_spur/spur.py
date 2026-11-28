@@ -65,6 +65,7 @@ class TestResult:
     calibration_status: str = "finite_grid"
     tuning_status: str = "not_applicable"
     tuning_candidates_evaluated: int = 0
+    tuning_evaluations: tuple[tuple[float, float], ...] = ()
     basis_metadata: dict = field(default_factory=dict)
     draw_provenance: dict = field(default_factory=dict)
     advisory_flags: int = 0
@@ -422,6 +423,9 @@ def _diagnostic(test, native, sim, rows, geographic, execution):
         calibration_status=native["calibration_status"],
         tuning_status=native["tuning_status"],
         tuning_candidates_evaluated=int(native["tuning_candidates_evaluated"]),
+        tuning_evaluations=tuple(
+            (float(s), float(p)) for s, p in native.get("tuning_evaluations", ())
+        ),
         basis_metadata=dict(native["basis_metadata"]),
         draw_provenance=dict(native["draw_provenance"]),
         advisory_flags=int(native["advisory_flags"]),
@@ -569,12 +573,12 @@ def spurtest_i1resid(formula: str, data: pd.DataFrame, **kwargs) -> TestResult:
     )
 
 
-def _scale_component_details(details: Sequence[dict], factor: float) -> tuple[dict, ...]:
+def _scale_component_details(details: Sequence[dict], normdist: bool) -> tuple[dict, ...]:
     out = []
     for item in details:
         copied = dict(item)
-        copied["scaled_lo"] = copied["h_lo_norm"] * factor
-        copied["scaled_hi"] = copied["h_hi_norm"] * factor
+        copied["scaled_lo"] = copied["h_lo_norm"] if normdist else copied["h_lo_phys"]
+        copied["scaled_hi"] = copied["h_hi_norm"] if normdist else copied["h_hi_phys"]
         out.append(copied)
     return tuple(out)
 
@@ -653,7 +657,7 @@ def spurhalflife(
         exact_inf=dict(out["exact_inf"]),
         exact_inf_accepted=bool(out["exact_inf_accepted"]),
         upper_bound_is_inf=bool(out["upper_bound_is_inf"]),
-        component_details=_scale_component_details(out["component_details"], 1.0),
+        component_details=_scale_component_details(out["component_details"], normdist),
         trace=tuple(dict(item) for item in out["trace"]),
         brackets=tuple(dict(item) for item in out["brackets"]),
         advisory_flags=int(out["advisory_flags"]),

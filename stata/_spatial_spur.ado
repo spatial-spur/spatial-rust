@@ -54,6 +54,13 @@ program _spatial_spur, rclass
         exit
     }
 
+    if "`operation'" == "loadmat" {
+        syntax , MATRIX(name) FILE(string)
+        tempname m_fd m_fmt m_hdr
+        mata: `m_fd' = fopen(st_local("file"), "r"); `m_fmt' = bufio(); bufbyteorder(`m_fmt', 2); `m_hdr' = fbufget(`m_fmt', `m_fd', "%8z", 2); if (`m_hdr'[1] > 0 & `m_hdr'[2] > 0) st_matrix(st_local("matrix"), rowshape(fbufget(`m_fmt', `m_fd', "%8z", `m_hdr'[1] * `m_hdr'[2]), `m_hdr'[1])); fclose(`m_fd'); `m_fd' = -1
+        exit
+    }
+
     if "`operation'" == "coords" {
         syntax , SAMPLE(varname) [latlong MINobs(integer 2)]
         quietly count if `sample'

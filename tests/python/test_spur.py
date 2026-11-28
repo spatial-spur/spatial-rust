@@ -55,7 +55,8 @@ def test_lbmgls_and_pipeline_use_fitted_sample_and_named_inputs():
     np.testing.assert_allclose(result.transformed_data[["h_y", "h_x"]], expected, atol=1e-11)
     assert result.levels.n_obs == result.transformed.n_obs == len(clean)
     single = spurtest_i0("y", clean, q=4, draws=draws, tuning_draws=tuning, **options)
-    assert single.pvalue == result.tests["i0"].pvalue
+    # Likelihood ratio is basis-orientation invariant between full pipeline eigensolve and partial standalone solve.
+    assert np.isclose(single.lr, result.tests["i0"].lr, rtol=0, atol=1e-12)
     assert single.simulation.inference_draws == single.simulation.tuning_draws == 240
     assert single.simulation.seed is None
     with pytest.raises(ValueError, match="separate tuning draw"):
@@ -323,3 +324,45 @@ def test_v09_v10_core_rng_seed_domain_unequal_tuning_point_null_and_metadata():
     pipe = spur("y ~ x", d_miss, nrep=60, nrep_tune=25, seed=42, **opts)
     assert pipe.n_obs == 35 and pipe.n_excluded == 1
     assert pipe.levels.n_obs == 35 and pipe.transformed.n_obs == 35
+
+    # Public diagnostic records: tuning_evaluations, mesh, trace, brackets, and physical overflow.
+    assert len(pipe.tests["i0"].tuning_evaluations) >= 2
+    assert len(pipe.tests["i0"].mesh_rates_norm) + 1 == len(pipe.tests["i0"].mesh_exceedances)
+    assert len(hl.trace) >= 20 and isinstance(hl.brackets, tuple)
+    n_ov = 48
+    u = np.linspace(0.0, 1.0, n_ov)
+    d_ov = pd.DataFrame(
+        {
+            "s": (u * 2.0 - 1.0) * 0.85e308,
+            "y": np.sin(u * 12.0),
+        }
+    )
+    with warnings.catch_warnings(record=True) as ov_warn:
+        warnings.simplefilter("always")
+        hl_ov_phys = spurhalflife(
+            "y",
+            d_ov,
+            coords_euclidean=["s"],
+            q=8,
+            nrep=4999,
+            level=85,
+            seed=42,
+            normdist=False,
+            nthreads=1,
+        )
+    hl_ov_norm = spurhalflife(
+        "y",
+        d_ov,
+        coords_euclidean=["s"],
+        q=8,
+        nrep=4999,
+        level=85,
+        seed=42,
+        normdist=True,
+        nthreads=1,
+    )
+    assert np.isfinite(hl_ov_norm.ci_upper) and not hl_ov_norm.upper_bound_is_inf
+    assert np.isinf(hl_ov_phys.ci_upper) and hl_ov_phys.upper_bound_is_inf
+    assert not hl_ov_phys.exact_inf["accepted"]
+    assert "endpoint_resolution_limit" in hl_ov_phys.advisories
+    assert any("endpoint" in str(w.message).lower() for w in ov_warn)

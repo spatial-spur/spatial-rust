@@ -65,12 +65,13 @@ program spurhalflife, rclass sortpreserve
         exit
     }
 
-    tempname lower upper diameter info components count ep_info
+    tempname lower upper diameter info components count ep_info tracemat bracketmat
+    tempfile tracefile bracketfile
     matrix `info' = J(1,3,.)
     matrix `components' = J(65,4,.)
     matrix `ep_info' = J(1,9,.)
     _spatial_spur invoke, vars("`coords' `varlist'") sample(`touse') ///
-        command(`"spur_halflife `d' `ll' `q' `nrep' `seed_arg' `level' "`nthreads'" "`use_file'" `lower' `upper' `diameter' `info' `components' `count' `ep_info' `normal'"')
+        command(`"spur_halflife `d' `ll' `q' `nrep' `seed_arg' `level' "`nthreads'" "`use_file'" `lower' `upper' `diameter' `info' `components' `count' `ep_info' `normal' "`tracefile'" "`bracketfile'""')
     local native_hl_status "`r(hl_status)'"
     local units = cond(`"`r(dist_units)'"' != "", `"`r(dist_units)'"', cond(`ll', "meters", "input_units"))
     local count_value = scalar(`count')
@@ -92,6 +93,18 @@ program spurhalflife, rclass sortpreserve
         return matrix components = `components'
     }
     else di as result "Empty confidence set"
+    _spatial_spur loadmat, matrix(`tracemat') file("`tracefile'")
+    capture confirm matrix `tracemat'
+    if !_rc {
+        matrix colnames `tracemat' = t h_norm h_phys exceedance_count b_draws p accepted stage
+        return matrix trace = `tracemat'
+    }
+    _spatial_spur loadmat, matrix(`bracketmat') file("`bracketfile'")
+    capture confirm matrix `bracketmat'
+    if !_rc {
+        matrix colnames `bracketmat' = init_t_lo init_t_hi fin_t_lo fin_t_hi h_lo_norm h_hi_norm h_lo_phys h_hi_phys left_accepted bisection_steps
+        return matrix brackets = `bracketmat'
+    }
     local alldir = `info'[1,2]
     local adv = `info'[1,3]
     _spatial_spur advisory, q(`q') nrep(`nrep') level(`level') alldir(`alldir') flags(`adv')
