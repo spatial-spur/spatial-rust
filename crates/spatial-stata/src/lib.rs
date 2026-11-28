@@ -554,7 +554,7 @@ mod tests {
 
         // Stata latlong: s_1=lat, s_2=lon (meter-native 0.6.0)
         let mut coords_lat_lon = Vec::with_capacity(n * 2);
-        for pair in coords_lon_lat.as_chunks::<2>().0 {
+        for pair in coords_lon_lat.chunks_exact(2) {
             coords_lat_lon.extend_from_slice(&[pair[1], pair[0]]);
         }
         let out_geo = run_model_scpc(

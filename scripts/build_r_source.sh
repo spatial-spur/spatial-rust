@@ -26,6 +26,9 @@ cat > "$rust/Cargo.toml" <<'EOF'
 resolver = "2"
 members = ["crates/spatial-core", "crates/spatial-r"]
 
+[workspace.package]
+rust-version = "1.85"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

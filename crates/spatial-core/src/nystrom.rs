@@ -532,9 +532,7 @@ mod tests {
         let small = [1. / 2.0_f64.sqrt(), -1. / 2.0_f64.sqrt(), 0., 0., 0.];
         for (column, expected) in [(1, large), (2, small)] {
             let dot: f64 = out
-                .as_chunks::<3>()
-                .0
-                .iter()
+                .chunks_exact(3)
                 .zip(expected)
                 .map(|(r, e)| r[column] * e)
                 .sum();
@@ -563,16 +561,12 @@ mod tests {
         let mut p_exact = vec![0.0; n * n];
         let a_sub: Vec<f64> = lb
             .weights
-            .as_chunks::<4>()
-            .0
-            .iter()
+            .chunks_exact(4)
             .flat_map(|r| r[1..].iter().copied())
             .collect();
         let e_sub: Vec<f64> = exact
             .weights
-            .as_chunks::<4>()
-            .0
-            .iter()
+            .chunks_exact(4)
             .flat_map(|r| r[1..].iter().copied())
             .collect();
         let mut a_sub_t = vec![0.0; 3 * n];
@@ -652,9 +646,7 @@ mod tests {
         let (norm_lonlat, perm_lonlat, _) =
             normalize_coords(&lonlat, n, 2, Metric::GreatCircleLonLat).unwrap();
         let latlon: Vec<f64> = lonlat
-            .as_chunks::<2>()
-            .0
-            .iter()
+            .chunks_exact(2)
             .flat_map(|pair| [pair[1], pair[0]])
             .collect();
         let (norm_latlon, perm_latlon, _) =

@@ -877,7 +877,7 @@ fn finalize_scpc_output(
             row[5] = coef[j] + cvfin * se_vec[j];
         }
         if let (Some(out_cvs), Some(uncond_cvs)) = (scpccvs.as_mut(), cvs_uncond.as_ref()) {
-            for row in out_cvs.as_chunks_mut::<4>().0 {
+            for row in out_cvs.chunks_exact_mut(4) {
                 row.copy_from_slice(uncond_cvs);
             }
         }

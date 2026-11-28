@@ -69,7 +69,7 @@ fn copy_finite_f64<D: Dimension>(
     if arr.is_empty() {
         return Ok(Vec::new());
     }
-    if !arr.is_c_contiguous() || !(arr.data() as usize).is_multiple_of(align_of::<f64>()) {
+    if !arr.is_c_contiguous() || (arr.data() as usize) % align_of::<f64>() != 0 {
         return Err(PyValueError::new_err(format!(
             "{name} must be aligned and C-contiguous"
         )));
@@ -332,8 +332,7 @@ fn extract_1d_index_id<'py>(
     kwargs.set_item("requirements", reqs)?;
     let aligned = require_fn.call((raw_arr,), Some(&kwargs))?;
     let arr: PyReadonlyArray1<'py, i64> = aligned.extract()?;
-    if !arr.is_empty()
-        && (!arr.is_c_contiguous() || !(arr.data() as usize).is_multiple_of(align_of::<i64>()))
+    if !arr.is_empty() && (!arr.is_c_contiguous() || (arr.data() as usize) % align_of::<i64>() != 0)
     {
         return Err(PyValueError::new_err(format!(
             "{name} must be aligned and C-contiguous"

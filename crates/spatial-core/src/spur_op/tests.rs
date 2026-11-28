@@ -502,7 +502,7 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
     let pairs = basis::dense_eigenpairs(&mut sigma, 5, 5).unwrap();
     let mut h = [0.0; 25];
     let mut rank = 0;
-    for (vector, &val) in pairs.vectors.as_chunks::<5>().0.iter().zip(&pairs.values) {
+    for (vector, &val) in pairs.vectors.chunks_exact(5).zip(&pairs.values) {
         if val > 1e-10 {
             rank += 1;
             for i in 0..5 {
@@ -519,19 +519,11 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
     for (&actual, expected) in lbm.iter().zip(expected) {
         assert!((actual - expected).abs() < 1e-12);
     }
-    for row in lbm.as_chunks::<2>().0 {
+    for row in lbm.chunks_exact(2) {
         assert!(row[1].abs() < 1e-12);
     }
     assert!((lbm[0] - lbm[2]).abs() < 1e-12);
-    assert!(
-        lbm.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|r| r[0])
-            .sum::<f64>()
-            .abs()
-            < 1e-12
-    );
+    assert!(lbm.chunks_exact(2).map(|r| r[0]).sum::<f64>().abs() < 1e-12);
 
     let iso = run_spur_transform(&SpurTransformRequest {
         kind: SpurTransformKind::Iso { radius: 0.5 },
