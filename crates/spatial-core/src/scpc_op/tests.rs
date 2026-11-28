@@ -2137,3 +2137,34 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
     );
     assert_eq!(crate::calibration::calibrate_geometry_calls(), 1);
 }
+
+#[test]
+fn critical_bracket_endpoints_satisfy_analytic_t2_criterion() {
+    // 3D identity covariance (`width = 3, q = 2`) at `alpha = 0.05`:
+    // P(|T_2| > t) = 1 - t / sqrt(t^2 + 2).
+    let omega = [
+        1.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, //
+        0.0, 0.0, 1.0,
+    ];
+    let t2_tail = |t: f64| 1.0 - t / (t * t + 2.0).sqrt();
+    let mut ws = ProbabilityWorkspace::new(2);
+    for hint in [None, Some(4.302652729986)] {
+        let sol = ws
+            .critical_with_hint(&omega, 3, 2, 0.05, 0.001, hint)
+            .unwrap();
+        assert!(
+            t2_tail(sol.bracket[0]) > 0.05,
+            "invalid lower bracket endpoint for hint={hint:?}: b={:?}, tail={}",
+            sol.bracket,
+            t2_tail(sol.bracket[0])
+        );
+        assert!(
+            t2_tail(sol.bracket[1]) <= 0.05,
+            "invalid upper bracket endpoint for hint={hint:?}: b={:?}, tail={}",
+            sol.bracket,
+            t2_tail(sol.bracket[1])
+        );
+        assert!(sol.bracket[1] - sol.bracket[0] <= 0.001 + 1e-12);
+    }
+}

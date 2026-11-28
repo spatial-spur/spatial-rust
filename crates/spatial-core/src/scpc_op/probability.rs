@@ -352,6 +352,25 @@ impl ProbabilityWorkspace {
         Ok(())
     }
 
+    fn eval_refined(
+        &mut self,
+        omega: &[f64],
+        width: usize,
+        cv: f64,
+        level: f64,
+    ) -> Result<ProbabilityEval, CoreError> {
+        let mut ev = self.evaluate_with_tail(omega, width, cv, TailKind::Strict, 1.0)?;
+        for scale in [0.05, 0.005] {
+            if ev.probability + ev.error_estimate <= level
+                || ev.probability - ev.error_estimate > level
+            {
+                break;
+            }
+            ev = self.evaluate_with_tail(omega, width, cv, TailKind::Strict, scale)?;
+        }
+        Ok(ev)
+    }
+
     /// Warm-started bidirectional error-aware critical-value solver over `omegas` (NO Student-t floor).
     pub(super) fn critical_with_hint(
         &mut self,
@@ -373,12 +392,10 @@ impl ProbabilityWorkspace {
         // First validate every covariance point (catches zero-denominator / PSD errors up front).
         self.check_family_nondegenerate(omegas, width)?;
 
-        let rel_tol = 1.0;
         let start = cv_hint_t
             .filter(|&v| v.is_finite() && v > 0.0)
             .map_or(2.0 / root_q, |v| v / root_q);
 
-        // Helper checking error-aware strict upper / lower endpoint criteria on a single omega.
         let is_valid_upper =
             |ev: ProbabilityEval| -> bool { ev.probability + ev.error_estimate <= level };
         let is_valid_lower =
@@ -386,14 +403,27 @@ impl ProbabilityWorkspace {
 
         // Check global family at `start` to establish an initial direction cleanly.
         let (init_max, init_idx) =
-            self.maximum_with_tail(omegas, width, start, TailKind::Strict, None, rel_tol, true)?;
+            self.maximum_with_tail(omegas, width, start, TailKind::Strict, None, 1.0, true)?;
+        let init_refined = (!is_valid_upper(init_max))
+            .then(|| {
+                self.eval_refined(
+                    &omegas[init_idx * matrix_size..(init_idx + 1) * matrix_size],
+                    width,
+                    start,
+                    level,
+                )
+            })
+            .transpose()?
+            .filter(|&ev| is_valid_lower(ev));
 
-        let (mut cv0, mut cv1, mut active) = if is_valid_upper(init_max) {
-            // Search downward until some covariance violates `level`, or we hit 0 (atom below cv=0).
+        let (mut cv0, mut cv1, mut active) = if init_refined.is_some() {
+            (start, start, init_idx)
+        } else {
+            // Search downward until some covariance is certified > level, or hit 0.
             let mut upper = start;
             let mut lower = start * 0.5;
             let mut found_lower = false;
-            let mut lower_idx = init_idx;
+            let mut low_idx = init_idx;
             for _ in 0..2048 {
                 if lower <= f64::MIN_POSITIVE {
                     let (zmax, zidx) = self.maximum_with_tail(
@@ -402,7 +432,7 @@ impl ProbabilityWorkspace {
                         0.0,
                         TailKind::Strict,
                         None,
-                        rel_tol,
+                        1.0,
                         true,
                     )?;
                     if is_valid_upper(zmax) {
@@ -413,7 +443,7 @@ impl ProbabilityWorkspace {
                         });
                     }
                     lower = 0.0;
-                    lower_idx = zidx;
+                    low_idx = zidx;
                     found_lower = true;
                     break;
                 }
@@ -423,25 +453,33 @@ impl ProbabilityWorkspace {
                     lower,
                     TailKind::Strict,
                     None,
-                    rel_tol,
+                    1.0,
                     true,
                 )?;
-                if !is_valid_upper(m_eval) {
-                    lower_idx = m_idx;
-                    found_lower = true;
-                    break;
+                if is_valid_upper(m_eval) {
+                    upper = lower;
+                    lower *= 0.5;
+                } else {
+                    let refined = self.eval_refined(
+                        &omegas[m_idx * matrix_size..(m_idx + 1) * matrix_size],
+                        width,
+                        lower,
+                        level,
+                    )?;
+                    if is_valid_lower(refined) {
+                        low_idx = m_idx;
+                        found_lower = true;
+                        break;
+                    }
+                    lower *= 0.5;
                 }
-                upper = lower;
-                lower *= 0.5;
             }
             if !found_lower {
                 return Err(CoreError::numerical_accuracy(
                     "failed to locate lower rejection bracket for SCPC critical value",
                 ));
             }
-            (lower, upper, lower_idx)
-        } else {
-            (start, start, init_idx)
+            (lower, upper, low_idx)
         };
 
         let mut converged = false;
@@ -450,26 +488,15 @@ impl ProbabilityWorkspace {
         for _ in 0..=grid_count + 8 {
             let omega = &omegas[active * matrix_size..(active + 1) * matrix_size];
 
-            // Ensure lower bracket strictly rejects (error-aware or refined).
-            let mut ev0 = self.evaluate_with_tail(omega, width, cv0, TailKind::Strict, rel_tol)?;
-            if !is_valid_lower(ev0) {
-                ev0 = self.evaluate_with_tail(omega, width, cv0, TailKind::Strict, 0.05)?;
-                if !is_valid_lower(ev0) && ev0.probability <= level {
-                    // `active` already fell below `level` at `cv0`; step `cv1` down to `cv0`
-                    // if valid, or trigger full family re-check.
-                    if is_valid_upper(ev0) {
-                        cv1 = cv0;
-                    }
-                }
-            }
-
             // Expand cv1 upward if needed until `active` satisfies upper error-aware bound.
-            let mut ev1 = self.evaluate_with_tail(omega, width, cv1, TailKind::Strict, rel_tol)?;
+            let mut ev1 = self.eval_refined(omega, width, cv1, level)?;
             for iter in 0..1024 {
                 if is_valid_upper(ev1) {
                     break;
                 }
-                cv0 = cv1;
+                if is_valid_lower(ev1) {
+                    cv0 = cv1;
+                }
                 cv1 = if cv1 == 0.0 {
                     1.0 / root_q
                 } else if iter < 32 {
@@ -482,10 +509,7 @@ impl ProbabilityWorkspace {
                         "SCPC critical value upper bracket overflowed",
                     ));
                 }
-                ev1 = self.evaluate_with_tail(omega, width, cv1, TailKind::Strict, rel_tol)?;
-                if !is_valid_upper(ev1) && ev1.probability + 0.05 * ev1.error_estimate <= level {
-                    ev1 = self.evaluate_with_tail(omega, width, cv1, TailKind::Strict, 0.05)?;
-                }
+                ev1 = self.eval_refined(omega, width, cv1, level)?;
             }
             if !is_valid_upper(ev1) {
                 return Err(CoreError::calibration(
@@ -493,7 +517,7 @@ impl ProbabilityWorkspace {
                 ));
             }
 
-            // Bisect inside `[cv0, cv1]` maintaining error-aware bounds.
+            // Bisect inside `[cv0, cv1]` maintaining certified endpoints on both sides.
             while cv1 - cv0 > tol {
                 let mid = cv0 + 0.5 * (cv1 - cv0);
                 if mid == cv0 || mid == cv1 {
@@ -501,18 +525,12 @@ impl ProbabilityWorkspace {
                         "SCPC critical value bisection stagnated before meeting tolerance",
                     ));
                 }
-                let mut ev_mid =
-                    self.evaluate_with_tail(omega, width, mid, TailKind::Strict, rel_tol)?;
-                if !is_valid_lower(ev_mid) && !is_valid_upper(ev_mid) {
-                    ev_mid = self.evaluate_with_tail(omega, width, mid, TailKind::Strict, 0.05)?;
-                }
+                let ev_mid = self.eval_refined(omega, width, mid, level)?;
                 if is_valid_lower(ev_mid) {
                     cv0 = mid;
                 } else if is_valid_upper(ev_mid) {
                     cv1 = mid;
                     ev1 = ev_mid;
-                } else if ev_mid.probability > level {
-                    cv0 = mid;
                 } else {
                     return Err(CoreError::numerical_accuracy(
                         "SCPC critical value bisection could not separate bracket within quadrature error",
@@ -520,37 +538,47 @@ impl ProbabilityWorkspace {
                 }
             }
 
-            // Certify ALL covariances in `omegas` at `cv1` using error-aware check.
-            let (max_ev, max_i) = self.maximum_with_tail(
-                omegas,
-                width,
-                cv1,
-                TailKind::Strict,
-                Some((ev1, active)),
-                rel_tol,
-                true,
-            )?;
-            let max_ev_checked = if !is_valid_upper(max_ev)
-                && (max_ev.probability - level).abs() <= max_ev.error_estimate
-            {
-                self.evaluate_with_tail(
-                    &omegas[max_i * matrix_size..(max_i + 1) * matrix_size],
-                    width,
-                    cv1,
-                    TailKind::Strict,
-                    0.05,
-                )?
-            } else {
-                max_ev
-            };
-
-            if is_valid_upper(max_ev_checked) {
-                converged = true;
-                final_idx = max_i;
-                break;
+            // Certify EVERY covariance in `omegas` at `cv1`, tracking worst failing member.
+            let mut worst_fail: Option<(usize, ProbabilityEval)> = None;
+            let mut worst_ok_idx = active;
+            let mut worst_ok_score = ev1.probability + ev1.error_estimate;
+            for i in 0..grid_count {
+                let ev = if i == active {
+                    ev1
+                } else {
+                    let om_i = &omegas[i * matrix_size..(i + 1) * matrix_size];
+                    let raw = self.evaluate_with_tail(om_i, width, cv1, TailKind::Strict, 1.0)?;
+                    if is_valid_upper(raw) {
+                        raw
+                    } else {
+                        self.eval_refined(om_i, width, cv1, level)?
+                    }
+                };
+                let score = ev.probability + ev.error_estimate;
+                if is_valid_upper(ev) {
+                    if score > worst_ok_score {
+                        worst_ok_score = score;
+                        worst_ok_idx = i;
+                    }
+                } else if worst_fail
+                    .as_ref()
+                    .is_none_or(|(_, prev)| score > prev.probability + prev.error_estimate)
+                {
+                    worst_fail = Some((i, ev));
+                }
             }
-            active = max_i;
-            cv0 = cv1;
+
+            let Some((worst_i, worst_ev)) = worst_fail else {
+                converged = true;
+                final_idx = worst_ok_idx;
+                break;
+            };
+            active = worst_i;
+            if is_valid_lower(worst_ev) {
+                cv0 = cv1;
+            } else {
+                cv1 += tol.max(1e-12);
+            }
         }
 
         if !converged {
