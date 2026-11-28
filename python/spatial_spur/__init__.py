@@ -5,6 +5,7 @@ from importlib.metadata import PackageNotFoundError, version
 from ._native import TiedEigenspaceError, build_info
 from .scpc import SCPCResult, scpc
 from .spur import (
+    HalfLifePointResult,
     HalfLifeResult,
     PipelineResult,
     Simulation,
@@ -12,6 +13,7 @@ from .spur import (
     load_chetty_data,
     spur,
     spurhalflife,
+    spurhalflife_point,
     spurtest,
     spurtest_i0,
     spurtest_i0resid,
@@ -27,6 +29,7 @@ except PackageNotFoundError:
     __version__ = build_info().get("package_version", "0.6.0")
 
 __all__ = [
+    "HalfLifePointResult",
     "HalfLifeResult",
     "PipelineResult",
     "SCPCResult",
@@ -39,6 +42,7 @@ __all__ = [
     "scpc",
     "spur",
     "spurhalflife",
+    "spurhalflife_point",
     "spurtest",
     "spurtest_i0",
     "spurtest_i0resid",

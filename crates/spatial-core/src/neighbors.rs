@@ -1,7 +1,9 @@
-//! Exact metric searches with conservative pruning near floating-point ties.
+//! Exact metric searches with pure 1e-11 distance-relative tie tolerance (`spec/0.6.0/half-life-and-transforms.md` §7.3–7.4).
 
 use crate::distance::{Distances, Locations};
 use crate::CoreError;
+
+const NN_TIE_REL_TOL: f64 = 1e-11;
 
 struct Node {
     point: usize,
@@ -14,8 +16,6 @@ pub(crate) struct NeighborIndex<'a> {
     distances: Distances<'a>,
     locations: Locations,
     observations: Vec<Vec<usize>>,
-    resolution: Vec<f64>,
-    max_resolution: f64,
     root: Option<Box<Node>>,
 }
 
@@ -80,8 +80,8 @@ impl Node {
         if let Some(first) = first {
             first.search(distances, query, limit, visit)?;
         }
-        // The trigonometric distance is ill-conditioned near antipodes. Use
-        // a conservative pruning allowance, then compare actual distances.
+        // Conservative spherical/metric triangle-inequality pruning margin;
+        // final membership always uses exact computed distances below.
         let margin = 4.0 * f64::EPSILON.sqrt() * distance.max(self.split);
         if (distance - self.split).abs() <= *limit + margin {
             if let Some(second) = second {
@@ -97,26 +97,21 @@ impl<'a> NeighborIndex<'a> {
         let locations = distances.locations();
         let mut points = locations.representatives.clone();
         let root = Node::build(&mut points, &distances)?;
-        let mut observations = vec![Vec::new(); points.len()];
+        let mut observations = vec![Vec::new(); locations.representatives.len()];
         for (i, &site) in locations.ids.iter().enumerate() {
             observations[site].push(i);
         }
-        let resolution: Vec<_> = locations
-            .representatives
-            .iter()
-            .map(|&i| distances.rounding_resolution(i))
-            .collect();
-        let max_resolution = resolution.iter().copied().fold(0.0, f64::max);
         Ok(Self {
             distances,
             locations,
             observations,
-            resolution,
-            max_resolution,
             root,
         })
     }
 
+    /// Nearest distinct-location neighbors using the pure distance-relative rule
+    /// `D_ij - delta_i <= 1e-11 * delta_i`, giving equal observation weight to every
+    /// observation at tied nearest locations while excluding co-located sites.
     pub fn nearest(&self, i: usize, result: &mut Vec<usize>) -> Result<(), CoreError> {
         if self.observations.len() < 2 {
             return Err(CoreError::invalid_input(
@@ -124,24 +119,19 @@ impl<'a> NeighborIndex<'a> {
             ));
         }
         let query = self.locations.ids[i];
-        let i = self.locations.representatives[query];
-        let mut best = (f64::INFINITY, query);
+        let rep_i = self.locations.representatives[query];
+        let mut delta_i = f64::INFINITY;
         let mut limit = f64::INFINITY;
         self.root.as_ref().expect("nonempty index").search(
             &self.distances,
-            i,
+            rep_i,
             &mut limit,
             &mut |j, d, limit| {
                 let site = self.locations.ids[j];
                 if site != query {
-                    if d < best.0
-                        || (d == best.0 && self.resolution[site] > self.resolution[best.1])
-                    {
-                        best = (d, site);
-                        *limit = d
-                            + 16.0 * f64::EPSILON * d
-                            + self.resolution[query]
-                            + self.max_resolution;
+                    if d < delta_i {
+                        delta_i = d;
+                        *limit = d * (1.0 + 2.0 * NN_TIE_REL_TOL);
                     }
                     if d <= *limit {
                         result.push(site);
@@ -149,10 +139,17 @@ impl<'a> NeighborIndex<'a> {
                 }
             },
         )?;
-        let tolerance = 16.0 * f64::EPSILON * best.0 + self.resolution[query];
+        if !delta_i.is_finite() || delta_i <= 0.0 {
+            return Err(CoreError::numerical_accuracy(
+                "nearest distinct-location distance collapsed to zero",
+            ));
+        }
+        let tol = NN_TIE_REL_TOL * delta_i;
         result.retain(|&site| {
-            let d = self.distances.pair(i, self.locations.representatives[site]);
-            d - best.0 <= tolerance + self.resolution[site].max(self.resolution[best.1])
+            let d = self
+                .distances
+                .pair(rep_i, self.locations.representatives[site]);
+            (d - delta_i) <= tol
         });
         let sites = std::mem::take(result);
         result.extend(
@@ -164,10 +161,11 @@ impl<'a> NeighborIndex<'a> {
         Ok(())
     }
 
+    /// Strict isotropic radius search: `N_i(b) = {j != i : D_ij < b}` (co-located distinct rows included).
     pub fn within(&self, i: usize, radius: f64, result: &mut Vec<usize>) -> Result<(), CoreError> {
         let site = self.locations.ids[i];
         let query = self.locations.representatives[site];
-        let mut limit = radius;
+        let mut limit = radius * (1.0 + 1e-11);
         self.root.as_ref().expect("nonempty index").search(
             &self.distances,
             query,

@@ -26,6 +26,8 @@ program spurtransform, rclass sortpreserve
     _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads')
     local provider "`r(provider)'"
     local specification "`r(specification)'"
+    local profile_id "`r(profile)'"
+    local rng_id "`r(rng_id)'"
 
     local source
     foreach v of local varlist {
@@ -59,12 +61,15 @@ program spurtransform, rclass sortpreserve
             local coords `r(coords)'
             local d = r(d)
         }
+        quietly count if `touse'
+        local n_kept = r(N)
         local variables : word count `varlist'
         _spatial_spur invoke, vars("`coords' `groups' `varlist' `source'") sample(`touse') ///
             command(`"spur_transform `d' `transformation' `ll' "`radius'" `cluster' `variables' "`nthreads'""')
     }
     else {
         marksample selected, novarlist
+        local n_kept .
         local i = 0
         foreach v of local varlist {
             local ++i
@@ -89,9 +94,18 @@ program spurtransform, rclass sortpreserve
         }
     }
     _spatial_spur commit, outputs("`outputs'") source("`source'") `replace'
+    if !missing(scalar(_native_tr_rank)) return scalar whitening_rank = scalar(_native_tr_rank)
+    return scalar isolated_count = scalar(_native_tr_iso_cnt)
+    if !missing(`n_kept') {
+        return scalar n_obs = `n_kept'
+        return scalar n_excluded = _N - `n_kept'
+    }
     return local outputs "`outputs'"
     return local transformation "`transformation'"
+    return local distance_units = cond(`ll', "meters", "coordinate units")
     return local backend "rust"
     return local specification "`specification'"
+    return local profile_id "`profile_id'"
+    return local rng_id "`rng_id'"
     return local provider "`provider'"
 end

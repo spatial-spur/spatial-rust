@@ -24,10 +24,11 @@
 {synoptline}
 {synopt :{opt q(#)}}number of low-frequency spatial directions ({cmd:2 <= q <= 100}); default is {cmd:15}{p_end}
 {synopt :{opt nr:ep(#)}}number of Monte Carlo draws; default is {cmd:100000}{p_end}
-{synopt :{opt seed(#)}}random seed in {cmd:[0, 2147483647]}; default is {cmd:42}{p_end}
+{synopt :{opt seed(#)}}random seed in {cmd:[0, 4294967295]}; default is {cmd:42}{p_end}
 {synopt :{opt level(#)}}confidence level in {cmd:(0, 100)}; default is {cmd:95}{p_end}
+{synopt :{opt h0(string)}}point-null half-life value in {cmd:[0, inf]} (in coordinate units/meters, or diameters with {opt normdist}){p_end}
 {synopt :{opt lat:long}}interpret {cmd:s_1}, {cmd:s_2} as latitude and longitude in degrees{p_end}
-{synopt :{opt norm:dist}}report endpoints divided by sample diameter instead of raw coordinate units / meters{p_end}
+{synopt :{opt norm:dist}}report endpoints (or interpret {opt h0()}) divided by sample diameter{p_end}
 {synopt :{opt back:end(string)}}native backend ({cmd:rust} or {cmd:auto}){p_end}
 {synopt :{opt nt:hreads(#)}}thread count override for the Rust backend{p_end}
 {synopt :{opt drawfile(filename)}}precomputed little-endian float64 draws of dimension {cmd:q x nrep}{p_end}
@@ -63,14 +64,17 @@ By default, endpoints are expressed in coordinate units (or meters with {opt lat
 {synopt:{cmd:r(n_components)}}number of connected intervals in the confidence set{p_end}
 {synopt:{cmd:r(empty)}, {cmd:r(unbounded)}}indicators for an empty or right-unbounded confidence set{p_end}
 {synopt:{cmd:r(tied)}, {cmd:r(all_directions)}}eigenspace tie and direction retention indicators{p_end}
+{synopt:{cmd:r(exact_zero_evaluated)}, {cmd:r(exact_zero_accepted)}, {cmd:r(lower_bound_is_zero)}}exact zero endpoint evaluation/acceptance and boundary indicators{p_end}
+{synopt:{cmd:r(exact_inf_evaluated)}, {cmd:r(exact_inf_accepted)}, {cmd:r(upper_bound_is_inf)}}exact infinity endpoint evaluation/acceptance and boundary indicators{p_end}
+{synopt:{cmd:r(quadrature_panels)}, {cmd:r(quadrature_nodes)}}Gauss-Legendre quadrature configuration{p_end}
 {synopt:{cmd:r(n_obs)}, {cmd:r(n_sites)}}observation and site counts{p_end}
 {synopt:{cmd:r(q)}, {cmd:r(nrep)}, {cmd:r(level)}, {cmd:r(normdist)}}specification parameters{p_end}
 {synopt:{cmd:r(seed)}}seed used when {opt drawfile()} is not given{p_end}
 
 {p2col 5 22 26 2: Macros}{p_end}
+{synopt:{cmd:r(status)}, {cmd:r(bypass_reason)}}half-life search status or point-null bypass label{p_end}
 {synopt:{cmd:r(distance_units)}}{cmd:meters} or {cmd:coordinate units}{p_end}
-{synopt:{cmd:r(normalization)}}{cmd:sample diameter}{p_end}
-{synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(provider)}}Rust runtime metadata{p_end}
+{synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(profile_id)}, {cmd:r(rng_id)}, {cmd:r(provider)}}Rust runtime and 0.6.0 metadata{p_end}
 
 {p2col 5 22 26 2: Matrices}{p_end}
 {synopt:{cmd:r(components)}}{it:n_components} x 2 matrix of component bounds ({cmd:lower upper}) when non-empty{p_end}

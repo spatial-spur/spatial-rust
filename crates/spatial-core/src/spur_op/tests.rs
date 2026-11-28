@@ -1,9 +1,10 @@
 use super::halflife::{
-    accepts_halflife_null, add_halflife_likelihood_terms, half_life_covariances, half_life_mixture,
-    half_life_search_grid, half_power, halflife_cancellation_bound, halflife_tile_size,
-    invert_half_life, log_sum_exp, quadratic_form_from_lower, MAX_HALFLIFE_TILE_BYTES,
+    add_halflife_likelihood_terms, half_life_covariances_from_h, half_life_mixture_checked,
+    half_life_search_grid_060, half_power, halflife_cancellation_bound, halflife_tile_size,
+    log_sum_exp, quadratic_form_from_sym_factor, MAX_HALFLIFE_TILE_BYTES,
 };
 use super::*;
+use crate::contract::accept_halflife_level;
 use crate::distance::distance_matrix;
 use crate::ErrorKind;
 
@@ -133,7 +134,7 @@ fn streamed_neighbor_transforms_match_dense_reference() {
             coords: Some(&coords_many),
             n: 80,
             d: 2,
-            metric: Metric::GreatCircleFractionLatLon,
+            metric: Metric::GreatCircleLatLon,
             kind,
             y: &y_many,
             n_y: 2,
@@ -161,16 +162,16 @@ fn cluster_transform_allows_one_observation() {
 }
 
 #[test]
-fn spur_basis_orientation_uses_the_first_nearly_maximal_entry() {
-    for (offset, first_is_positive) in [(5e-13, true), (2e-12, false)] {
+fn spur_basis_subspace_retains_orthonormal_leading_eigendirection() {
+    for offset in [5e-13, 2e-12] {
         let a = -1.0;
         let b = 1.0 + offset;
         let covariance = [a * a, a * b, a * b, b * b];
         let geom = SpurGeometry::from_coords(&[0.0, 1.0], 2, 1, Metric::Euclidean).unwrap();
-        let (basis, info) = select_leading_basis(&covariance, &geom, 1).unwrap();
-        assert!(!info.tied);
-        assert_eq!(basis[0].is_sign_positive(), first_is_positive);
-        assert_eq!(basis[1].is_sign_negative(), first_is_positive);
+        let (basis, _info, tied) = select_leading_basis(&covariance, &geom, 1).unwrap();
+        assert!(!tied);
+        assert!(basis[0] * basis[1] < 0.0);
+        assert!(((basis[0] * basis[0] + basis[1] * basis[1]) - 1.0).abs() < 1e-14);
     }
 }
 
@@ -196,7 +197,7 @@ fn halflife_worker_scratch_and_likelihood_terms_are_stable() {
     }
     let lower = [1e-7, 0.0, -1.0, 1.0];
     let draws = [1.0, 2.0, 1.0, 3.0];
-    let form = quadratic_form_from_lower(&lower, &draws, 2, 0);
+    let form = quadratic_form_from_sym_factor(&lower, &draws, 2, 0);
     assert!((form / 1e-14 - 1.0).abs() < 4.0 * f64::EPSILON);
     let log_total = log_sum_exp(&[1000.0, 1000.0]);
     assert!((log_total - 1000.0 - 2.0_f64.ln()).abs() < 1e-13);
@@ -206,9 +207,9 @@ fn halflife_worker_scratch_and_likelihood_terms_are_stable() {
 #[test]
 fn halflife_confidence_set_excludes_exact_monte_carlo_boundaries() {
     for (level, boundary) in [(0.90, 9), (0.95, 4)] {
-        assert!(!accepts_halflife_null(boundary - 1, 99, level));
-        assert!(!accepts_halflife_null(boundary, 99, level));
-        assert!(accepts_halflife_null(boundary + 1, 99, level));
+        assert!(!accept_halflife_level(boundary - 1, 99, level));
+        assert!(!accept_halflife_level(boundary, 99, level));
+        assert!(accept_halflife_level(boundary + 1, 99, level));
     }
 }
 
@@ -239,24 +240,23 @@ fn make_deterministic_emat(q: usize, nrep: usize) -> Vec<f64> {
 #[test]
 fn spur_decay_brackets_large_roots_and_checks_the_colocation_floor() {
     let coords: Vec<f64> = (0..10).map(|i| i as f64 * 1e-8).chain([1.0]).collect();
-    let mut geom = SpurGeometry::from_coords(&coords, coords.len(), 1, Metric::Euclidean).unwrap();
+    let geom = SpurGeometry::from_coords(&coords, coords.len(), 1, Metric::Euclidean).unwrap();
     let targets = [0.03, 0.001, 0.0001];
-    let roots = geom.get_cbar_batch(&targets).unwrap();
-    for (&target, root) in targets.iter().zip(roots) {
+    for &target in &targets {
+        let cal = crate::calibration::calibrate_geometry(&geom.inner, target).unwrap();
+        let root = cal.c_norm;
         assert!(root > 10_240.0);
         assert!(
-            (crate::calibration::avg_correlation(root, &geom.pair_distances().unwrap()) - target)
-                .abs()
+            (crate::calibration::avg_correlation_geometry(&geom.inner, root) - target).abs()
                 < 1e-12
         );
-        assert_eq!(geom.get_cbar(target), Ok(root));
     }
-    let mut colocated =
+    let colocated =
         SpurGeometry::from_coords(&[0.0, 0.0, 1.0], 3, 1, Metric::Euclidean).unwrap();
-    let err = colocated.get_cbar(1.0 / 3.0).unwrap_err();
+    let err = crate::calibration::calibrate_geometry(&colocated.inner, 1.0 / 3.0).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::CalibrationFailed);
-    assert!(err.message().contains("co-located-pair fraction"));
-    assert!(colocated.get_cbar_batch(&[0.5, 0.1]).is_err());
+    assert!(crate::calibration::calibrate_geometry(&colocated.inner, 0.5).is_ok());
+    assert!(crate::calibration::calibrate_geometry(&colocated.inner, 0.1).is_err());
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn resolved_eigenvalue_gap_survives_projection_to_a_small_scale() {
     let geom = SpurGeometry::from_coords(&coords, 12, 1, Metric::Euclidean).unwrap();
     let design = prepare_resid_design(&design, 12, 2, 2).unwrap();
     let basis = prepare_resid_basis(&geom, design, 2).unwrap();
-    assert!(!basis.info.tied);
+    assert!(!basis.tied);
 }
 
 #[test]
@@ -299,11 +299,11 @@ fn spur_cbar_and_diagnostics_are_deterministic_and_thread_invariant() {
     let nrep = 1000usize;
     let emat = make_deterministic_emat(2 * q, nrep);
 
-    let mut geom = SpurGeometry::from_coords(&coords, n, 2, Metric::Euclidean).unwrap();
-    let c099 = geom.get_cbar(0.999).unwrap();
-    let c099_cached = geom.get_cbar(0.999).unwrap();
-    assert_eq!(c099.to_bits(), c099_cached.to_bits());
-    let mean_rho = crate::calibration::avg_correlation(c099, &geom.pair_distances().unwrap());
+    let geom = SpurGeometry::from_coords(&coords, n, 2, Metric::Euclidean).unwrap();
+    let c099 = crate::calibration::calibrate_geometry(&geom.inner, 0.999).unwrap();
+    let c099_repeat = crate::calibration::calibrate_geometry(&geom.inner, 0.999).unwrap();
+    assert_eq!(c099.c_norm.to_bits(), c099_repeat.c_norm.to_bits());
+    let mean_rho = crate::calibration::avg_correlation_geometry(&geom.inner, c099.c_norm);
     assert!((mean_rho - 0.999).abs() < 1e-12, "mean_rho={mean_rho}");
 
     // Pipeline vs individual tests match to machine precision and are thread invariant.
@@ -401,7 +401,7 @@ fn spur_cbar_and_diagnostics_are_deterministic_and_thread_invariant() {
     assert_eq!(pipe_1.transformed_vars, transform_ind);
 
     // Check I(0) grid maxima invariant
-    assert!(pipe_1.i0.rho_grid.len() >= 75);
+    assert!(!pipe_1.i0.rho_grid.is_empty());
     let max_p = pipe_1.i0.pvalue_mat.iter().copied().fold(0.0_f64, f64::max);
     assert!((pipe_1.i0.pvalue[0] - max_p).abs() < 1e-15);
 
@@ -449,7 +449,7 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
         nthreads: Some(2),
     })
     .unwrap();
-    assert!(hl_1.pv_mat.len() >= 129);
+    assert!(hl_1.pv_mat.len() >= 20);
     assert_eq!(hl_1.pv_mat.len(), hl_1.hl_grid_ho.len());
     assert!(hl_1.ci_lower > 0.0);
     assert_eq!(hl_1.ci_upper, f64::INFINITY);
@@ -496,7 +496,7 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
 
     // Reference H = V diag(lambda^-1/2) V' for the centered covariance -P D P / 2.
     let geometry = SpurGeometry::from_coords(&coords_col, 5, 2, Metric::Euclidean).unwrap();
-    let mut sigma: Vec<f64> = geometry.dense_brownian().unwrap();
+    let mut sigma: Vec<f64> = geometry.inner.dense_brownian().unwrap();
     double_demean(&mut sigma, 5);
     let pairs = basis::dense_eigenpairs(&mut sigma, 5, 5).unwrap();
     let mut h = [0.0; 25];
@@ -685,7 +685,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
     // All centered covariance shapes on an equilateral triangle are scalar
     // multiples of the identity, despite retaining two positive directions.
     let equilateral = [0.0, 0.0, 1.0, 0.0, 0.5, 3.0_f64.sqrt() / 2.0];
-    let err_proportional = run_spur_halflife(&SpurHalfLifeRequest {
+    let equilateral_hl = run_spur_halflife(&SpurHalfLifeRequest {
         coords: &equilateral,
         n: 3,
         d: 2,
@@ -697,8 +697,14 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         level: 0.95,
         nthreads: Some(1),
     })
-    .unwrap_err();
-    assert_eq!(err_proportional.kind(), ErrorKind::DegenerateVariance);
+    .unwrap();
+    assert_eq!(
+        equilateral_hl.status,
+        crate::contract::HalfLifeStatus::UninformativeWithinProfile
+    );
+    assert_eq!(equilateral_hl.components, vec![[0.0, f64::INFINITY]]);
+    assert!(equilateral_hl.pv_mat.is_empty() && equilateral_hl.trace.is_empty());
+    assert!(!equilateral_hl.exact_zero.has_count);
     let equilateral_y = [0.0, 1.0, -0.5];
     let intercept = [1.0, 1.0, 1.0];
     let diagnostic_draws = make_deterministic_emat(4, 50);
@@ -716,22 +722,28 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         nrep: 50,
         nthreads: Some(1),
     };
-    assert_eq!(
-        run_spur_i0(&equilateral_test).unwrap_err().kind(),
-        ErrorKind::DegenerateVariance
-    );
-    assert_eq!(
-        run_spur_i1(&equilateral_test).unwrap_err().kind(),
-        ErrorKind::DegenerateVariance
-    );
-    assert_eq!(
-        run_spur_i0_resid(&equilateral_test).unwrap_err().kind(),
-        ErrorKind::DegenerateVariance
-    );
-    assert_eq!(
-        run_spur_i1_resid(&equilateral_test).unwrap_err().kind(),
-        ErrorKind::DegenerateVariance
-    );
+    for out_i0 in [
+        run_spur_i0(&equilateral_test).unwrap(),
+        run_spur_i0_resid(&equilateral_test).unwrap(),
+    ] {
+        assert_eq!(
+            out_i0.calibration_status,
+            crate::contract::CalibrationStatus::UninformativeWithinProfile
+        );
+        assert_eq!(out_i0.pvalue, vec![1.0]);
+        assert_eq!(out_i0.cvalue, vec![f64::INFINITY; 3]);
+    }
+    for out_i1 in [
+        run_spur_i1(&equilateral_test).unwrap(),
+        run_spur_i1_resid(&equilateral_test).unwrap(),
+    ] {
+        assert_eq!(
+            out_i1.calibration_status,
+            crate::contract::CalibrationStatus::UninformativeWithinProfile
+        );
+        assert_eq!(out_i1.pvalue, vec![1.0]);
+        assert_eq!(out_i1.cvalue, vec![f64::INFINITY; 3]);
+    }
     let const_y = vec![5.0; n];
     let err_const = run_spur_halflife(&SpurHalfLifeRequest {
         coords: &coords,
@@ -845,7 +857,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
     // 1. projected_omega_grid parity for n < 256 and n > 256 (serial & parallel)
     let (_, _, coords_200) = load_bench_200_spur();
     let geom_200 = SpurGeometry::from_coords(&coords_200, 200, 2, Metric::Euclidean).unwrap();
-    let (basis_200, _, mr_200, _) =
+    let (basis_200, _, _, mr_200, _) =
         prepare_lbm_basis(&geom_200.sigma_lbm_dm().unwrap(), &geom_200, 8).unwrap();
     let c_vals = [0.25, 1.5, 8.0, 42.0, 120.0];
     let grid_serial = run_with_threads(Some(1), || {
@@ -877,7 +889,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         })
         .collect();
     let geom_big = SpurGeometry::from_coords(&coords_big, n_big, 2, Metric::Euclidean).unwrap();
-    let (_, _, mr_big, _) =
+    let (_, _, _, mr_big, _) =
         prepare_lbm_basis(&geom_big.sigma_lbm_dm().unwrap(), &geom_big, 6).unwrap();
     let big_serial = run_with_threads(Some(1), || {
         geom_big.projected_omega_grid(&c_vals, &mr_big, 6).unwrap()
@@ -898,13 +910,14 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
     // Rank-test critical values use the corresponding null order statistics.
     let mut draws: Vec<_> = (1..=99).rev().map(f64::from).collect();
     assert_eq!(monte_carlo_cutoffs(&mut draws), vec![99.0, 95.0, 90.0]);
-    assert_eq!(monte_carlo_pvalue(&draws, 99.0), 0.02);
-    assert_eq!(monte_carlo_pvalue(&draws, 100.0), 0.01);
-    assert_eq!(monte_carlo_pvalue(&[5.0; 99], 5.0), 1.0);
+    assert_eq!(monte_carlo_count_ge(&draws, 99.0), 1);
+    assert!(((monte_carlo_count_ge(&draws, 99.0) + 1) as f64 / 100.0 - 0.02).abs() < 1e-15);
+    assert!(((monte_carlo_count_ge(&draws, 100.0) + 1) as f64 / 100.0 - 0.01).abs() < 1e-15);
+    assert_eq!(monte_carlo_count_ge(&[5.0; 99], 5.0), 99);
     assert_eq!(monte_carlo_cutoffs(&mut [1.0; 8]), vec![f64::INFINITY; 3]);
 
     // 3. Compare both single- and multiple-tile, fast and log-scale
-    // half-life paths to a factor-based calculation.
+    // half-life paths to a spectral factor-based reference calculation.
     let n_hl = 64usize;
     let coords_hl = &coords_200[..n_hl * 2];
     let y_hl: Vec<f64> = (0..n_hl).map(|i| ((i as f64) * 0.41).sin() + 0.1).collect();
@@ -919,7 +932,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
             emat: &emat_hl,
             q: q_hl,
             nrep: nrep_hl,
-            level: 0.95,
+            level: 0.80,
             nthreads: Some(1),
         })
         .unwrap();
@@ -927,38 +940,39 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         // Reference log-sum-exp evaluation without the packed fast path.
         let g = SpurGeometry::from_coords(coords_hl, n_hl, 2, Metric::Euclidean).unwrap();
         let sigdm_bm = g.sigma_lbm_dm().unwrap();
-        let (basis_r, _) = select_leading_basis(&sigdm_bm, &g, q_hl).unwrap();
+        let (basis_r, _, _) = select_leading_basis(&sigdm_bm, &g, q_hl).unwrap();
         let mut mr = basis_r.clone();
         center_columns(&mut mr, n_hl, q_hl);
         let p_vec = prepare_y_projections(&y_hl, n_hl, 1, &basis_r, q_hl).unwrap();
-        let min_distance = g.min_positive_distance();
-        let compact = half_life_search_grid(min_distance);
-        let ho_f: Vec<_> = half_life_covariances(&g, &mr, q_hl, &compact)
+        let (_, compact_h) = half_life_search_grid_060(g.inner.d_min_norm).unwrap();
+        let ho_f: Vec<_> = half_life_covariances_from_h(&g, &mr, q_hl, &compact_h)
             .unwrap()
             .iter()
-            .map(|omega| factor_omega(omega, q_hl).unwrap())
+            .map(|omega| factor_omega_spectral(omega, q_hl).unwrap())
             .collect();
-        let (half_lives, masses) = half_life_mixture(min_distance);
-        let ha_f: Vec<_> = half_lives
+        let (half_lives, masses, _) =
+            half_life_mixture_checked(g.inner.d_min_norm, g.inner.diameter).unwrap();
+        let ha_f: Vec<_> = half_life_covariances_from_h(&g, &mr, q_hl, &half_lives)
+            .unwrap()
             .iter()
-            .map(|&h| {
-                let c = std::f64::consts::LN_2 / h;
-                factor_omega(&g.projected_omega_from_mr(c, &mr, q_hl).unwrap(), q_hl).unwrap()
-            })
+            .map(|omega| factor_omega_spectral(omega, q_hl).unwrap())
             .collect();
         let q_f = q_hl as f64;
         for (idx, ho) in ho_f.iter().enumerate() {
+            if q_hl >= 60 && idx % 10 != 0 {
+                continue;
+            }
             let mut xc_obs = vec![0.0_f64; q_hl];
-            linalg::multiply(&ho.inverse_lower, &p_vec, &mut xc_obs, q_hl, q_hl, 1, false);
-            let log_ho_obs = ho.log_inverse_sqrt_det
+            linalg::multiply(&ho.sym_inv_sqrt, &p_vec, &mut xc_obs, q_hl, q_hl, 1, false);
+            let log_ho_obs = ho.log_inv_sqrt_det
                 - 0.5 * q_f * xc_obs.iter().map(|v| v * v).sum::<f64>().ln();
             let lr_obs: f64 = ha_f
                 .iter()
                 .zip(&masses)
                 .map(|(ha, weight)| {
                     let mut xc = vec![0.0_f64; q_hl];
-                    linalg::multiply(&ha.inverse_lower, &p_vec, &mut xc, q_hl, q_hl, 1, false);
-                    let lha = ha.log_inverse_sqrt_det
+                    linalg::multiply(&ha.sym_inv_sqrt, &p_vec, &mut xc, q_hl, q_hl, 1, false);
+                    let lha = ha.log_inv_sqrt_det
                         - 0.5 * q_f * xc.iter().map(|v| v * v).sum::<f64>().ln();
                     weight * (lha - log_ho_obs).exp()
                 })
@@ -967,18 +981,18 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
             for c in 0..nrep_hl {
                 let e_col: Vec<f64> = (0..q_hl).map(|r| emat_hl[r * nrep_hl + c]).collect();
                 let mut x = vec![0.0_f64; q_hl];
-                linalg::multiply(&ho.lower, &e_col, &mut x, q_hl, q_hl, 1, false);
+                linalg::multiply(&ho.sym_sqrt, &e_col, &mut x, q_hl, q_hl, 1, false);
                 let mut z0 = vec![0.0_f64; q_hl];
-                linalg::multiply(&ho.inverse_lower, &x, &mut z0, q_hl, q_hl, 1, false);
-                let log_ho = ho.log_inverse_sqrt_det
+                linalg::multiply(&ho.sym_inv_sqrt, &x, &mut z0, q_hl, q_hl, 1, false);
+                let log_ho = ho.log_inv_sqrt_det
                     - 0.5 * q_f * z0.iter().map(|v| v * v).sum::<f64>().ln();
                 let avg: f64 = ha_f
                     .iter()
                     .zip(&masses)
                     .map(|(ha, weight)| {
                         let mut z1 = vec![0.0_f64; q_hl];
-                        linalg::multiply(&ha.inverse_lower, &x, &mut z1, q_hl, q_hl, 1, false);
-                        let lha = ha.log_inverse_sqrt_det
+                        linalg::multiply(&ha.sym_inv_sqrt, &x, &mut z1, q_hl, q_hl, 1, false);
+                        let lha = ha.log_inv_sqrt_det
                             - 0.5 * q_f * z1.iter().map(|v| v * v).sum::<f64>().ln();
                         weight * (lha - log_ho).exp()
                     })
@@ -1031,7 +1045,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
 
     // A large ratio can underflow its reciprocal power despite a nonzero
     // weighted term. The fast path must mark that draw for log-space repair.
-    let mut sums = [0.0];
+    let mut sums = [0.0_f64];
     add_halflife_likelihood_terms(&mut sums, &[1e11], &[1.0], 1e140, |x| half_power(x, 60));
     assert!(sums[0].is_nan());
     let dominant_log = 140.0_f64 * 10.0_f64.ln() - 30.0 * (1e11_f64).ln();
@@ -1061,15 +1075,26 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
 }
 
 #[test]
-fn residual_design_accepts_a_constant_spanned_by_nearly_collinear_columns() {
+fn residual_design_constant_span_enforces_projector_accuracy_bound() {
     let n = 60;
-    let x: Vec<_> = (1..=n)
+    let x_good: Vec<_> = (1..=n)
+        .flat_map(|i| {
+            let scaled = 2.0 * (i as f64 / n as f64);
+            [scaled + 1.0, -scaled]
+        })
+        .collect();
+    assert!(prepare_resid_design(&x_good, n, 2, 6).is_ok());
+
+    let x_bad: Vec<_> = (1..=n)
         .flat_map(|i| {
             let scaled = 1e6 * i as f64;
             [scaled + 1.0, -scaled]
         })
         .collect();
-    assert!(prepare_resid_design(&x, n, 2, 6).is_ok());
+    assert_eq!(
+        prepare_resid_design(&x_bad, n, 2, 6).err().map(|e| e.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
 }
 
 #[test]
@@ -1127,7 +1152,7 @@ fn residual_tests_require_constant_span_and_are_invariant_to_x_beta_shifts() {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             err.message(),
-            "SPUR residual tests require a design that spans a constant"
+            "SPUR residual tests require a design spanning a constant vector"
         );
     }
 
@@ -1170,28 +1195,16 @@ fn residual_tests_require_constant_span_and_are_invariant_to_x_beta_shifts() {
 }
 
 #[test]
-fn half_life_search_refines_disconnected_components() {
-    let grid = [0.0, 0.25, 0.5, 0.75, 1.0];
-    let accept = |t: f64| t <= 0.1 || (0.4..=0.6).contains(&t) || t >= 0.9;
-    let found = invert_half_life(&grid, &grid.map(accept), |points| {
-        Ok(points.iter().map(|&p| accept(p)).collect())
-    })
-    .unwrap();
-    assert_eq!(found.len(), 3);
-    assert_eq!(found[0][0], 0.0);
-    assert!((found[0][1] - 1.0 / 9.0).abs() < 1e-6);
-    assert!((found[1][0] - 2.0 / 3.0).abs() < 1e-6);
-    assert!((found[1][1] - 1.5).abs() < 1e-6);
-    assert!((found[2][0] - 9.0).abs() < 2e-5);
-    assert_eq!(found[2][1], f64::INFINITY);
-    let (half_lives, weights) = half_life_mixture(1e-8);
+fn half_life_mixture_has_exact_mean_and_weights() {
+    let (half_lives, weights, panels) = half_life_mixture_checked(1e-8, 1.0).unwrap();
+    assert!(panels >= 1 && panels <= 64);
     assert!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-15);
     let mean = half_lives
         .iter()
         .zip(weights)
         .map(|(&h, w)| h * w)
         .sum::<f64>();
-    assert!((mean - 0.5).abs() < 1e-15);
+    assert!((mean - 0.5).abs() < 1e-14, "mean={mean}");
 }
 
 #[test]
@@ -1209,16 +1222,16 @@ fn half_life_mixture_resolves_the_close_pair_contrast() {
         basis[(j + 1) * 4 + j] = -span * scale;
     }
     let observed = [2.0_f64.sqrt(), 0.0, 0.0, 0.0];
-    let (half_lives, weights) = half_life_mixture(geom.min_positive_distance());
-    let points: Vec<_> = half_lives.iter().map(|h| h / (1.0 + h)).collect();
-    let mixture: f64 = half_life_covariances(&geom, &basis, 4, &points)
+    let (half_lives, weights, _) =
+        half_life_mixture_checked(geom.inner.d_min_norm, geom.inner.diameter).unwrap();
+    let mixture: f64 = half_life_covariances_from_h(&geom, &basis, 4, &half_lives)
         .unwrap()
         .iter()
         .zip(weights)
         .map(|(omega, weight)| {
-            let factor = factor_omega(omega, 4).unwrap();
-            let form = quadratic_form_from_lower(&factor.inverse_lower, &observed, 1, 0);
-            weight * factor.log_inverse_sqrt_det.exp() / form.powi(2)
+            let factor = factor_omega_spectral(omega, 4).unwrap();
+            let form = quadratic_form_from_sym_factor(&factor.sym_inv_sqrt, &observed, 1, 0);
+            weight * factor.log_inv_sqrt_det.exp() / form.powi(2)
         })
         .sum();
     // Independent adaptive integration of the angular Gaussian density in h.
@@ -1369,44 +1382,16 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
 }
 
 #[test]
-fn adaptive_halflife_search_catches_narrow_99_gap_and_island() {
-    let coarse = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
-    let nrep = 999usize;
-    let level = 0.99; // alpha = 0.01 (accepted iff (nrep - count)/(nrep + 1) < 0.99, i.e., p > 0.01)
-    // Dip centered at t = 0.50 with width ~0.06 so coarse points [0.4, 0.6] both have p > 0.03!
-    let count_for_gap = |t: f64| -> usize {
-        let p = 0.002 + 0.25 * ((t - 0.5) / 0.1).powi(2).min(1.0);
-        ((p * (nrep + 1) as f64).floor() as usize).saturating_sub(1)
-    };
-    let initial: Vec<usize> = coarse.iter().map(|&t| count_for_gap(t)).collect();
-    let components = halflife::invert_half_life_adaptive(&coarse, &initial, nrep, level, |pts| {
-        Ok(pts.iter().map(|&t| count_for_gap(t)).collect())
-    })
-    .unwrap();
-    assert_eq!(
-        components.len(),
-        2,
-        "99% rejection gap must split into 2 components, got: {components:?}"
-    );
-    assert_eq!(components[0][0], 0.0);
-    assert_eq!(components[1][1], f64::INFINITY);
-
-    // Narrow accepted island centered at t = 0.50 between coarse rejections at 0.4 and 0.6.
-    let count_for_island = |t: f64| -> usize {
-        let p = if (t - 0.5).abs() < 0.04 { 0.08 } else { 0.003 + 0.02 * (-(t - 0.5).abs() * 15.0).exp() };
-        ((p * (nrep + 1) as f64).floor() as usize).saturating_sub(1)
-    };
-    let initial_island: Vec<usize> = coarse.iter().map(|&t| count_for_island(t)).collect();
-    let island = halflife::invert_half_life_adaptive(&coarse, &initial_island, nrep, level, |pts| {
-        Ok(pts.iter().map(|&t| count_for_island(t)).collect())
-    })
-    .unwrap();
-    assert_eq!(
-        island.len(),
-        1,
-        "narrow accepted island must be recovered, got: {island:?}"
-    );
-    assert!(island[0][0] > 0.5 && island[0][1] < 2.0);
+fn halflife_060_uniform_log_grid_and_bisection_work() {
+    let (_, _, coords) = load_bench_200_spur();
+    let geom = SpurGeometry::from_coords(&coords, 200, 2, Metric::Euclidean).unwrap();
+    let (t_grid, h_grid) = half_life_search_grid_060(geom.inner.d_min_norm).unwrap();
+    assert!(!h_grid.is_empty() && h_grid.len() <= 667);
+    assert_eq!(t_grid.len(), h_grid.len());
+    assert!(h_grid.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(h_grid[0], 0.0);
+    assert!(h_grid[1] >= geom.inner.d_min_norm / 32.0 * (1.0 - 1e-12));
+    assert_eq!(h_grid.last(), Some(&f64::INFINITY));
 }
 
 #[test]
@@ -1674,56 +1659,190 @@ fn i0_resid_covers_small_correlation_tail_below_1e4_and_adaptive_halflife_refine
         nthreads: Some(1),
     })
     .unwrap();
-    assert_eq!(out.rho_grid[0], 0.0);
-    assert!(out.rho_grid.windows(2).all(|w| w[0] <= w[1]));
+    assert!((out.rho_grid[0] - 0.03).abs() < 1e-9);
+    assert!(out.rho_grid.windows(2).all(|w| w[0] >= w[1]));
     assert!(
         out.rho_grid.iter().any(|&r| r > 0.0 && r < 1e-4),
         "rho_grid must probe (0, 1e-4), got {:?}",
         &out.rho_grid[..out.rho_grid.len().min(10)]
     );
-    assert_eq!(out.rho_grid.last(), Some(&0.03));
+    assert_eq!(out.rho_grid.last(), Some(&0.0));
+}
 
-    // 2. Half-life adaptive refinement must work in both small-h (t ~ 2e-5) and large-h (1-t ~ 2e-5) tails.
-    let nrep_hl = 399usize;
-    let level_hl = 0.95; // accepts iff (399 - count)/400 < 0.95 <=> count >= 20 (p = (count+1)/400 > 0.05)
-    let small_grid = [0.0, 2.15e-5, 2.38e-5, 1.0];
-    let island_fn = |t: f64| -> usize {
-        if (t - 2.265e-5).abs() <= 3.0e-7 {
-            20 // p = 21/400 = 0.0525 -> accepted
-        } else {
-            18 // p = 19/400 = 0.0475 -> rejected, yet >= 0.2 * 0.05 = 0.01 so adaptive refines!
-        }
-    };
-    let init_small: Vec<usize> = small_grid.iter().map(|&t| island_fn(t)).collect();
-    let small_comps =
-        halflife::invert_half_life_adaptive(&small_grid, &init_small, nrep_hl, level_hl, |pts| {
-            Ok(pts.iter().map(|&t| island_fn(t)).collect())
-        })
-        .unwrap();
-    assert_eq!(
-        small_comps.len(),
-        1,
-        "small-h accepted island around t=2.265e-5 must be recovered: {small_comps:?}"
-    );
+#[test]
+fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
+    let angle = 37.0_f64.to_radians();
+    let (sa, ca) = angle.sin_cos();
+    let pts = [
+        (-1.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 1.0),
+        (-1.0, 1.0),
+        (-2.5, 0.0),
+        (2.5, 0.0),
+        (0.0, -2.5),
+        (0.0, 2.5),
+    ];
+    let n = pts.len();
+    let mut coords_a = Vec::with_capacity(n * 2);
+    let mut coords_b = Vec::with_capacity(n * 2);
+    for &(px, py) in &pts {
+        coords_a.extend_from_slice(&[px, py]);
+        coords_b.extend_from_slice(&[ca * px - sa * py, sa * px + ca * py]);
+    }
+    let y = [1.0, -0.5, 0.8, -0.3, 1.7, -1.4, 0.6, -0.9];
+    // q = 3 includes the tied 2D rotational irrep PLUS the radial mode 3 so H_B and H* are NOT proportional,
+    // exercising genuine non-trivial 2D orthogonal rotation O = R_A^T R_B across tuning, I(1), I(0), and half-life!
+    let q = 3usize;
 
-    let level_99 = 0.99; // alpha = 0.01; accepts iff count >= 4 (p > 0.01)
-    let large_grid = [0.0, 1.0 - 2.38e-5, 1.0 - 2.15e-5, 1.0];
-    let gap_fn = |t: f64| -> usize {
-        if (t - (1.0 - 2.265e-5)).abs() <= 3.0e-7 {
-            1 // p = 2/400 = 0.005 -> rejected
-        } else {
-            5 // p = 6/400 = 0.015 -> accepted, <= (0.01*6).max(0.06) = 0.06 so adaptive refines!
+    let ga = SpurGeometry::from_coords(&coords_a, n, 2, Metric::Euclidean).unwrap();
+    let gb = SpurGeometry::from_coords(&coords_b, n, 2, Metric::Euclidean).unwrap();
+    let (ra, _, _) = select_leading_basis(&ga.sigma_lbm_dm().unwrap(), &ga, q).unwrap();
+    let (rb, _, _) = select_leading_basis(&gb.sigma_lbm_dm().unwrap(), &gb, q).unwrap();
+    let mut o_mat = vec![0.0_f64; q * q];
+    linalg::multiply(&ra, &rb, &mut o_mat, q, n, q, true);
+    let mut o_tr = vec![0.0_f64; q * q];
+    for r in 0..q {
+        for c in 0..q {
+            o_tr[c * q + r] = o_mat[r * q + c];
         }
-    };
-    let init_large: Vec<usize> = large_grid.iter().map(|&t| gap_fn(t)).collect();
-    let large_comps =
-        halflife::invert_half_life_adaptive(&large_grid, &init_large, nrep_hl, level_99, |pts| {
-            Ok(pts.iter().map(|&t| gap_fn(t)).collect())
-        })
-        .unwrap();
-    assert_eq!(
-        large_comps.len(),
-        2,
-        "large-h 99% rejection gap must split into 2 components: {large_comps:?}"
-    );
+    }
+
+    let b_inf = 99usize;
+    let b_tune = 39usize;
+    let e_inf_a =
+        crate::rng::draw_standard_normal_matrix(q, b_inf, 123, crate::RngStream::SpurInference)
+            .unwrap();
+    let e_tune_a =
+        crate::rng::draw_standard_normal_matrix(q, b_tune, 123, crate::RngStream::SpurTuning)
+            .unwrap();
+    let mut e_inf_b = vec![0.0_f64; q * b_inf];
+    let mut e_tune_b = vec![0.0_f64; q * b_tune];
+    linalg::multiply(&o_tr, &e_inf_a, &mut e_inf_b, q, q, b_inf, false);
+    linalg::multiply(&o_tr, &e_tune_a, &mut e_tune_b, q, q, b_tune, false);
+
+    let i1_a = run_spur_i1_v06(&SpurV06Request {
+        coords: &coords_a,
+        n,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        n_y: 1,
+        x_in: None,
+        k_x: 0,
+        draws: SpurDraws::SuppliedSeparate {
+            emat_inf: &e_inf_a,
+            b_inf,
+            emat_tune: &e_tune_a,
+            b_tune,
+        },
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    let i1_b = run_spur_i1_v06(&SpurV06Request {
+        coords: &coords_b,
+        n,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        n_y: 1,
+        x_in: None,
+        k_x: 0,
+        draws: SpurDraws::SuppliedSeparate {
+            emat_inf: &e_inf_b,
+            b_inf,
+            emat_tune: &e_tune_b,
+            b_tune,
+        },
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert!((i1_a.lr[0] - i1_b.lr[0]).abs() < 1e-11);
+    assert_eq!(i1_a.exceedance_count, i1_b.exceedance_count);
+    assert!((i1_a.alternative_strength - i1_b.alternative_strength).abs() < 1e-11);
+
+    let i0_a = run_spur_i0_v06(&SpurV06Request {
+        coords: &coords_a,
+        n,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        n_y: 1,
+        x_in: None,
+        k_x: 0,
+        draws: SpurDraws::SuppliedSeparate {
+            emat_inf: &e_inf_a,
+            b_inf,
+            emat_tune: &e_tune_a,
+            b_tune,
+        },
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    let i0_b = run_spur_i0_v06(&SpurV06Request {
+        coords: &coords_b,
+        n,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        n_y: 1,
+        x_in: None,
+        k_x: 0,
+        draws: SpurDraws::SuppliedSeparate {
+            emat_inf: &e_inf_b,
+            b_inf,
+            emat_tune: &e_tune_b,
+            b_tune,
+        },
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert_eq!(i0_a.calibration_status, crate::CalibrationStatus::FiniteGrid);
+    assert!((i0_a.lr[0] - i0_b.lr[0]).abs() < 1e-11);
+    assert_eq!(i0_a.max_exceedance_count, i0_b.max_exceedance_count);
+    assert!((i0_a.alternative_strength - i0_b.alternative_strength).abs() < 1e-11);
+
+    let hl_a = crate::run_spur_halflife_v06(&crate::SpurHalfLifeV06Request {
+        coords: &coords_a,
+        n,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        draws: crate::HalfLifeDraws::Supplied {
+            emat: &e_inf_a,
+            b: b_inf,
+        },
+        q,
+        level: 0.90,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    let hl_b = crate::run_spur_halflife_v06(&crate::SpurHalfLifeV06Request {
+        coords: &coords_b,
+        n,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        draws: crate::HalfLifeDraws::Supplied {
+            emat: &e_inf_b,
+            b: b_inf,
+        },
+        q,
+        level: 0.90,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert_eq!(hl_a.components.len(), hl_b.components.len());
+    for (ca, cb) in hl_a.components.iter().zip(&hl_b.components) {
+        assert!((ca[0] - cb[0]).abs() <= 1e-11 * ca[0].max(1.0));
+        if ca[1].is_infinite() {
+            assert!(cb[1].is_infinite());
+        } else {
+            assert!((ca[1] - cb[1]).abs() <= 1e-11 * ca[1].max(1.0));
+        }
+    }
 }

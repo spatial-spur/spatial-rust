@@ -33,11 +33,19 @@
 }
 
 .integer_option <- function(x, name, min = 1, max = .Machine$integer.max) {
-  if (!is.numeric(x) || length(x) != 1L || is.na(x) || !is.finite(x) ||
+  if (!is.numeric(x) || is.logical(x) || length(x) != 1L || is.na(x) || !is.finite(x) ||
       x != trunc(x) || x < min || x > max) {
     stop(name, " must be an integer in the supported range", call. = FALSE)
   }
   x
+}
+
+.uint32_option <- function(x, name) {
+  if (!is.numeric(x) || is.logical(x) || length(x) != 1L || is.na(x) || !is.finite(x) ||
+      x != trunc(x) || x < 0 || x > 4294967295) {
+    stop(name, " must be an integer in [0, 2^32 - 1]", call. = FALSE)
+  }
+  as.double(x)
 }
 
 .scaled_svd <- function(x, right = FALSE) {
@@ -181,8 +189,9 @@
 }
 
 .fitted_model <- function(model) {
-  if (inherits(model, "lm") && !inherits(model, "glm")) return(.extract_lm(model))
-  if (inherits(model, "fixest")) return(.extract_fixest(model))
+  if (inherits(model, "mlm")) stop("SCPC supports single-response unweighted lm fits", call. = FALSE)
+  if (identical(class(model), "lm")) return(.extract_lm(model))
+  if (identical(class(model), "fixest")) return(.extract_fixest(model))
   stop("SCPC supports unweighted lm, fixest OLS, and fixest ordinary 2SLS", call. = FALSE)
 }
 

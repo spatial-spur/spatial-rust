@@ -33,7 +33,18 @@ set varabbrev on
 local state `"`c(rngstate)'"'
 spurtest i0 y, q(4) nrep(200) backend(rust)
 assert "`r(backend)'" == "rust"
+assert "`r(calibration_status)'" != ""
+assert "`r(tuning_status)'" != ""
 assert `"`c(rngstate)'"' == `"`state'"'
+spurtest i0 y, q(4) nrep(80) nrep_tune(25) seed(3000000000) backend(rust)
+assert `"`c(rngstate)'"' == `"`state'"'
+spurhalflife y, q(4) nrep(200) h0(0.25) backend(rust) nthreads(1)
+assert inrange(r(p), 0, 1)
+assert "`r(bypass_reason)'" != ""
+assert `"`c(rngstate)'"' == `"`state'"'
+spurhalflife y, q(4) nrep(200) h0(inf) backend(rust) nthreads(1)
+assert r(t0) == 1
+assert "`r(bypass_reason)'" != ""
 gen double const = 1
 capture quietly spurtest i0 const, q(4) nrep(200)
 assert _rc == 198
@@ -43,14 +54,17 @@ spurhalflife y, q(4) nrep(200) normdist backend(rust) nthreads(1)
 assert r(normdist) == 1
 assert r(n_components) > 0
 assert "`r(distance_units)'" == "coordinate units"
+assert "`r(status)'" != ""
 assert `"`c(rngstate)'"' == `"`state'"'
 
 spurtransform y, prefix(h_) replace transformation(nn) nthreads(1)
 assert h_yy == 7
 assert !missing(h_y)
+spur y x, q(4) nrep(200) replace avc(.999) nthreads(1)
+assert !missing(h_x)
 quietly datasignature
 local before = r(datasignature)
-capture quietly spur y x, q(4) nrep(200) replace avc(.999) nthreads(1)
+capture quietly spur y x, q(4) nrep(200) replace avc(1.0) nthreads(1)
 assert _rc == 198
 quietly datasignature
 assert "`r(datasignature)'" == "`before'"
@@ -145,6 +159,9 @@ if !_rc {
 quietly ivregress 2sls y (x=z)
 quietly scpc, cvs nthreads(1)
 assert "`e(inference)'" == "conditional_2sls"
+assert "`e(calibration_status)'" != ""
+assert "`e(distance_units)'" != ""
+assert "`e(rate_units)'" != ""
 matrix iv = e(scpcstats)
 assert abs(iv[1,1] - _b[x]) < 1e-14
 
@@ -179,7 +196,9 @@ assert h_y == 0
 restore
 
 scpc, capabilities
-assert "`r(specification)'" == "0.5.0"
+assert "`r(specification)'" == "0.6.0"
+assert "`r(profile)'" == "spatial-spur-finite-mesh-0.6.0"
+assert "`r(rng_id)'" != ""
 assert "`r(backend)'" == "rust"
 
 spurhalflife y, q(4) nrep(200) normdist backend(rust) nthreads(1)
@@ -226,6 +245,23 @@ preserve
 replace g = . in 1/3
 capture quietly spurtransform y in 1/3, prefix(cl_) transformation(cluster) clustvar(g) replace
 assert _rc == 2001
+restore
+
+spurtransform y, prefix(h_) replace transformation(lbmgls) latlong nthreads(1)
+assert r(whitening_rank) > 1
+assert "`r(distance_units)'" == "meters"
+preserve
+clear
+set obs 3
+gen double s_1 = 0
+replace s_1 = 1 in 2
+replace s_1 = 17/8 in 3
+replace s_1 = s_1 + 1e15
+gen double y = 0
+replace y = 1 in 2
+replace y = 4 in 3
+spurtransform y, prefix(h_) transformation(nn) nthreads(1)
+assert h_y[1] == -1
 restore
 
 capture quietly spur y x, q(4) nrep(200) replace method(bogus)

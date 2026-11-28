@@ -33,7 +33,9 @@ extern "C" {
     fn REAL_RO(x: SEXP) -> *const f64;
     fn REAL(x: SEXP) -> *mut f64;
     fn INTEGER_RO(x: SEXP) -> *const i32;
+    fn INTEGER(x: SEXP) -> *mut i32;
     fn LOGICAL_RO(x: SEXP) -> *const i32;
+    fn LOGICAL(x: SEXP) -> *mut c_int;
     fn STRING_ELT(x: SEXP, i: R_xlen_t) -> SEXP;
     fn R_CHAR(x: SEXP) -> *const c_char;
     fn Rf_allocVector(tp: SEXPTYPE, n: R_xlen_t) -> SEXP;
@@ -227,6 +229,33 @@ pub unsafe fn as_opt_i32(sexp: SEXP, name: &str) -> Result<Option<i32>, String> 
     }
 }
 
+pub unsafe fn as_opt_uint32(sexp: SEXP, name: &str) -> Result<Option<u32>, String> {
+    if is_null(sexp) {
+        return Ok(None);
+    }
+    if TYPEOF(sexp) == INTSXP as c_int {
+        if Rf_xlength(sexp) != 1 {
+            return Err(format!("`{name}` must be a scalar integer in [0, 2^32 - 1]"));
+        }
+        let val = *INTEGER_RO(sexp);
+        if val == i32::MIN || val < 0 {
+            return Err(format!("`{name}` must be a non-NA integer in [0, 2^32 - 1]"));
+        }
+        return Ok(Some(val as u32));
+    }
+    if TYPEOF(sexp) == REALSXP as c_int {
+        if Rf_xlength(sexp) != 1 {
+            return Err(format!("`{name}` must be a scalar numeric integer in [0, 2^32 - 1]"));
+        }
+        let val = *REAL_RO(sexp);
+        if !val.is_finite() || val.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&val) {
+            return Err(format!("`{name}` must be an integer in [0, 2^32 - 1]"));
+        }
+        return Ok(Some(val as u32));
+    }
+    Err(format!("`{name}` must be a scalar integer in [0, 2^32 - 1]"))
+}
+
 pub unsafe fn as_str<'a>(sexp: SEXP, name: &str) -> Result<&'a str, String> {
     if TYPEOF(sexp) != STRSXP as c_int || Rf_xlength(sexp) != 1 {
         return Err(format!("`{name}` must be a single character string"));
@@ -307,6 +336,76 @@ pub unsafe fn make_real_vec(values: &[f64]) -> Result<SEXP, String> {
         slice::from_raw_parts_mut(REAL(vec), values.len()).copy_from_slice(values);
     }
     Ok(vec)
+}
+
+pub unsafe fn make_int_vec(values: &[i32]) -> Result<SEXP, String> {
+    let len =
+        R_xlen_t::try_from(values.len()).map_err(|_| "vector length exceeds R limit".to_string())?;
+    let mut guard = ProtectGuard::new();
+    let vec = guard.protect(Rf_allocVector(INTSXP, len));
+    if !values.is_empty() {
+        slice::from_raw_parts_mut(INTEGER(vec), values.len()).copy_from_slice(values);
+    }
+    Ok(vec)
+}
+
+pub unsafe fn make_bool_vec(values: &[bool]) -> Result<SEXP, String> {
+    let len =
+        R_xlen_t::try_from(values.len()).map_err(|_| "vector length exceeds R limit".to_string())?;
+    let mut guard = ProtectGuard::new();
+    let vec = guard.protect(Rf_allocVector(LGLSXP, len));
+    if !values.is_empty() {
+        let dst = slice::from_raw_parts_mut(LOGICAL(vec), values.len());
+        for (slot, &val) in dst.iter_mut().zip(values) {
+            *slot = c_int::from(val);
+        }
+    }
+    Ok(vec)
+}
+
+pub unsafe fn make_int_matrix_col_major_from_row_major(
+    row_major: &[i32],
+    nrows: usize,
+    ncols: usize,
+) -> Result<SEXP, String> {
+    let expected = nrows
+        .checked_mul(ncols)
+        .ok_or_else(|| "matrix dimensions overflow usize".to_string())?;
+    if row_major.len() != expected {
+        return Err(format!(
+            "row-major buffer length {} does not match {} x {}",
+            row_major.len(),
+            nrows,
+            ncols
+        ));
+    }
+    let nr = c_int::try_from(nrows)
+        .map_err(|_| "matrix row count exceeds 32-bit R integer".to_string())?;
+    let nc = c_int::try_from(ncols)
+        .map_err(|_| "matrix column count exceeds 32-bit R integer".to_string())?;
+    let mut guard = ProtectGuard::new();
+    let mat = guard.protect(Rf_allocMatrix(INTSXP, nr, nc));
+    if expected > 0 {
+        let dst = slice::from_raw_parts_mut(INTEGER(mat), expected);
+        for col in 0..ncols {
+            let dst_col = &mut dst[col * nrows..(col + 1) * nrows];
+            for row in 0..nrows {
+                dst_col[row] = row_major[row * ncols + col];
+            }
+        }
+    }
+    Ok(mat)
+}
+
+pub unsafe fn make_unnamed_list(items: &[SEXP]) -> Result<SEXP, String> {
+    let len =
+        R_xlen_t::try_from(items.len()).map_err(|_| "list length exceeds R limit".to_string())?;
+    let mut guard = ProtectGuard::new();
+    let list = guard.protect(Rf_allocVector(VECSXP, len));
+    for (idx, &val) in items.iter().enumerate() {
+        SET_VECTOR_ELT(list, idx as R_xlen_t, val);
+    }
+    Ok(list)
 }
 
 pub unsafe fn make_real_matrix_col_major_from_row_major(

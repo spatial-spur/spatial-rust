@@ -1,5 +1,6 @@
 """Extract fitted regression state and map it to spatial sites."""
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -9,10 +10,7 @@ import pandas as pd
 from numpy.typing import NDArray
 from statsmodels.regression.linear_model import OLS
 
-from . import _native
-
 FloatMatrix = NDArray[np.float64]
-EARTH_CIRCUMFERENCE_M = _native.build_info()["earth_circumference_m"]
 RANK_TOLERANCE = 1e-10
 
 
@@ -102,6 +100,13 @@ def fitted_directions(x: FloatMatrix, z: FloatMatrix | None) -> FloatMatrix:
 
 def _extract_statsmodels(model) -> Fit:
     base = model.model
+    raw = getattr(model, "_results", model)
+    if (
+        type(base) is not OLS
+        or type(raw).__name__ not in {"RegressionResults", "OLSResults"}
+        or getattr(model, "method", None) in {"elastic_net", "sqrt_lasso"}
+    ):
+        raise ValueError("SCPC requires an unpenalized unweighted Statsmodels OLS fit")
     if getattr(base, "offset", None) is not None or getattr(base, "exposure", None) is not None:
         raise ValueError("SCPC does not support regression offsets")
     for attr in ("freq_weights", "var_weights"):
@@ -142,6 +147,18 @@ def _extract_pyfixest(model) -> Fit:
     # separately exposed first-stage fit can be evaluated on a different sample.
     if getattr(model, "_method", None) != "feols" or type(model).__name__ not in {"Feols", "Feiv"}:
         raise ValueError("SCPC accepts one unweighted PyFixest feols() or ordinary 2SLS fit")
+    fml = str(getattr(model, "_fml", "") or "")
+    fml_parts = fml.split("|")
+    if getattr(model, "_offset", None) is not None or getattr(model, "_has_offset", False) or re.search(
+        r"\boffset\s*\(", fml
+    ):
+        raise ValueError("SCPC does not support regression offsets")
+    if (
+        getattr(model, "_has_varying_slopes", False)
+        or bool(getattr(model, "_icovars", None))
+        or (len(fml_parts) >= 2 and "[" in fml_parts[1])
+    ):
+        raise ValueError("SCPC does not support varying-slope absorbed effects")
     weights = getattr(model, "_weights", None)
     if (
         getattr(model, "_weights_name", None) is not None
@@ -210,7 +227,7 @@ def _extract_pyfixest(model) -> Fit:
 
 
 def extract_fit(model) -> Fit:
-    if isinstance(getattr(model, "model", None), OLS) and hasattr(model, "resid"):
+    if type(getattr(model, "model", None)) is OLS and hasattr(model, "resid"):
         return _extract_statsmodels(model)
     if type(model).__module__.startswith("pyfixest."):
         return _extract_pyfixest(model)
@@ -392,7 +409,7 @@ def spatial_sites(
     if len(coordinates) != len(obs):
         raise ValueError("Coordinates must have one row per fitted observation")
     coordinates = canonical_coordinates(coordinates, geographic)
-    units = units or ("fraction of Earth circumference" if geographic else "coordinate units")
+    units = units or ("meters" if geographic else "coordinate units")
     if cluster is None:
         return Sites(coordinates, obs, None, geographic, units)
     if len(cluster) != len(obs):

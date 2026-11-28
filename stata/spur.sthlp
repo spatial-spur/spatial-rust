@@ -24,15 +24,17 @@
 {synoptline}
 {syntab:SPUR Diagnostics & Transformation}
 {synopt :{opt q(#)}}number of low-frequency spatial directions ({cmd:>= 2}); default is {cmd:15}{p_end}
-{synopt :{opt nr:ep(#)}}Monte Carlo draws for critical values and tuning; default is {cmd:100000}{p_end}
-{synopt :{opt seed(#)}}random seed in {cmd:[0, 2147483647]}; default is {cmd:42}{p_end}
+{synopt :{opt nr:ep(#)}}Monte Carlo draws for inference critical values; default is {cmd:100000}{p_end}
+{synopt :{opt nrep_t:une(#)}}Monte Carlo draws for alternative strength tuning; defaults to {opt nrep()}{p_end}
+{synopt :{opt seed(#)}}random seed in {cmd:[0, 4294967295]}; default is {cmd:42}{p_end}
 {synopt :{opt prefix(name)}}prefix for generated LBM-GLS transformed variables; default is {cmd:h_}{p_end}
 {synopt :{opt replace}}overwrite existing variables sharing {opt prefix()}{p_end}
-{synopt :{opt drawfile(filename)}}precomputed little-endian float64 draws of dimension {cmd:2*q x nrep}{p_end}
+{synopt :{opt drawfile(filename)}}precomputed little-endian float64 inference draws of dimension {cmd:q x nrep} (or legacy {cmd:2*q x nrep}){p_end}
+{synopt :{opt tunefile(filename)}}precomputed little-endian float64 tuning draws of dimension {cmd:q x nrep_tune}{p_end}
 
 {syntab:SCPC & Runtime}
 {synopt :{opt lat:long}}interpret {cmd:s_1}, {cmd:s_2} as latitude and longitude in degrees{p_end}
-{synopt :{opt avc(#)}}SCPC average pairwise correlation in {cmd:(0.001, 0.99)}; default is {cmd:0.03}{p_end}
+{synopt :{opt avc(#)}}SCPC average pairwise correlation in {cmd:(0, 1)}; default is {cmd:0.03}{p_end}
 {synopt :{opt unc:ond}}use unconditional SCPC critical values{p_end}
 {synopt :{opt cvs}}store full SCPC critical value tables ({cmd:32%, 10%, 5%, 1%}){p_end}
 {synopt :{opt method(string)}}SCPC geometry method: {cmd:auto}, {cmd:exact}, or {cmd:nystrom}{p_end}
@@ -74,12 +76,13 @@ Note that LBM-GLS transformed variables are weighted-centered rather than untran
 {synopt:{cmd:r(i1resid_p)}, {cmd:r(i1resid_teststat)}, {cmd:r(i1resid_ha_param)}}residual I(1) p-value, statistic, and alternative parameter{p_end}
 {synopt:{cmd:r(q)}, {cmd:r(nrep)}, {cmd:r(tuning_draws)}}SPUR diagnostic order and Monte Carlo draw counts{p_end}
 {synopt:{cmd:r(n_obs)}, {cmd:r(n_sites)}}observation and spatial site counts{p_end}
+{synopt:{cmd:r(whitening_rank)}}LBM-GLS transformation whitening rank{p_end}
 {synopt:{cmd:r(levels_q)}, {cmd:r(transformed_q)}}SCPC {it:q} for levels and transformed regressions{p_end}
 {synopt:{cmd:r(seed)}}Monte Carlo seed when {opt drawfile()} is not given{p_end}
 
 {p2col 5 28 32 2: Macros}{p_end}
 {synopt:{cmd:r(outputs)}}names of generated LBM-GLS variables{p_end}
-{synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(provider)}}Rust backend metadata{p_end}
+{synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(profile_id)}, {cmd:r(rng_id)}, {cmd:r(provider)}}Rust backend and 0.6.0 metadata{p_end}
 
 {p2col 5 28 32 2: Matrices}{p_end}
 {synopt:{cmd:r(diagnostics)}}4x3 matrix ({cmd:statistic p ha_param}) for {cmd:i0 i1 i0resid i1resid}{p_end}

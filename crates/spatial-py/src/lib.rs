@@ -6,14 +6,15 @@ use numpy::{
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::marker::Ungil;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 use spatial_core::{
-    run_spur_halflife as core_run_spur_halflife, run_spur_i0 as core_run_spur_i0,
-    run_spur_i0_resid as core_run_spur_i0_resid, run_spur_i1 as core_run_spur_i1,
-    run_spur_i1_resid as core_run_spur_i1_resid, run_spur_pipeline as core_run_spur_pipeline,
-    run_spur_transform as core_run_spur_transform, CoreError, ErrorKind, Metric, ScpcOutput,
-    SpurHalfLifeOutput, SpurHalfLifeRequest, SpurI0Output, SpurI1Output, SpurPipelineRequest,
-    SpurTestRequest, SpurTransformKind, SpurTransformRequest,
+    run_spur_halflife_point_in_units, run_spur_halflife_v06, run_spur_i0_resid_v06,
+    run_spur_i0_v06, run_spur_i1_resid_v06, run_spur_i1_v06, run_spur_pipeline_v06,
+    run_spur_transform_detailed, BasisMetadata, CoreError, DecayMeshSummary, DrawProvenance,
+    ErrorKind, HalfLifeDraws, HalfLifeEndpointState, Metric, ScpcOutput, SpurDraws,
+    SpurHalfLifeOutput, SpurHalfLifePointOutput, SpurHalfLifePointRequest, SpurHalfLifeV06Request,
+    SpurI0Output, SpurI1Output, SpurPipelineV06Request, SpurTransformKind, SpurTransformRequest,
+    SpurV06Request,
 };
 use std::mem::align_of;
 
@@ -27,12 +28,15 @@ use exceptions::TiedEigenspaceError;
 
 fn map_core_err(err: CoreError) -> PyErr {
     match err.kind() {
-        ErrorKind::InvalidInput | ErrorKind::CalibrationFailed | ErrorKind::DegenerateVariance => {
-            PyValueError::new_err(err.to_string())
-        }
+        ErrorKind::InvalidInput
+        | ErrorKind::CalibrationFailed
+        | ErrorKind::DegenerateVariance
+        | ErrorKind::NumericalAccuracy => PyValueError::new_err(err.to_string()),
         ErrorKind::UnsupportedCase => PyNotImplementedError::new_err(err.to_string()),
         ErrorKind::TiedEigenspace => TiedEigenspaceError::new_err(err.to_string()),
-        ErrorKind::InternalFailure => PyRuntimeError::new_err(err.to_string()),
+        ErrorKind::InternalFailure | ErrorKind::ResourceLimit => {
+            PyRuntimeError::new_err(err.to_string())
+        }
     }
 }
 
@@ -108,6 +112,101 @@ fn vec_to_pyarray2<'py>(
     let array = Array2::from_shape_vec((rows, cols), data)
         .map_err(|err| PyValueError::new_err(format!("invalid output shape: {err}")))?;
     Ok(array.into_pyarray_bound(py))
+}
+
+fn usize_vec_to_i64(values: &[usize]) -> PyResult<Vec<i64>> {
+    values
+        .iter()
+        .map(|&v| i64::try_from(v).map_err(|_| PyValueError::new_err("index exceeds i64 range")))
+        .collect()
+}
+
+fn usize_vec_to_pyarray1<'py>(
+    py: Python<'py>,
+    values: &[usize],
+) -> PyResult<Bound<'py, PyArray1<i64>>> {
+    Ok(Array1::from_vec(usize_vec_to_i64(values)?).into_pyarray_bound(py))
+}
+
+fn usize_vec_to_pyarray2<'py>(
+    py: Python<'py>,
+    values: &[usize],
+    rows: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyArray2<i64>>> {
+    let array = Array2::from_shape_vec((rows, cols), usize_vec_to_i64(values)?)
+        .map_err(|err| PyValueError::new_err(format!("invalid output shape: {err}")))?;
+    Ok(array.into_pyarray_bound(py))
+}
+
+fn basis_metadata_dict<'py>(py: Python<'py>, meta: &BasisMetadata) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("kind", meta.kind.as_str())?;
+    d.set_item("q_requested", meta.q_requested)?;
+    d.set_item("q_effective", meta.q_effective)?;
+    d.set_item("positive_rank_lower_bound", meta.positive_rank_lower_bound)?;
+    d.set_item("total_positive_rank", meta.total_positive_rank)?;
+    d.set_item(
+        "all_positive_directions_used",
+        meta.all_positive_directions_used,
+    )?;
+    d.set_item("retained_tie_count", meta.retained_tie_count)?;
+    Ok(d)
+}
+
+fn draw_provenance_dict<'py>(
+    py: Python<'py>,
+    prov: &DrawProvenance,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("source_is_seeded", prov.source_is_seeded)?;
+    d.set_item("seed", prov.seed)?;
+    d.set_item("b_inference", prov.b_inference)?;
+    d.set_item("b_tuning", prov.b_tuning)?;
+    d.set_item(
+        "rng_id",
+        prov.source_is_seeded.then_some(spatial_core::RNG_ID),
+    )?;
+    Ok(d)
+}
+
+fn mesh_summary_dict<'py>(
+    py: Python<'py>,
+    summary: &DecayMeshSummary,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("calibration_status", summary.calibration_status.as_str())?;
+    d.set_item("target_correlation", summary.target_correlation)?;
+    d.set_item("colocation_fraction", summary.colocation_fraction)?;
+    d.set_item("d_min_norm", summary.d_min_norm)?;
+    d.set_item("diameter", summary.diameter)?;
+    d.set_item("distance_units", summary.distance_units.as_str())?;
+    d.set_item("rate_units", summary.rate_units.as_str())?;
+    d.set_item("c0_norm", summary.c0_norm)?;
+    d.set_item("c0_phys", summary.c0_phys)?;
+    d.set_item("c_end_norm", summary.c_end_norm)?;
+    d.set_item("c_end_phys", summary.c_end_phys)?;
+    d.set_item("n_finite_points", summary.n_finite_points)?;
+    d.set_item("include_exact_limit", summary.include_exact_limit)?;
+    Ok(d)
+}
+
+fn endpoint_state_dict<'py>(
+    py: Python<'py>,
+    ep: &HalfLifeEndpointState,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("evaluated", ep.evaluated)?;
+    d.set_item("bypass_reason", ep.bypass_reason.as_str())?;
+    d.set_item("has_count", ep.has_count)?;
+    d.set_item("exceedance_count", ep.exceedance_count)?;
+    d.set_item("b_draws", ep.b_draws)?;
+    d.set_item("pvalue", ep.pvalue)?;
+    d.set_item("accepted", ep.accepted)?;
+    d.set_item("bound_is_extreme", ep.bound_is_extreme)?;
+    d.set_item("inf_from_overflow", ep.inf_from_overflow)?;
+    d.set_item("endpoint_closed", ep.endpoint_closed)?;
+    Ok(d)
 }
 
 #[cfg(unix)]
@@ -263,9 +362,37 @@ fn build_scpc_result_dict<'py>(
     result.set_item("distance_scale", output.distance_scale)?;
     result.set_item("c0", output.c0)?;
     result.set_item("cmax", output.cmax)?;
+    result.set_item("c_end", output.cmax)?;
     result.set_item("cv", output.cvfin)?;
     result.set_item("q", output.q)?;
     result.set_item("tied", output.tied)?;
+    result.set_item("diameter", output.diameter)?;
+    result.set_item("c0_norm", output.c0_norm)?;
+    result.set_item("c_end_norm", output.c_end_norm)?;
+    result.set_item("colocation_fraction", output.colocation_fraction)?;
+    result.set_item("d_min_norm", output.d_min_norm)?;
+    result.set_item("distance_units", output.distance_units.as_str())?;
+    result.set_item("rate_units", output.rate_units.as_str())?;
+    result.set_item(
+        "mesh_rates_norm",
+        vec_to_pyarray1(py, output.mesh_rates_norm),
+    )?;
+    result.set_item(
+        "mesh_rates_phys",
+        vec_to_pyarray1(py, output.mesh_rates_phys),
+    )?;
+    result.set_item("calibration_status", output.calibration_status.as_str())?;
+    result.set_item(
+        "basis_metadata",
+        basis_metadata_dict(py, &output.basis_metadata)?,
+    )?;
+    result.set_item("mesh_summary", mesh_summary_dict(py, &output.mesh_summary)?)?;
+    result.set_item("advisory_flags", output.advisory_flags.0)?;
+    result.set_item("advisories", output.advisory_flags.labels())?;
+    result.set_item("reject_95", output.reject_95)?;
+    result.set_item("cv_loc_bracket", output.cv_loc_bracket.to_vec())?;
+    result.set_item("worst_mesh_index_loc", output.worst_mesh_index_loc)?;
+    result.set_item("worst_mesh_index_coef", output.worst_mesh_index_coef)?;
     Ok(result)
 }
 
@@ -324,10 +451,8 @@ fn run_model_scpc<'py>(
     };
 
     let nthreads = parse_nthreads(nthreads)?;
-    if !avc.is_finite() || avc <= 0.001 || avc >= 0.99 {
-        return Err(PyValueError::new_err(
-            "avc must lie strictly in (0.001, 0.99)",
-        ));
+    if !avc.is_finite() || avc <= 0.0 || avc >= 1.0 {
+        return Err(PyValueError::new_err("avc must lie strictly in (0, 1)"));
     }
     if !cv_tolerance.is_finite() || cv_tolerance <= 0.0 {
         return Err(PyValueError::new_err(
@@ -517,7 +642,7 @@ fn parse_coords<'py>(
         ));
     }
     let metric = if latlong {
-        Metric::GreatCircleFractionLonLat
+        Metric::GreatCircleLonLat
     } else {
         Metric::Euclidean
     };
@@ -534,6 +659,7 @@ fn build_spur_i0_dict<'py>(
     result.set_item("pvalue", vec_to_pyarray1(py, out.pvalue))?;
     result.set_item("cvalue", vec_to_pyarray1(py, out.cvalue))?;
     result.set_item("best_tuning_power", out.best_tuning_power)?;
+    result.set_item("reference_tuning_power", out.best_tuning_power)?;
     result.set_item("ha_param", out.ha_param)?;
     let n_rho = out.rho_grid.len();
     result.set_item(
@@ -544,6 +670,45 @@ fn build_spur_i0_dict<'py>(
     result.set_item("rho_grid", vec_to_pyarray1(py, out.rho_grid))?;
     result.set_item("all_directions", out.all_directions)?;
     result.set_item("tied", out.tied)?;
+    result.set_item("mesh_rates_norm", vec_to_pyarray1(py, out.mesh_rates_norm))?;
+    result.set_item("mesh_rates_phys", vec_to_pyarray1(py, out.mesh_rates_phys))?;
+    result.set_item("mesh_is_exact_limit", out.mesh_is_exact_limit)?;
+    result.set_item(
+        "mesh_exceedances",
+        usize_vec_to_pyarray2(py, &out.mesh_exceedances, n_rho, n_y)?,
+    )?;
+    result.set_item(
+        "max_exceedance_count",
+        usize_vec_to_pyarray1(py, &out.max_exceedance_count)?,
+    )?;
+    result.set_item("reject_10", out.reject_10)?;
+    result.set_item("reject_05", out.reject_05)?;
+    result.set_item("reject_01", out.reject_01)?;
+    result.set_item("worst_mesh_index", out.worst_mesh_index)?;
+    result.set_item("alternative_strength", out.alternative_strength)?;
+    result.set_item("reference_c_star_norm", out.reference_c_star_norm)?;
+    result.set_item("reference_c_star_phys", out.reference_c_star_phys)?;
+    result.set_item("reference_is_exact_limit", out.reference_is_exact_limit)?;
+    result.set_item("calibration_status", out.calibration_status.as_str())?;
+    result.set_item("tuning_status", out.tuning_status.as_str())?;
+    result.set_item(
+        "tuning_candidates_evaluated",
+        out.tuning_candidates_evaluated,
+    )?;
+    result.set_item(
+        "basis_metadata",
+        basis_metadata_dict(py, &out.basis_metadata)?,
+    )?;
+    result.set_item(
+        "draw_provenance",
+        draw_provenance_dict(py, &out.draw_provenance)?,
+    )?;
+    result.set_item("diameter", out.mesh_summary.diameter)?;
+    result.set_item("distance_units", out.mesh_summary.distance_units.as_str())?;
+    result.set_item("rate_units", out.mesh_summary.rate_units.as_str())?;
+    result.set_item("mesh_summary", mesh_summary_dict(py, &out.mesh_summary)?)?;
+    result.set_item("advisory_flags", out.advisory_flags.0)?;
+    result.set_item("advisories", out.advisory_flags.labels())?;
     Ok(result)
 }
 
@@ -553,9 +718,43 @@ fn build_spur_i1_dict<'py>(py: Python<'py>, out: SpurI1Output) -> PyResult<Bound
     result.set_item("pvalue", vec_to_pyarray1(py, out.pvalue))?;
     result.set_item("cvalue", vec_to_pyarray1(py, out.cvalue))?;
     result.set_item("best_tuning_power", out.best_tuning_power)?;
+    result.set_item("reference_tuning_power", out.best_tuning_power)?;
     result.set_item("ha_param", out.ha_param)?;
     result.set_item("all_directions", out.all_directions)?;
     result.set_item("tied", out.tied)?;
+    result.set_item(
+        "exceedance_count",
+        usize_vec_to_pyarray1(py, &out.exceedance_count)?,
+    )?;
+    result.set_item("reject_10", out.reject_10)?;
+    result.set_item("reject_05", out.reject_05)?;
+    result.set_item("reject_01", out.reject_01)?;
+    result.set_item("alternative_strength", out.alternative_strength)?;
+    result.set_item("c_ref_norm", out.c_ref_norm)?;
+    result.set_item("c_ref_phys", out.c_ref_phys)?;
+    result.set_item("c_a_norm", out.c_a_norm)?;
+    result.set_item("c_a_phys", out.c_a_phys)?;
+    result.set_item("achieved_avc", out.achieved_avc)?;
+    result.set_item("alternative_is_exact_limit", out.alternative_is_exact_limit)?;
+    result.set_item("calibration_status", out.calibration_status.as_str())?;
+    result.set_item("tuning_status", out.tuning_status.as_str())?;
+    result.set_item(
+        "tuning_candidates_evaluated",
+        out.tuning_candidates_evaluated,
+    )?;
+    result.set_item(
+        "basis_metadata",
+        basis_metadata_dict(py, &out.basis_metadata)?,
+    )?;
+    result.set_item(
+        "draw_provenance",
+        draw_provenance_dict(py, &out.draw_provenance)?,
+    )?;
+    result.set_item("diameter", out.diameter)?;
+    result.set_item("distance_units", out.distance_units.as_str())?;
+    result.set_item("rate_units", out.rate_units.as_str())?;
+    result.set_item("advisory_flags", out.advisory_flags.0)?;
+    result.set_item("advisories", out.advisory_flags.labels())?;
     Ok(result)
 }
 
@@ -572,16 +771,283 @@ fn build_spur_halflife_dict<'py>(
     result.set_item("components", out.components)?;
     result.set_item("all_directions", out.all_directions)?;
     result.set_item("tied", out.tied)?;
+    result.set_item("status", out.status.as_str())?;
+    result.set_item("level", out.level)?;
+    result.set_item("distance_units", out.distance_units.as_str())?;
+    result.set_item("quadrature_panels", out.quadrature_panels)?;
+    result.set_item("quadrature_nodes", out.quadrature_nodes)?;
+    result.set_item(
+        "basis_metadata",
+        basis_metadata_dict(py, &out.basis_metadata)?,
+    )?;
+    result.set_item(
+        "draw_provenance",
+        draw_provenance_dict(py, &out.draw_provenance)?,
+    )?;
+    result.set_item("exact_zero", endpoint_state_dict(py, &out.exact_zero)?)?;
+    result.set_item("exact_inf", endpoint_state_dict(py, &out.exact_inf)?)?;
+    result.set_item("exact_inf_accepted", out.exact_inf.accepted)?;
+    result.set_item("upper_bound_is_inf", out.exact_inf.bound_is_extreme)?;
+
+    let comp_list = PyList::empty_bound(py);
+    for comp in &out.component_details {
+        let d = PyDict::new_bound(py);
+        d.set_item("t_lo", comp.t_lo)?;
+        d.set_item("t_hi", comp.t_hi)?;
+        d.set_item("h_lo_norm", comp.h_lo_norm)?;
+        d.set_item("h_hi_norm", comp.h_hi_norm)?;
+        d.set_item("h_lo_phys", comp.h_lo_phys)?;
+        d.set_item("h_hi_phys", comp.h_hi_phys)?;
+        d.set_item("lower_is_zero", comp.lower_is_zero)?;
+        d.set_item("lower_closed", comp.lower_closed)?;
+        d.set_item("upper_is_inf", comp.upper_is_inf)?;
+        d.set_item("upper_inf_from_overflow", comp.upper_inf_from_overflow)?;
+        d.set_item("upper_closed", comp.upper_closed)?;
+        comp_list.append(d)?;
+    }
+    result.set_item("component_details", comp_list)?;
+
+    let trace_list = PyList::empty_bound(py);
+    for entry in &out.trace {
+        let d = PyDict::new_bound(py);
+        d.set_item("t", entry.t)?;
+        d.set_item("h_norm", entry.h_norm)?;
+        d.set_item("h_phys", entry.h_phys)?;
+        d.set_item("exceedance_count", entry.exceedance_count)?;
+        d.set_item("b_draws", entry.b_draws)?;
+        d.set_item("pvalue", entry.pvalue)?;
+        d.set_item("accepted", entry.accepted)?;
+        d.set_item("stage", entry.stage.as_str())?;
+        trace_list.append(d)?;
+    }
+    result.set_item("trace", trace_list)?;
+
+    let bracket_list = PyList::empty_bound(py);
+    for br in &out.brackets {
+        let d = PyDict::new_bound(py);
+        d.set_item("initial_t_lo", br.initial_t_lo)?;
+        d.set_item("initial_t_hi", br.initial_t_hi)?;
+        d.set_item("final_t_lo", br.final_t_lo)?;
+        d.set_item("final_t_hi", br.final_t_hi)?;
+        d.set_item("h_lo_norm", br.h_lo_norm)?;
+        d.set_item("h_hi_norm", br.h_hi_norm)?;
+        d.set_item("h_lo_phys", br.h_lo_phys)?;
+        d.set_item("h_hi_phys", br.h_hi_phys)?;
+        d.set_item("left_accepted", br.left_accepted)?;
+        d.set_item("bisection_steps", br.bisection_steps)?;
+        bracket_list.append(d)?;
+    }
+    result.set_item("brackets", bracket_list)?;
+    result.set_item("advisory_flags", out.advisory_flags.0)?;
+    result.set_item("advisories", out.advisory_flags.labels())?;
     Ok(result)
 }
 
+fn build_spur_halflife_point_dict<'py>(
+    py: Python<'py>,
+    out: SpurHalfLifePointOutput,
+) -> PyResult<Bound<'py, PyDict>> {
+    let result = PyDict::new_bound(py);
+    result.set_item("h0_norm", out.h0_norm)?;
+    result.set_item("h0_phys", out.h0_phys)?;
+    result.set_item("t0", out.t0)?;
+    result.set_item("has_count", out.has_count)?;
+    result.set_item("exceedance_count", out.exceedance_count)?;
+    result.set_item("b_draws", out.b_draws)?;
+    result.set_item("pvalue", out.pvalue)?;
+    result.set_item("accepted", out.accepted)?;
+    result.set_item("level", out.level)?;
+    result.set_item("diameter", out.diameter)?;
+    result.set_item("distance_units", out.distance_units.as_str())?;
+    result.set_item("quadrature_panels", out.quadrature_panels)?;
+    result.set_item("quadrature_nodes", out.quadrature_nodes)?;
+    result.set_item(
+        "basis_metadata",
+        basis_metadata_dict(py, &out.basis_metadata)?,
+    )?;
+    result.set_item(
+        "draw_provenance",
+        draw_provenance_dict(py, &out.draw_provenance)?,
+    )?;
+    result.set_item("bypass_reason", out.bypass_reason.as_str())?;
+    result.set_item("advisory_flags", out.advisory_flags.0)?;
+    result.set_item("advisories", out.advisory_flags.labels())?;
+    Ok(result)
+}
+
+enum PySpurDraws {
+    Seeded {
+        seed: u32,
+        b_inf: usize,
+        b_tune: usize,
+    },
+    Supplied {
+        inf: Vec<f64>,
+        b_inf: usize,
+        tune: Vec<f64>,
+        b_tune: usize,
+    },
+}
+
+impl PySpurDraws {
+    fn as_core(&self) -> SpurDraws<'_> {
+        match self {
+            Self::Seeded {
+                seed,
+                b_inf,
+                b_tune,
+            } => SpurDraws::Seeded {
+                seed: *seed,
+                b_inf: *b_inf,
+                b_tune: *b_tune,
+            },
+            Self::Supplied {
+                inf,
+                b_inf,
+                tune,
+                b_tune,
+            } => SpurDraws::SuppliedSeparate {
+                emat_inf: inf,
+                b_inf: *b_inf,
+                emat_tune: tune,
+                b_tune: *b_tune,
+            },
+        }
+    }
+}
+
+fn resolve_py_spur_draws<'py>(
+    require_fn: &Bound<'py, PyAny>,
+    kwargs: &Bound<'py, PyDict>,
+    q: usize,
+    nrep: Option<usize>,
+    nrep_tune: Option<usize>,
+    seed: Option<u32>,
+    draws: Option<&Bound<'py, PyAny>>,
+    tuning_draws: Option<&Bound<'py, PyAny>>,
+) -> PyResult<PySpurDraws> {
+    match (draws, tuning_draws) {
+        (None, Some(_)) => Err(PyValueError::new_err(
+            "Supply both draws and tuning_draws for explicit diagnostic draws",
+        )),
+        (Some(_), None) => Err(PyValueError::new_err(
+            "Diagnostics require a separate tuning_draws block when draws are supplied",
+        )),
+        (None, None) => {
+            let seed = seed.ok_or_else(|| {
+                PyValueError::new_err("Supply a uint32 seed or explicit draws and tuning_draws")
+            })?;
+            let b_inf = nrep.unwrap_or(100_000);
+            let b_tune = nrep_tune.unwrap_or(b_inf);
+            Ok(PySpurDraws::Seeded {
+                seed,
+                b_inf,
+                b_tune,
+            })
+        }
+        (Some(d_obj), Some(t_obj)) => {
+            let (inf, d_rows, b_inf) = extract_2d_row_major_f64(require_fn, kwargs, d_obj, "draws")?;
+            if d_rows != q {
+                return Err(PyValueError::new_err(format!(
+                    "draws shape ({d_rows}, {b_inf}) does not match expected ({q}, nrep)"
+                )));
+            }
+            if let Some(nr) = nrep {
+                if nr != b_inf {
+                    return Err(PyValueError::new_err(
+                        "nrep does not match supplied draws columns",
+                    ));
+                }
+            }
+            let (tune, t_rows, b_tune) =
+                extract_2d_row_major_f64(require_fn, kwargs, t_obj, "tuning_draws")?;
+            if t_rows != q {
+                return Err(PyValueError::new_err(format!(
+                    "tuning_draws shape ({t_rows}, {b_tune}) does not match expected ({q}, nrep_tune)"
+                )));
+            }
+            if let Some(nt) = nrep_tune {
+                if nt != b_tune {
+                    return Err(PyValueError::new_err(
+                        "nrep_tune does not match supplied tuning_draws columns",
+                    ));
+                }
+            }
+            Ok(PySpurDraws::Supplied {
+                inf,
+                b_inf,
+                tune,
+                b_tune,
+            })
+        }
+    }
+}
+
+enum PyHalfLifeDraws {
+    Seeded { seed: u32, b: usize },
+    Supplied { emat: Vec<f64>, b: usize },
+}
+
+impl PyHalfLifeDraws {
+    fn as_core(&self) -> HalfLifeDraws<'_> {
+        match self {
+            Self::Seeded { seed, b } => HalfLifeDraws::Seeded {
+                seed: *seed,
+                b: *b,
+            },
+            Self::Supplied { emat, b } => HalfLifeDraws::Supplied { emat, b: *b },
+        }
+    }
+}
+
+fn resolve_py_halflife_draws<'py>(
+    require_fn: &Bound<'py, PyAny>,
+    kwargs: &Bound<'py, PyDict>,
+    q: usize,
+    nrep: Option<usize>,
+    seed: Option<u32>,
+    draws: Option<&Bound<'py, PyAny>>,
+) -> PyResult<PyHalfLifeDraws> {
+    match draws {
+        None => {
+            let seed = seed.ok_or_else(|| {
+                PyValueError::new_err("Supply a uint32 seed or explicit draws")
+            })?;
+            Ok(PyHalfLifeDraws::Seeded {
+                seed,
+                b: nrep.unwrap_or(100_000),
+            })
+        }
+        Some(d_obj) => {
+            let (emat, d_rows, b) = extract_2d_row_major_f64(require_fn, kwargs, d_obj, "draws")?;
+            if d_rows != q {
+                return Err(PyValueError::new_err(format!(
+                    "draws shape ({d_rows}, {b}) does not match expected ({q}, nrep)"
+                )));
+            }
+            if let Some(nr) = nrep {
+                if nr != b {
+                    return Err(PyValueError::new_err(
+                        "nrep does not match supplied draws columns",
+                    ));
+                }
+            }
+            Ok(PyHalfLifeDraws::Supplied { emat, b })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_spur_test_impl<'py>(
     py: Python<'py>,
     coords: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
-    emat: &Bound<'py, PyAny>,
     q: usize,
-    nrep: usize,
+    nrep: Option<usize>,
+    nrep_tune: Option<usize>,
+    seed: Option<u32>,
+    draws: Option<&Bound<'py, PyAny>>,
+    tuning_draws: Option<&Bound<'py, PyAny>>,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
     x_in: Option<&Bound<'py, PyAny>>,
@@ -591,13 +1057,16 @@ fn run_spur_test_impl<'py>(
     let (require_fn, kwargs) = make_float64_kwargs(py)?;
     let (coords_vec, n, d, metric) = parse_coords(&require_fn, &kwargs, coords, latlong)?;
     let (y_vec, n_y, _) = extract_y_matrix_f64(&require_fn, &kwargs, y, n, "y")?;
-    let (emat_vec, emat_rows, emat_cols) =
-        extract_2d_row_major_f64(&require_fn, &kwargs, emat, "emat")?;
-    if Some(emat_rows) != q.checked_mul(2) || emat_cols != nrep {
-        return Err(PyValueError::new_err(format!(
-            "emat shape ({emat_rows}, {emat_cols}) does not match expected (2*q, nrep) for q={q}, nrep={nrep}"
-        )));
-    }
+    let py_draws = resolve_py_spur_draws(
+        &require_fn,
+        &kwargs,
+        q,
+        nrep,
+        nrep_tune,
+        seed,
+        draws,
+        tuning_draws,
+    )?;
     let (x_vec, k_x) = match x_in {
         Some(x_obj) => {
             let (xv, xr, xc) = extract_2d_row_major_f64(&require_fn, &kwargs, x_obj, "x_in")?;
@@ -613,7 +1082,7 @@ fn run_spur_test_impl<'py>(
 
     if is_i0 {
         let output = allow_threads_checked(py, || {
-            let req = SpurTestRequest {
+            let req = SpurV06Request {
                 coords: &coords_vec,
                 n,
                 d,
@@ -622,22 +1091,21 @@ fn run_spur_test_impl<'py>(
                 n_y,
                 x_in: x_vec.as_deref(),
                 k_x,
-                emat: &emat_vec,
+                draws: py_draws.as_core(),
                 q,
-                nrep,
                 nthreads: nthreads_usize,
             };
             if req.x_in.is_some() {
-                core_run_spur_i0_resid(&req)
+                run_spur_i0_resid_v06(&req)
             } else {
-                core_run_spur_i0(&req)
+                run_spur_i0_v06(&req)
             }
         })?
         .map_err(map_core_err)?;
         build_spur_i0_dict(py, output, n_y)
     } else {
         let output = allow_threads_checked(py, || {
-            let req = SpurTestRequest {
+            let req = SpurV06Request {
                 coords: &coords_vec,
                 n,
                 d,
@@ -646,15 +1114,14 @@ fn run_spur_test_impl<'py>(
                 n_y,
                 x_in: x_vec.as_deref(),
                 k_x,
-                emat: &emat_vec,
+                draws: py_draws.as_core(),
                 q,
-                nrep,
                 nthreads: nthreads_usize,
             };
             if req.x_in.is_some() {
-                core_run_spur_i1_resid(&req)
+                run_spur_i1_resid_v06(&req)
             } else {
-                core_run_spur_i1(&req)
+                run_spur_i1_v06(&req)
             }
         })?
         .map_err(map_core_err)?;
@@ -663,48 +1130,18 @@ fn run_spur_test_impl<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, y, emat, q, nrep, latlong = false, nthreads = None))]
+#[pyo3(signature = (coords, y, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_spur_i0<'py>(
     py: Python<'py>,
     coords: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
-    emat: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: usize,
-    latlong: bool,
-    nthreads: Option<Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    run_spur_test_impl(py, coords, y, emat, q, nrep, latlong, nthreads, None, true)
-}
-
-#[pyfunction]
-#[pyo3(signature = (coords, y, emat, q, nrep, latlong = false, nthreads = None))]
-#[allow(clippy::too_many_arguments)]
-fn run_spur_i1<'py>(
-    py: Python<'py>,
-    coords: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    emat: &Bound<'py, PyAny>,
-    #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: usize,
-    latlong: bool,
-    nthreads: Option<Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    run_spur_test_impl(py, coords, y, emat, q, nrep, latlong, nthreads, None, false)
-}
-
-#[pyfunction]
-#[pyo3(signature = (coords, y, x_in, emat, q, nrep, latlong = false, nthreads = None))]
-#[allow(clippy::too_many_arguments)]
-fn run_spur_i0_resid<'py>(
-    py: Python<'py>,
-    coords: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    x_in: &Bound<'py, PyAny>,
-    emat: &Bound<'py, PyAny>,
-    #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: usize,
+    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+    draws: Option<Bound<'py, PyAny>>,
+    tuning_draws: Option<Bound<'py, PyAny>>,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -712,9 +1149,79 @@ fn run_spur_i0_resid<'py>(
         py,
         coords,
         y,
-        emat,
         q,
         nrep,
+        nrep_tune,
+        seed,
+        draws.as_ref(),
+        tuning_draws.as_ref(),
+        latlong,
+        nthreads,
+        None,
+        true,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (coords, y, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
+#[allow(clippy::too_many_arguments)]
+fn run_spur_i1<'py>(
+    py: Python<'py>,
+    coords: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = "extract_integer")] q: usize,
+    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+    draws: Option<Bound<'py, PyAny>>,
+    tuning_draws: Option<Bound<'py, PyAny>>,
+    latlong: bool,
+    nthreads: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    run_spur_test_impl(
+        py,
+        coords,
+        y,
+        q,
+        nrep,
+        nrep_tune,
+        seed,
+        draws.as_ref(),
+        tuning_draws.as_ref(),
+        latlong,
+        nthreads,
+        None,
+        false,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (coords, y, x_in, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
+#[allow(clippy::too_many_arguments)]
+fn run_spur_i0_resid<'py>(
+    py: Python<'py>,
+    coords: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    x_in: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = "extract_integer")] q: usize,
+    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+    draws: Option<Bound<'py, PyAny>>,
+    tuning_draws: Option<Bound<'py, PyAny>>,
+    latlong: bool,
+    nthreads: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    run_spur_test_impl(
+        py,
+        coords,
+        y,
+        q,
+        nrep,
+        nrep_tune,
+        seed,
+        draws.as_ref(),
+        tuning_draws.as_ref(),
         latlong,
         nthreads,
         Some(x_in),
@@ -723,16 +1230,19 @@ fn run_spur_i0_resid<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, y, x_in, emat, q, nrep, latlong = false, nthreads = None))]
+#[pyo3(signature = (coords, y, x_in, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_spur_i1_resid<'py>(
     py: Python<'py>,
     coords: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
     x_in: &Bound<'py, PyAny>,
-    emat: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: usize,
+    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+    draws: Option<Bound<'py, PyAny>>,
+    tuning_draws: Option<Bound<'py, PyAny>>,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -740,9 +1250,12 @@ fn run_spur_i1_resid<'py>(
         py,
         coords,
         y,
-        emat,
         q,
         nrep,
+        nrep_tune,
+        seed,
+        draws.as_ref(),
+        tuning_draws.as_ref(),
         latlong,
         nthreads,
         Some(x_in),
@@ -751,15 +1264,16 @@ fn run_spur_i1_resid<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, y, emat, q, nrep, level = 0.95, latlong = false, nthreads = None))]
+#[pyo3(signature = (coords, y, q, nrep = None, seed = None, draws = None, level = 0.95, latlong = false, nthreads = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_spur_halflife<'py>(
     py: Python<'py>,
     coords: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
-    emat: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: usize,
+    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+    draws: Option<Bound<'py, PyAny>>,
     #[pyo3(from_py_with = "extract_f64")] level: f64,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
@@ -774,29 +1288,73 @@ fn run_spur_halflife<'py>(
             y_vec.len()
         )));
     }
-    let (emat_vec, emat_rows, emat_cols) =
-        extract_2d_row_major_f64(&require_fn, &kwargs, emat, "emat")?;
-    if emat_rows != q || emat_cols != nrep {
-        return Err(PyValueError::new_err(format!(
-            "emat shape ({emat_rows}, {emat_cols}) does not match expected ({q}, {nrep})"
-        )));
-    }
+    let py_draws =
+        resolve_py_halflife_draws(&require_fn, &kwargs, q, nrep, seed, draws.as_ref())?;
     let output = allow_threads_checked(py, || {
-        core_run_spur_halflife(&SpurHalfLifeRequest {
+        run_spur_halflife_v06(&SpurHalfLifeV06Request {
             coords: &coords_vec,
             n,
             d,
             metric,
             y: &y_vec,
-            emat: &emat_vec,
+            draws: py_draws.as_core(),
             q,
-            nrep,
             level,
             nthreads: nthreads_usize,
         })
     })?
     .map_err(map_core_err)?;
     build_spur_halflife_dict(py, output)
+}
+
+#[pyfunction]
+#[pyo3(signature = (coords, y, q, h0, normdist = true, nrep = None, seed = None, draws = None, level = 0.95, latlong = false, nthreads = None))]
+#[allow(clippy::too_many_arguments)]
+fn run_spur_halflife_point<'py>(
+    py: Python<'py>,
+    coords: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = "extract_integer")] q: usize,
+    #[pyo3(from_py_with = "extract_f64")] h0: f64,
+    normdist: bool,
+    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+    draws: Option<Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = "extract_f64")] level: f64,
+    latlong: bool,
+    nthreads: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let nthreads_usize = parse_nthreads(nthreads)?;
+    let (require_fn, kwargs) = make_float64_kwargs(py)?;
+    let (coords_vec, n, d, metric) = parse_coords(&require_fn, &kwargs, coords, latlong)?;
+    let y_vec = extract_1d_f64(&require_fn, &kwargs, y, "y")?;
+    if y_vec.len() != n {
+        return Err(PyValueError::new_err(format!(
+            "y length {} does not match coords rows {n}",
+            y_vec.len()
+        )));
+    }
+    let py_draws =
+        resolve_py_halflife_draws(&require_fn, &kwargs, q, nrep, seed, draws.as_ref())?;
+    let output = allow_threads_checked(py, || {
+        run_spur_halflife_point_in_units(
+            &SpurHalfLifePointRequest {
+                coords: &coords_vec,
+                n,
+                d,
+                metric,
+                y: &y_vec,
+                draws: py_draws.as_core(),
+                q,
+                h0_norm: h0,
+                level,
+                nthreads: nthreads_usize,
+            },
+            normdist,
+        )
+    })?
+    .map_err(map_core_err)?;
+    build_spur_halflife_point_dict(py, output)
 }
 
 #[pyfunction]
@@ -871,7 +1429,7 @@ fn run_spur_transform<'py>(
     let (y_vec, n_y, y_was_1d) = extract_y_matrix_f64(&require_fn, &kwargs, y, n, "y")?;
 
     let output = allow_threads_checked(py, || {
-        core_run_spur_transform(&SpurTransformRequest {
+        run_spur_transform_detailed(&SpurTransformRequest {
             coords: coords_opt.as_deref(),
             n,
             d,
@@ -887,10 +1445,12 @@ fn run_spur_transform<'py>(
 
     let result = PyDict::new_bound(py);
     if y_was_1d {
-        result.set_item("transformed", vec_to_pyarray1(py, output))?;
+        result.set_item("transformed", vec_to_pyarray1(py, output.values))?;
     } else {
-        result.set_item("transformed", vec_to_pyarray2(py, output, n, n_y)?)?;
+        result.set_item("transformed", vec_to_pyarray2(py, output.values, n, n_y)?)?;
     }
+    result.set_item("whitening_rank", output.whitening_rank)?;
+    result.set_item("isolated_rows", output.isolated_rows)?;
     Ok(result)
 }
 
@@ -899,10 +1459,13 @@ fn run_spur_transform<'py>(
     coords,
     y,
     x_in,
-    emat,
     q,
-    nrep,
     transform_vars,
+    nrep = None,
+    nrep_tune = None,
+    seed = None,
+    draws = None,
+    tuning_draws = None,
     latlong = false,
     nthreads = None
 ))]
@@ -912,10 +1475,13 @@ fn run_spur_pipeline<'py>(
     coords: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
     x_in: &Bound<'py, PyAny>,
-    emat: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = "extract_integer")] q: usize,
-    #[pyo3(from_py_with = "extract_integer")] nrep: usize,
     transform_vars: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
+    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+    draws: Option<Bound<'py, PyAny>>,
+    tuning_draws: Option<Bound<'py, PyAny>>,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -935,13 +1501,16 @@ fn run_spur_pipeline<'py>(
             "x_in rows {xr} does not match coords rows {n}"
         )));
     }
-    let (emat_vec, emat_rows, emat_cols) =
-        extract_2d_row_major_f64(&require_fn, &kwargs, emat, "emat")?;
-    if Some(emat_rows) != q.checked_mul(2) || emat_cols != nrep {
-        return Err(PyValueError::new_err(format!(
-            "emat shape ({emat_rows}, {emat_cols}) does not match expected (2*q, nrep) for q={q}, nrep={nrep}"
-        )));
-    }
+    let py_draws = resolve_py_spur_draws(
+        &require_fn,
+        &kwargs,
+        q,
+        nrep,
+        nrep_tune,
+        seed,
+        draws.as_ref(),
+        tuning_draws.as_ref(),
+    )?;
     let (tr_vec, tr_rows, n_tr) =
         extract_2d_row_major_f64(&require_fn, &kwargs, transform_vars, "transform_vars")?;
     if tr_rows != n {
@@ -951,7 +1520,7 @@ fn run_spur_pipeline<'py>(
     }
 
     let output = allow_threads_checked(py, || {
-        core_run_spur_pipeline(&SpurPipelineRequest {
+        run_spur_pipeline_v06(&SpurPipelineV06Request {
             coords: &coords_vec,
             n,
             d,
@@ -959,9 +1528,8 @@ fn run_spur_pipeline<'py>(
             y: &y_vec,
             x_in: &x_vec,
             k_x,
-            emat: &emat_vec,
+            draws: py_draws.as_core(),
             q,
-            nrep,
             transform_vars: &tr_vec,
             n_transform_vars: n_tr,
             nthreads: nthreads_usize,
@@ -978,6 +1546,7 @@ fn run_spur_pipeline<'py>(
         "transformed_vars",
         vec_to_pyarray2(py, output.transformed_vars, n, n_tr)?,
     )?;
+    result.set_item("whitening_rank", output.whitening_rank)?;
     Ok(result)
 }
 
@@ -987,6 +1556,9 @@ fn build_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     info.set_item("version", spatial_core::VERSION)?;
     info.set_item("package_version", env!("CARGO_PKG_VERSION"))?;
     info.set_item("spec_version", spatial_core::SPEC_VERSION)?;
+    info.set_item("profile_id", spatial_core::PROFILE_ID)?;
+    info.set_item("rng_id", spatial_core::RNG_ID)?;
+    info.set_item("precision", "f64")?;
     info.set_item("earth_circumference_m", spatial_core::EARTH_CIRCUMFERENCE_M)?;
     info.set_item("os", std::env::consts::OS)?;
     info.set_item("arch", std::env::consts::ARCH)?;
@@ -1012,6 +1584,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_spur_i0_resid, m)?)?;
     m.add_function(wrap_pyfunction!(run_spur_i1_resid, m)?)?;
     m.add_function(wrap_pyfunction!(run_spur_halflife, m)?)?;
+    m.add_function(wrap_pyfunction!(run_spur_halflife_point, m)?)?;
     m.add_function(wrap_pyfunction!(run_spur_transform, m)?)?;
     m.add_function(wrap_pyfunction!(run_spur_pipeline, m)?)?;
     Ok(())

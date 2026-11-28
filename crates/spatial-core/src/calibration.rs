@@ -1,18 +1,57 @@
-//! Scale-invariant SCPC decay calibration with co-location floor handling.
+//! 0.6.0 scale-invariant exponential decay calibration with analytic bracketing
+//! and separate positive-pair residuals.
 
+use crate::distance::UnitDiameterGeometry;
+use crate::threads::is_serial;
 use crate::{linalg, CoreError};
 use rayon::prelude::*;
 
 const CHUNK_SIZE: usize = 32_768;
+const MAX_CALIBRATION_ITERS: usize = 128;
+
+#[cfg(test)]
+std::thread_local! {
+    static CALIBRATE_GEOMETRY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_calibrate_geometry_calls() {
+    CALIBRATE_GEOMETRY_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn calibrate_geometry_calls() -> usize {
+    CALIBRATE_GEOMETRY_CALLS.with(|c| c.get())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationCriterion {
+    ClosedFormEquidistant,
+    ResidualTolerance,
+    BracketWidth,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DecayCalibration {
+    pub c_norm: f64,
+    pub c_phys: f64,
+    pub target_avc: f64,
+    pub achieved_avc: f64,
+    pub residual: f64,
+    pub bracket: [f64; 2],
+    pub colocation_fraction: f64,
+    pub d_min_norm: f64,
+    pub diameter: f64,
+    pub iterations: usize,
+    pub criterion: CalibrationCriterion,
+}
 
 /// Evaluate average pairwise correlation `mean(exp(-c * dist))`.
 pub fn avg_correlation(c: f64, distances: &[f64]) -> f64 {
     if distances.is_empty() {
         return f64::NAN;
     }
-    // Chunk identically across serial and parallel paths so sum order is thread-count invariant.
-    let chunk_sums: Vec<f64> = if !crate::threads::is_serial() && distances.len() >= 4 * CHUNK_SIZE
-    {
+    let chunk_sums: Vec<f64> = if !is_serial() && distances.len() >= 4 * CHUNK_SIZE {
         distances
             .par_chunks(CHUNK_SIZE)
             .map_init(Vec::new, |scratch, chunk| {
@@ -56,11 +95,14 @@ pub fn correlation_floor(distances: &[f64]) -> Result<f64, CoreError> {
     Ok(zeros as f64 / distances.len() as f64)
 }
 
-pub(crate) fn eval_residual_and_slope_chunk(
+/// Evaluate strictly-positive pair sums `(sum_{d>0} term(c, d), sum_{d>0} d * exp(-c * d))`
+/// without including `d == 0` co-located pairs in exponential accumulation.
+pub(crate) fn eval_positive_pair_chunk(
     distances: &[f64],
     c: f64,
     near_one: bool,
-    scratch: &mut Vec<f64>,
+    pos_buf: &mut Vec<f64>,
+    exp_buf: &mut Vec<f64>,
 ) -> (f64, f64) {
     if near_one {
         return distances
@@ -74,209 +116,204 @@ pub(crate) fn eval_residual_and_slope_chunk(
                 }
             });
     }
-    scratch.resize(distances.len(), 0.0);
-    linalg::exp_scaled(distances, -c, scratch);
+    pos_buf.clear();
+    pos_buf.extend(distances.iter().copied().filter(|&d| d > 0.0));
+    if pos_buf.is_empty() {
+        return (0.0, 0.0);
+    }
+    exp_buf.resize(pos_buf.len(), 0.0);
+    linalg::exp_scaled(pos_buf, -c, exp_buf);
     let mut mass = 0.0_f64;
     let mut slope = 0.0_f64;
-    for (&e, &d) in scratch.iter().zip(distances) {
+    for (&e, &d) in exp_buf.iter().zip(pos_buf.iter()) {
         mass += e;
         slope += e * d;
     }
     (mass, slope)
 }
 
-fn eval_residual_and_slope(
+fn eval_residual_and_slope_from_slice(
     distances: &[f64],
     c: f64,
     target_avc: f64,
+    floor: f64,
     near_one: bool,
 ) -> (f64, f64) {
-    let n = distances.len() as f64;
-    let chunk_pairs: Vec<(f64, f64)> =
-        if !crate::threads::is_serial() && distances.len() >= 4 * CHUNK_SIZE {
-            distances
-                .par_chunks(CHUNK_SIZE)
-                .map_init(Vec::new, |scratch, chunk| {
-                    eval_residual_and_slope_chunk(chunk, c, near_one, scratch)
-                })
-                .collect()
-        } else {
-            let mut scratch = Vec::with_capacity(distances.len().min(CHUNK_SIZE));
-            distances
-                .chunks(CHUNK_SIZE)
-                .map(|chunk| eval_residual_and_slope_chunk(chunk, c, near_one, &mut scratch))
-                .collect()
-        };
-    let (mass_or_delta, pos_slope) = chunk_pairs
+    let total_pairs = distances.len() as f64;
+    let chunk_pairs: Vec<(f64, f64)> = if !is_serial() && distances.len() >= 4 * CHUNK_SIZE {
+        distances
+            .par_chunks(CHUNK_SIZE)
+            .map_init(|| (Vec::new(), Vec::new()), |(pos, exp), chunk| {
+                eval_positive_pair_chunk(chunk, c, near_one, pos, exp)
+            })
+            .collect()
+    } else {
+        let cap = distances.len().min(CHUNK_SIZE);
+        let mut pos = Vec::with_capacity(cap);
+        let mut exp = Vec::with_capacity(cap);
+        distances
+            .chunks(CHUNK_SIZE)
+            .map(|chunk| eval_positive_pair_chunk(chunk, c, near_one, &mut pos, &mut exp))
+            .collect()
+    };
+    let (pos_mass, pos_slope) = chunk_pairs
         .into_iter()
         .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
     let residual = if near_one {
-        (1.0 - target_avc) + mass_or_delta / n
+        (1.0 - target_avc) + pos_mass / total_pairs
     } else {
-        mass_or_delta / n - target_avc
+        pos_mass / total_pairs - (target_avc - floor)
     };
-    (residual, -pos_slope / n)
+    (residual, -pos_slope / total_pairs)
 }
 
-/// Solve for exponential decay parameter `c` matching `target_avc` using a
-/// scale-invariant bracket and safeguarded Newton + bisection.
-pub fn solve_c0_from_avc(distances: &[f64], target_avc: f64) -> Result<f64, CoreError> {
-    if distances.is_empty() {
-        return Err(CoreError::invalid_input(
-            "at least two locations are required",
-        ));
-    }
-    let mut zeros = 0usize;
-    let mut sum_pos = 0.0_f64;
-    let mut max_d = 0.0_f64;
-    for &d in distances {
-        if !d.is_finite() || d < 0.0 {
-            return Err(CoreError::invalid_input(
-                "distances must be finite and nonnegative",
-            ));
-        }
-        if d == 0.0 {
-            zeros += 1;
-        } else {
-            sum_pos += d;
-            max_d = max_d.max(d);
-        }
-    }
-    let n = distances.len();
-    let floor = zeros as f64 / n as f64;
-    solve_decay(
-        target_avc,
-        floor,
-        max_d,
-        sum_pos / (n - zeros) as f64,
-        |rate, near_one| eval_residual_and_slope(distances, rate, target_avc, near_one),
-    )
-}
-
-pub(crate) fn solve_decay(
+/// Core 0.6.0 safeguarded scalar root finder inside the exact analytic bracket
+/// `[L / d_max, L / d_min]`.
+pub(crate) fn solve_decay_analytic(
     target_avc: f64,
     floor: f64,
+    min_pos_d: f64,
     max_d: f64,
-    mean_pos: f64,
+    distinct_sites: Option<usize>,
     evaluate: impl Fn(f64, bool) -> (f64, f64),
-) -> Result<f64, CoreError> {
-    if max_d == 0.0 || !target_avc.is_finite() || target_avc <= floor || target_avc >= 1.0 {
-        return Err(CoreError::calibration(
-            "target correlation must exceed the co-located-pair fraction and be below one",
+) -> Result<(f64, f64, [f64; 2], usize, CalibrationCriterion), CoreError> {
+    if !target_avc.is_finite() || !floor.is_finite() || target_avc <= floor || target_avc >= 1.0 {
+        let sites_note = distinct_sites
+            .map(|s| format!(" ({s} distinct locations)"))
+            .unwrap_or_default();
+        return Err(CoreError::calibration("unattainable spatial decay correlation").with_message(
+            format!(
+                "Target average correlation avc={target_avc} must lie strictly in ({floor:.6}, 1.0){sites_note}."
+            ),
         ));
     }
-    let target_pos = (target_avc - floor) / (1.0 - floor);
-    let near_one = target_avc > 0.9999;
+    if !max_d.is_finite() || max_d <= 0.0 || !min_pos_d.is_finite() || min_pos_d <= 0.0 {
+        return Err(CoreError::numerical_accuracy(
+            "invalid positive distance bounds for decay calibration",
+        ));
+    }
 
-    // Jensen's inequality gives mean_{d>0} exp(-c*d) >= exp(-c*mean_pos), so
-    // c_init is invariant to positive coordinate rescaling and sits near the root.
-    let raw_init = if mean_pos.is_finite() && mean_pos > 0.0 {
-        let neg_ln = -target_pos.ln();
-        let cand = neg_ln / mean_pos;
-        if cand.is_finite() && cand > 0.0 {
-            cand
-        } else {
-            max_d.recip().min(f64::MAX * 0.5).max(f64::MIN_POSITIVE)
-        }
+    let one_minus_f = 1.0 - floor;
+    let a = (target_avc - floor) / one_minus_f;
+    let near_one = a > 0.5;
+    let l_const = if near_one {
+        -((target_avc - 1.0) / one_minus_f).ln_1p()
     } else {
-        max_d.recip().min(f64::MAX * 0.5).max(f64::MIN_POSITIVE)
+        -a.ln()
     };
+    if !l_const.is_finite() || l_const <= 0.0 {
+        return Err(CoreError::calibration(
+            "failed to condition target correlation log bound",
+        ));
+    }
 
-    let mut lo = raw_init;
-    let mut hi = raw_init;
+    let tol_res = 1e-12 * (target_avc - floor).min(1.0 - target_avc).max(1e-15);
+
+    // Closed form when all positive distances are identical.
+    if min_pos_d == max_d {
+        let c = l_const / max_d;
+        if !c.is_finite() || c <= 0.0 {
+            return Err(CoreError::calibration(
+                "equidistant closed-form decay is non-finite",
+            ));
+        }
+        let (res, _) = evaluate(c, near_one);
+        if !res.is_finite() || res.abs() > tol_res {
+            return Err(CoreError::calibration(
+                "equidistant decay calibration failed residual accuracy check",
+            ));
+        }
+        return Ok((c, res, [c, c], 0, CalibrationCriterion::ClosedFormEquidistant));
+    }
+
+    let mut lo = l_const / max_d;
+    let mut hi = l_const / min_pos_d;
+    if !lo.is_finite() || !hi.is_finite() || lo <= 0.0 || hi < lo {
+        return Err(CoreError::calibration("analytic decay bracket could not be represented").with_message(format!(
+            "Analytic bracket [{lo:.6e}, {hi:.6e}] is non-finite or inverted for target avc={target_avc}."
+        )));
+    }
+
     let (mut f_lo, mut d_lo) = evaluate(lo, near_one);
-    if f_lo == 0.0 {
-        return Ok(lo);
+    if !f_lo.is_finite() {
+        return Err(CoreError::calibration(
+            "non-finite calibration residual at lower analytic bound",
+        ));
+    }
+    if f_lo.abs() <= tol_res {
+        return Ok((lo, f_lo, [lo, hi], 0, CalibrationCriterion::ResidualTolerance));
     }
 
-    if f_lo < 0.0 {
-        // Initial guess is above the root; halve downwards until residual >= 0.
-        hi = lo;
-        for _ in 0..1024 {
-            lo *= 0.5;
-            if lo == 0.0 || !lo.is_finite() {
-                return Err(CoreError::calibration(
-                    "decay calibration lower bracket underflowed; distances may be degenerate",
-                ));
-            }
-            let (f, d) = evaluate(lo, near_one);
-            f_lo = f;
-            d_lo = d;
-            if f_lo == 0.0 {
-                return Ok(lo);
-            }
-            if f_lo > 0.0 {
-                break;
-            }
-            hi = lo;
-        }
-        if f_lo < 0.0 {
-            return Err(CoreError::calibration(
-                "decay calibration lower bracket did not enclose root",
-            ));
-        }
-    } else {
-        // Initial guess is below the root; double upwards until residual <= 0.
-        let mut f_hi = f_lo;
-        for _ in 0..1024 {
-            lo = hi;
-            f_lo = f_hi;
-            if hi >= f64::MAX * 0.5 {
-                hi = f64::MAX;
-                let (f, _) = evaluate(hi, near_one);
-                f_hi = f;
-                break;
-            }
-            hi *= 2.0;
-            let (f, d) = evaluate(hi, near_one);
-            f_hi = f;
-            if f_hi == 0.0 {
-                return Ok(hi);
-            }
-            if f_hi < 0.0 {
-                break;
-            }
-            d_lo = d;
-        }
-        if f_hi > 0.0 {
-            return Err(CoreError::calibration(
-                "spatial decay calibration failed to bracket upper decay scale",
-            ));
-        }
+    let (mut f_hi, _) = evaluate(hi, near_one);
+    if !f_hi.is_finite() {
+        return Err(CoreError::calibration(
+            "non-finite calibration residual at upper analytic bound",
+        ));
+    }
+    if f_hi.abs() <= tol_res {
+        return Ok((hi, f_hi, [lo, hi], 0, CalibrationCriterion::ResidualTolerance));
     }
 
-    let residual_tol = 1e-12 * (target_avc - floor).min(1.0 - target_avc).max(1e-15);
-    let mut c = if d_lo < 0.0 && f_lo.is_finite() {
+    if f_lo < 0.0 || f_hi > 0.0 {
+        return Err(CoreError::calibration("analytic bracket failed to enclose target correlation").with_message(format!(
+            "Analytic bracket [{lo:.6e}, {hi:.6e}] has residuals ({f_lo:.3e}, {f_hi:.3e}) for target avc={target_avc}."
+        )));
+    }
+
+    let mut c = if d_lo < 0.0 && d_lo.is_finite() {
         let newton = lo - f_lo / d_lo;
         if newton > lo && newton < hi && newton.is_finite() {
             newton
-        } else if lo > 0.0 && hi / lo > 4.0 {
+        } else if hi / lo > 4.0 {
             (lo * hi).sqrt()
         } else {
             0.5 * (lo + hi)
         }
+    } else if hi / lo > 4.0 {
+        (lo * hi).sqrt()
     } else {
         0.5 * (lo + hi)
     };
 
-    for _ in 0..128 {
+    for iter in 1..=MAX_CALIBRATION_ITERS {
         let (f, slope) = evaluate(c, near_one);
-        if f.abs() <= residual_tol {
-            return Ok(c);
+        if !f.is_finite() {
+            return Err(CoreError::calibration(
+                "decay calibration produced a non-finite residual",
+            ));
+        }
+        if f.abs() <= tol_res {
+            return Ok((c, f, [lo, hi], iter, CalibrationCriterion::ResidualTolerance));
         }
         if f > 0.0 {
             lo = c;
+            f_lo = f;
+            d_lo = slope;
         } else {
             hi = c;
+            f_hi = f;
         }
-        if (hi - lo) <= 1e-13 * c.max(f64::MIN_POSITIVE) {
-            c = 0.5 * (lo + hi);
-            break;
+        if f_lo < 0.0 || f_hi > 0.0 {
+            return Err(CoreError::calibration(
+                "decay calibration lost sign bracket during iteration",
+            ));
+        }
+        let width_tol = 1e-12 * c.max(f64::MIN_POSITIVE);
+        if (hi - lo) <= width_tol {
+            let mid = 0.5 * (lo + hi);
+            let (f_mid, _) = evaluate(mid, near_one);
+            return Ok((
+                mid,
+                f_mid,
+                [lo, hi],
+                iter,
+                CalibrationCriterion::BracketWidth,
+            ));
         }
 
         let midpoint = if lo > 0.0 && hi / lo > 4.0 {
             let geom = (lo * hi).sqrt();
-            if geom > lo && geom < hi {
+            if geom > lo && geom < hi && geom.is_finite() {
                 geom
             } else {
                 lo + 0.5 * (hi - lo)
@@ -285,7 +322,7 @@ pub(crate) fn solve_decay(
             lo + 0.5 * (hi - lo)
         };
 
-        let next = if slope < 0.0 && slope.is_finite() && f.is_finite() {
+        let next = if slope < 0.0 && slope.is_finite() {
             let cand = c - f / slope;
             if cand > lo && cand < hi && cand.is_finite() {
                 cand
@@ -296,31 +333,187 @@ pub(crate) fn solve_decay(
             midpoint
         };
 
-        if next == c {
-            c = midpoint;
-            if c == lo || c == hi {
-                break;
+        if next == c || next <= lo || next >= hi {
+            if midpoint == c || midpoint <= lo || midpoint >= hi {
+                return Err(CoreError::calibration(
+                    "decay calibration stagnated before reaching tolerance",
+                ));
             }
+            c = midpoint;
         } else {
             c = next;
         }
     }
 
-    let (final_f, _) = evaluate(c, near_one);
-    let accept_tol = 1e-8 * (target_avc - floor).min(1.0 - target_avc).max(1e-15);
-    if final_f.abs() <= accept_tol || (hi - lo) <= 1e-12 * c.max(f64::MIN_POSITIVE) {
-        Ok(c)
-    } else {
-        Err(CoreError::calibration(
-            "spatial decay calibration did not converge",
-        ))
+    let _ = d_lo;
+    Err(CoreError::calibration("spatial decay calibration did not converge within 128 iterations")
+        .with_message(format!(
+            "Decay calibration for target avc={target_avc} exceeded {MAX_CALIBRATION_ITERS} iterations with bracket [{lo:.6e}, {hi:.6e}]."
+        )))
+}
+
+/// Solve for exponential decay parameter `c` matching `target_avc` over a pre-extracted
+/// slice of pairwise distances (physical or normalized).
+pub fn solve_c0_from_avc(distances: &[f64], target_avc: f64) -> Result<f64, CoreError> {
+    if distances.is_empty() {
+        return Err(CoreError::invalid_input(
+            "at least two locations are required",
+        ));
     }
+    let mut zeros = 0usize;
+    let mut max_d = 0.0_f64;
+    let mut min_pos_d = f64::INFINITY;
+    for &d in distances {
+        if !d.is_finite() || d < 0.0 {
+            return Err(CoreError::invalid_input(
+                "distances must be finite and nonnegative",
+            ));
+        }
+        if d == 0.0 {
+            zeros += 1;
+        } else {
+            max_d = max_d.max(d);
+            min_pos_d = min_pos_d.min(d);
+        }
+    }
+    if max_d == 0.0 {
+        return Err(CoreError::calibration(
+            "all site pairs are co-located; positive distance required",
+        ));
+    }
+    let floor = zeros as f64 / distances.len() as f64;
+    let (c, _, _, _, _) = solve_decay_analytic(
+        target_avc,
+        floor,
+        min_pos_d,
+        max_d,
+        None,
+        |rate, near_one| {
+            eval_residual_and_slope_from_slice(distances, rate, target_avc, floor, near_one)
+        },
+    )?;
+    Ok(c)
+}
+
+/// Calibrate unit-diameter decay rate on `UnitDiameterGeometry`, returning full 0.6.0 metadata.
+pub(crate) fn calibrate_geometry(
+    geom: &UnitDiameterGeometry<'_>,
+    target_avc: f64,
+) -> Result<DecayCalibration, CoreError> {
+    #[cfg(test)]
+    CALIBRATE_GEOMETRY_CALLS.with(|c| c.set(c.get() + 1));
+    let floor = geom.colocation_fraction;
+    let distinct = Some(geom.distinct_locations());
+    let (c_norm, residual, bracket, iterations, criterion) =
+        if let Some(cache) = geom.pair_cache() {
+            solve_decay_analytic(
+                target_avc,
+                floor,
+                geom.d_min_norm,
+                1.0,
+                distinct,
+                |rate, near_one| {
+                    eval_residual_and_slope_from_slice(cache, rate, target_avc, floor, near_one)
+                },
+            )?
+        } else {
+            let n = geom.n();
+            let total_pairs = (n as f64) * ((n - 1) as f64) * 0.5;
+            solve_decay_analytic(
+                target_avc,
+                floor,
+                geom.d_min_norm,
+                1.0,
+                distinct,
+                |rate, near_one| {
+                    let eval_row = |i: usize| {
+                        let mut mass = 0.0_f64;
+                        let mut slope = 0.0_f64;
+                        for j in 0..i {
+                            let d = geom.dist_norm(i, j);
+                            if d > 0.0 {
+                                if near_one {
+                                    let m1 = (-rate * d).exp_m1();
+                                    mass += m1;
+                                    slope += d * (1.0 + m1);
+                                } else {
+                                    let e = (-rate * d).exp();
+                                    mass += e;
+                                    slope += d * e;
+                                }
+                            }
+                        }
+                        (mass, slope)
+                    };
+                    let sums: Vec<(f64, f64)> = if !is_serial() && n >= 64 {
+                        (1..n).into_par_iter().map(eval_row).collect()
+                    } else {
+                        (1..n).map(eval_row).collect()
+                    };
+                    let (pos_mass, pos_slope) = sums
+                        .into_iter()
+                        .fold((0.0_f64, 0.0_f64), |a, b| (a.0 + b.0, a.1 + b.1));
+                    let residual = if near_one {
+                        (1.0 - target_avc) + pos_mass / total_pairs
+                    } else {
+                        pos_mass / total_pairs - (target_avc - floor)
+                    };
+                    (residual, -pos_slope / total_pairs)
+                },
+            )?
+        };
+    let c_phys = geom.rate_to_physical(c_norm);
+    if !c_phys.is_finite() {
+        return Err(CoreError::numerical_accuracy(
+            "physical decay rate overflowed after dividing by sample diameter",
+        ));
+    }
+    let achieved_avc = target_avc + residual;
+    Ok(DecayCalibration {
+        c_norm,
+        c_phys,
+        target_avc,
+        achieved_avc,
+        residual,
+        bracket,
+        colocation_fraction: floor,
+        d_min_norm: geom.d_min_norm,
+        diameter: geom.diameter,
+        iterations,
+        criterion,
+    })
+}
+
+pub(crate) fn avg_correlation_geometry(geom: &UnitDiameterGeometry<'_>, c_norm: f64) -> f64 {
+    if let Some(cache) = geom.pair_cache() {
+        return avg_correlation(c_norm, cache);
+    }
+    let n = geom.n();
+    let total_pairs = (n as f64) * ((n - 1) as f64) * 0.5;
+    let eval_row = |i: usize| -> f64 {
+        (0..i)
+            .map(|j| {
+                let d = geom.dist_norm(i, j);
+                if d == 0.0 {
+                    1.0
+                } else {
+                    (-c_norm * d).exp()
+                }
+            })
+            .sum()
+    };
+    let mass: f64 = if !is_serial() && n >= 64 {
+        (1..n).into_par_iter().map(eval_row).sum()
+    } else {
+        (1..n).map(eval_row).sum()
+    };
+    mass / total_pairs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ErrorKind;
+    use crate::{ErrorKind, Metric};
 
     #[test]
     fn decay_solver_is_scale_invariant_across_twenty_four_orders_of_magnitude() {
@@ -333,9 +526,16 @@ mod tests {
             let scaled: Vec<f64> = base.iter().map(|&d| d * scale).collect();
             let c_scaled = solve_c0_from_avc(&scaled, target).unwrap();
             let rel = (c_scaled * scale - c_base).abs() / c_base;
-            assert!(rel < 1e-11, "scale={scale}, rel={rel}");
-            assert!((avg_correlation(c_scaled, &scaled) - target).abs() < 1e-11);
+            assert!(rel < 1e-12, "scale={scale}, rel={rel}");
+            assert!((avg_correlation(c_scaled, &scaled) - target).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn equidistant_closed_form_matches_residual_to_machine_precision() {
+        let distances = [2.5_f64; 10];
+        let c = solve_c0_from_avc(&distances, 0.03).unwrap();
+        assert!((c - (-0.03_f64.ln() / 2.5)).abs() < 1e-15);
     }
 
     #[test]
@@ -345,11 +545,11 @@ mod tests {
         let floor = correlation_floor(&distances).unwrap();
         assert!((floor - 1.0 / 3.0).abs() < 1e-15);
 
-        // Above floor succeeds
+        // Near floor (V01 style f + 1e-8) and near 1 (expm1 regime) both succeed
+        let c_low = solve_c0_from_avc(&distances, floor + 1e-8).unwrap();
+        assert!(c_low.is_finite() && c_low > 0.0);
         let c_hi = solve_c0_from_avc(&distances, 0.4).unwrap();
         assert!((avg_correlation(c_hi, &distances) - 0.4).abs() < 1e-12);
-
-        // Near-one target succeeds accurately
         let c_near1 = solve_c0_from_avc(&distances, 0.99999).unwrap();
         assert!((avg_correlation(c_near1, &distances) - 0.99999).abs() < 1e-12);
 
@@ -363,5 +563,14 @@ mod tests {
         let identical = [0.0, 0.0, 0.0];
         let err = solve_c0_from_avc(&identical, 0.5).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::CalibrationFailed);
+    }
+
+    #[test]
+    fn unit_diameter_calibration_supports_geographic_inverse_meters() {
+        let coords = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0];
+        let geom = UnitDiameterGeometry::new(&coords, 3, 2, Metric::GreatCircleLatLon, true).unwrap();
+        let cal = calibrate_geometry(&geom, 0.03).unwrap();
+        assert!((cal.c_phys * geom.diameter - cal.c_norm).abs() < 1e-15);
+        assert!(cal.residual.abs() <= 1e-12);
     }
 }

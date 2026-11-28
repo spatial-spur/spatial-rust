@@ -2,7 +2,7 @@
 
 Spatial SPUR provides spatial correlation-robust inference (SCPC), spatial unit root
 diagnostics, half-life confidence sets, and spatial transformations. One Rust engine
-implements methods version 0.4.0. Python, R, and Stata fit models in their own runtimes.
+implements methods version 0.6.0. Python, R, and Stata fit models in their own runtimes.
 
 ## Install from a matching build
 
@@ -90,7 +90,7 @@ The full geometry and Nyström approximation are explicit choices. Approximate
 results include the seed and landmark settings. An exact run has no
 approximation seed.
 
-The [current methods and support matrix](spec/0.4.0/README.md) describe the
+The [current methods and support matrix](spec/0.6.0/README.md) describe the
 statistical scope, model requirements, geometry, and randomization. The
 [release instructions](docs/releasing.md) cover clean installations and
 cross-language verification.

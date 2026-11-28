@@ -1,8 +1,81 @@
 use std::f64::consts::FRAC_2_PI;
 
 use super::*;
-use crate::student_t::betainc;
+use crate::distance::{distance_matrix, lower_triangle, Distances};
 use crate::ErrorKind;
+
+fn ln_gamma_test(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.9999999999998099,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.3234287776531,
+        -176.6150291621406,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.984369578019572e-6,
+        1.5056327351493116e-7,
+    ];
+    let z = z - 1.0;
+    let mut x = COEFFS[0];
+    for (i, &c) in COEFFS[1..].iter().enumerate() {
+        x += c / (z + (i as f64 + 1.0));
+    }
+    let t = z + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
+}
+
+fn betainc(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    if x > (a + 1.0) / (a + b + 2.0) {
+        return 1.0 - betainc(b, a, 1.0 - x);
+    }
+    let front = (a * x.ln() + b * (-x).ln_1p() - (ln_gamma_test(a) + ln_gamma_test(b) - ln_gamma_test(a + b))).exp() / a;
+    let mut c = 1.0_f64;
+    let mut d = (1.0 - (a + b) * x / (a + 1.0)).clamp(f64::MIN_POSITIVE, f64::MAX).recip();
+    let mut h = d;
+    for m in 1..=200 {
+        let mf = m as f64;
+        let num_even = mf * (b - mf) * x / ((a + 2.0 * mf - 1.0) * (a + 2.0 * mf));
+        d = (1.0 + num_even * d).max(1e-300).recip();
+        c = (1.0 + num_even / c).max(1e-300);
+        h *= d * c;
+        let num_odd = -((a + mf) * (a + b + mf) * x) / ((a + 2.0 * mf) * (a + 2.0 * mf + 1.0));
+        d = (1.0 + num_odd * d).max(1e-300).recip();
+        c = (1.0 + num_odd / c).max(1e-300);
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < 1e-14 {
+            break;
+        }
+    }
+    front * h
+}
+
+fn test_covariance_grids(
+    dist: &[f64],
+    n: usize,
+    weights: &[&[f64]],
+    widths: &[usize],
+    scales: &[f64],
+    locations: &Locations,
+) -> Result<Vec<Vec<f64>>, CoreError> {
+    let mut grid = covariance::project(n, weights, widths, scales, |i, j, ni, nj, tile| {
+        for (row, values) in tile.chunks_exact_mut(nj).take(ni).enumerate() {
+            let start = (i + row) * n + j;
+            values.copy_from_slice(&dist[start..start + nj]);
+        }
+    })?;
+    for ((values, basis), &width) in grid.iter_mut().zip(weights).zip(widths) {
+        values.extend(covariance::independence_limit(locations, basis, width)?);
+    }
+    Ok(grid)
+}
 
 fn solve_linear(a: &mut [f64], b: &mut [f64], p: usize) {
     for col in 0..p {
@@ -217,12 +290,16 @@ fn scpc_reports_unrepresentable_standard_errors_and_t_statistics() {
 }
 
 #[test]
-fn scpc_scale_grid_includes_the_finite_endpoint_when_needed() {
+fn scpc_scale_grid_uses_single_log_mesh_with_exact_limit() {
+    let coords = [0.0, 0.2, 0.6, 1.0];
+    let geom = UnitDiameterGeometry::new(&coords, 4, 1, Metric::Euclidean, true).unwrap();
+    let mesh = DecayMesh::build(&geom, 0.03, false).unwrap();
+    assert_eq!(mesh.rates_norm[0], mesh.summary.c0_norm.unwrap());
     assert_eq!(
-        build_scale_grid(1.0, 1.3),
-        [1.0, 1.05, 1.1025, 1.1576250000000001, 1.2155062500000002, 1.2762815625000004, 1.3]
+        *mesh.rates_norm.last().unwrap(),
+        mesh.summary.c_end_norm.unwrap()
     );
-    assert_eq!(build_scale_grid(1.0, 0.8), [1.0, 1.05]);
+    assert!(mesh.summary.include_exact_limit);
 }
 
 #[test]
@@ -234,11 +311,12 @@ fn rejection_probability_respects_exchangeability_and_strict_singular_boundary()
     for r in [-1.0, 1.0] {
         let omega = [1.0, r, r, 1.0];
         assert_eq!(ws.evaluate(&omega, 2, 1.0).unwrap(), 0.0);
+        assert_eq!(ws.evaluate_inclusive(&omega, 2, 1.0).unwrap(), 1.0);
         assert_eq!(ws.evaluate(&omega, 2, 1.0 - 1e-15).unwrap(), 1.0);
         assert_eq!(ws.evaluate(&omega, 2, 1.0 + 1e-15).unwrap(), 0.0);
     }
     assert!(ws.evaluate(&[0.0, 1.0, 1.0, 0.0], 2, 1.0).is_err());
-    assert_eq!(ws.evaluate(&[0.0; 4], 2, 0.0).unwrap(), 0.0);
+    assert!(ws.evaluate(&[0.0; 4], 2, 0.0).is_err());
     for scale in [2.0_f64.powi(-900), 1.0, 2.0_f64.powi(900)] {
         let a = 2401.0 * scale;
         let b = 49.0 * scale;
@@ -521,7 +599,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         coords: &coords,
         n,
         d: 2,
-        metric: Metric::GreatCircleFractionLonLat,
+        metric: Metric::GreatCircleLonLat,
         avc: 0.03,
         uncond: false,
         cvs: true,
@@ -575,7 +653,7 @@ fn exact_scpc_matches_release_score_statistics_bench_1000() {
     assert!((crate::calibration::avg_correlation(out.c0, &dvec_1000) - 0.03).abs() < 1e-12);
     assert!((out.c0 - 0.43896032977784594).abs() < 1e-3, "c0={}", out.c0);
     assert!(
-        (out.cvfin - 2.365574447704166).abs() < 1e-3,
+        (out.cvfin - 2.365574447704166).abs() < 2e-3,
         "cvfin={}",
         out.cvfin
     );
@@ -1318,7 +1396,7 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
     let p = 3usize;
     let (coef, wj, xj, xjs, q_mat, proj_rank) = prepare_bench_ols(&y, &x);
 
-    for metric in [Metric::Euclidean, Metric::GreatCircleFractionLonLat] {
+    for metric in [Metric::Euclidean, Metric::GreatCircleLonLat] {
         let (coords_norm, perm, _) =
             crate::nystrom::normalize_coords(&coords, n, 2, metric).unwrap();
         let wj_p = permute_rows(&wj, &perm, p);
@@ -1594,7 +1672,12 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
     .unwrap();
 
     assert!((out_ols.scpcstats[6 + 3] - 0.0241534748).abs() < 1e-8);
-    assert!((out_ols.scpccvs.as_ref().unwrap()[4 + 2] - 17.62678224).abs() < 1e-4);
+    // Independent SciPy Imhof solver on the 0.6.0 1.10 log-rate mesh gives 17.62636647 (tol 0.001).
+    let cv_coef1 = out_ols.scpccvs.as_ref().unwrap()[4 + 2];
+    assert!(
+        (cv_coef1 - 17.62636647).abs() <= 0.002,
+        "cv_coef1={cv_coef1}"
+    );
     for (&a, &b) in out_ols.scpcstats.iter().zip(&out_iv.scpcstats) {
         assert!((a - b).abs() < 1e-11, "OLS vs IV stat mismatch: {a} vs {b}");
     }
@@ -1629,7 +1712,7 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
     let locations = Distances::new(&coords, n, 1, Metric::Euclidean)
         .unwrap()
         .locations();
-    let omega = covariance_grids(
+    let omega = test_covariance_grids(
         &dist,
         n,
         &[&conditional],
@@ -1839,16 +1922,17 @@ fn probability_workspace_handles_equicorrelated_zero_cv_and_extreme_scales() {
     assert_eq!(ws3.evaluate(&r1, 3, 0.5 * thresh).unwrap(), 1.0);
     assert_eq!(ws3.evaluate(&r1, 3, 2.0 * thresh).unwrap(), 0.0);
 
-    // 5. build_scale_grid must not panic when cmax / c0 > f64::MAX.
-    let grid = build_scale_grid(1e-200, 1e200);
-    assert!(grid.len() > 2 && grid.iter().all(|&v| v.is_finite()));
+    // 5. Extreme log-span mesh obeys overflow & 512-cap safely.
+    let extreme = [0.0, 1e-18, 1.0];
+    let extreme_geom =
+        UnitDiameterGeometry::new(&extreme, 3, 1, Metric::Euclidean, true).unwrap();
+    let grid = DecayMesh::build(&extreme_geom, 0.03, false).unwrap();
+    assert!(grid.rates_norm.len() > 2 && grid.rates_norm.iter().all(|&v| v.is_finite()));
 }
 
 #[test]
 fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
     // 1. Floor within 5e-6 of avc: cmax must still strictly exceed c0.
-    // 45 sites total -> 990 pairs; put 955 pairs at distance 0? Even simpler:
-    // Use n=100 -> 4950 pairs. 495 pairs have floor = 0.1; let's use exact cluster floor:
     // If n=20 (190 pairs), floor = 1/190 = 0.005263157894736842. Choose avc = floor + 5e-6.
     let mut coords_near = vec![0.0_f64; 4]; // 2 colocated at (0,0) -> 1/190 pairs
     for i in 2..20 {
@@ -1937,9 +2021,9 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         nthreads: Some(1),
     })
     .unwrap();
-    let dm = crate::distance::distance_matrix(&sites, 6, 2, Metric::Euclidean).unwrap();
+    let dm = distance_matrix(&sites, 6, 2, Metric::Euclidean).unwrap();
     let locs = Distances::new(&sites, 6, 2, Metric::Euclidean).unwrap().locations();
-    let cal_steps = build_scale_grid(out6.c0, out6.cmax);
+    let cal_steps = &out6.mesh_rates_phys;
     let c_upper = (out6.cmax * 100.0).max(36.0 / 0.01);
     let mut dense_steps = Vec::new();
     let mut c = out6.c0;
@@ -1961,11 +2045,93 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         cal_steps.len()
     );
     let mut ws = ProbabilityWorkspace::new(out6.q);
-    let omega_grid = covariance_grids(&dm, 6, &[&out6.wfin], &[out6.q + 1], &dense_steps, &locs)
+    let omega_grid = test_covariance_grids(&dm, 6, &[&out6.wfin], &[out6.q + 1], &dense_steps, &locs)
         .unwrap()
         .remove(0);
     let (max_p, _) = ws
-        .maximum(&omega_grid, out6.q + 1, out6.cvfin / (out6.q as f64).sqrt(), None)
+        .maximum(
+            &omega_grid,
+            out6.q + 1,
+            out6.cvfin / (out6.q as f64).sqrt(),
+            TailKind::Strict,
+            None,
+        )
         .unwrap();
     assert!(max_p <= 0.051, "6-site off-grid size exceeded bound: {max_p}");
+}
+
+#[test]
+fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
+    // Choose n=80 1D uniform grid and small avc=0.002 so SCPC expands prefix q_requested past 20.
+    let n = 80usize;
+    let coords: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let wj: Vec<f64> = (0..n)
+        .map(|i| ((i as f64) * 1.35).sin() + if i % 2 == 0 { 0.4 } else { -0.4 })
+        .collect();
+
+    crate::calibration::reset_calibrate_geometry_calls();
+    let out_exact = run_exact_scpc(&ExactScpcRequest {
+        coords: &coords,
+        n,
+        d: 1,
+        metric: Metric::Euclidean,
+        avc: 0.002,
+        uncond: true,
+        cvs: false,
+        coef: &[0.0],
+        wj: &wj,
+        cluster_id: None,
+        fe_id: None,
+        xj: None,
+        xjs: None,
+        proj_u: None,
+        proj_v: None,
+        proj_rank: 0,
+        cv_tolerance: 0.001,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert!(
+        out_exact.basis_metadata.q_requested > INITIAL_PREFIX_LIMIT,
+        "expected q_requested > {INITIAL_PREFIX_LIMIT} to exercise prefix expansion, got q_requested={} (q={})",
+        out_exact.basis_metadata.q_requested,
+        out_exact.q
+    );
+    assert_eq!(crate::calibration::calibrate_geometry_calls(), 1);
+
+    crate::calibration::reset_calibrate_geometry_calls();
+    let out_nystrom = run_approx_scpc_with_projection(
+        &ApproxScpcRequest {
+            coords: &coords,
+            n,
+            d: 1,
+            metric: Metric::Euclidean,
+            avc: 0.002,
+            uncond: true,
+            cvs: false,
+            coef: &[0.0],
+            wj: &wj,
+            cluster_id: None,
+            fe_id: None,
+            xj: None,
+            xjs: None,
+            proj_u: None,
+            proj_v: None,
+            proj_rank: 0,
+            landmarks: 60,
+            samples: 2,
+            seed: 1,
+            cv_tolerance: 0.001,
+            nthreads: Some(1),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        out_nystrom.basis_metadata.q_requested > INITIAL_PREFIX_LIMIT,
+        "expected Nystrom q_requested > {INITIAL_PREFIX_LIMIT} to exercise prefix expansion, got q_requested={} (q={})",
+        out_nystrom.basis_metadata.q_requested,
+        out_nystrom.q
+    );
+    assert_eq!(crate::calibration::calibrate_geometry_calls(), 1);
 }

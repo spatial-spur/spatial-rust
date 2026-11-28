@@ -1,11 +1,16 @@
-//! Gaussian rejection probabilities and critical-value calibration.
+//! Gaussian rejection probabilities, error-aware integration, and bidirectional critical-value calibration.
 
-use crate::linalg::EigenWorkspace;
+use crate::linalg::{EigenWorkspace, RejectionOutcome, TailKind};
 use crate::quadrature::RULE;
-use crate::student_t::student_t_ppf;
 use crate::CoreError;
 use std::f64::consts::{FRAC_2_PI, FRAC_PI_2};
 use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProbabilityEval {
+    pub probability: f64,
+    pub error_estimate: f64,
+}
 
 fn log_one_plus_exp(x: f64) -> f64 {
     if x > 0.0 {
@@ -81,6 +86,8 @@ fn panel(f: &impl Fn(f64, f64) -> f64, left: f64, right: f64) -> f64 {
             .sum::<f64>()
 }
 
+const MAX_INTEGRATION_DEPTH: u8 = 20;
+
 fn adaptive(
     f: &impl Fn(f64, f64) -> f64,
     lo: f64,
@@ -88,25 +95,57 @@ fn adaptive(
     whole: f64,
     tol: f64,
     depth: u8,
-) -> f64 {
+) -> Result<(f64, f64), CoreError> {
     let mid = 0.5 * (lo + hi);
+    if mid == lo || mid == hi {
+        return Err(CoreError::numerical_accuracy(
+            "SCPC adaptive quadrature interval collapsed before meeting accuracy tolerance",
+        ));
+    }
     let left = panel(f, lo, mid);
     let right = panel(f, mid, hi);
-    if depth == 20 || (left + right - whole).abs() <= tol.max(1e-11 * whole.abs()) {
-        return left + right;
+    let sum = left + right;
+    let diff = (sum - whole).abs();
+    let req_tol = tol.max(1e-11 * whole.abs());
+    if !sum.is_finite() {
+        return Err(CoreError::numerical_accuracy(
+            "SCPC adaptive quadrature produced a non-finite integral",
+        ));
     }
-    adaptive(f, lo, mid, left, tol * 0.5, depth + 1)
-        + adaptive(f, mid, hi, right, tol * 0.5, depth + 1)
+    if diff <= req_tol {
+        return Ok((sum, diff));
+    }
+    if depth >= MAX_INTEGRATION_DEPTH {
+        return Err(CoreError::numerical_accuracy("SCPC adaptive quadrature reached maximum recursion depth without meeting tolerance").with_message(format!(
+            "SCPC probability quadrature did not meet accuracy tolerance {req_tol:.3e} (remaining diff {diff:.3e}) at recursion depth {MAX_INTEGRATION_DEPTH}."
+        )));
+    }
+    let (l_val, l_err) = adaptive(f, lo, mid, left, tol * 0.5, depth + 1)?;
+    let (r_val, r_err) = adaptive(f, mid, hi, right, tol * 0.5, depth + 1)?;
+    Ok((l_val + r_val, l_err + r_err))
 }
 
-fn integrate(f: &impl Fn(f64, f64) -> f64) -> f64 {
+fn integrate(f: &impl Fn(f64, f64) -> f64, rel_scale: f64) -> Result<(f64, f64), CoreError> {
     let whole = panel(f, 0.0, FRAC_PI_2);
-    let tolerance = if whole.abs() < 1e-8 {
-        1e-10 * whole.abs()
+    if !whole.is_finite() {
+        return Err(CoreError::numerical_accuracy(
+            "SCPC quadrature initial panel produced non-finite value",
+        ));
+    }
+    let est = whole.abs() * FRAC_2_PI;
+    let tolerance = if est < 1e-8 {
+        (1e-8 * whole.abs()).max(f64::MIN_POSITIVE) * rel_scale
     } else {
-        1e-11
+        1e-11 * rel_scale
     };
-    adaptive(f, 0.0, FRAC_PI_2, whole, tolerance, 0) * FRAC_2_PI
+    let (val, err) = adaptive(f, 0.0, FRAC_PI_2, whole, tolerance / FRAC_2_PI, 0)?;
+    Ok((val * FRAC_2_PI, err * FRAC_2_PI))
+}
+
+pub(super) struct CriticalSolution {
+    pub cv: f64,
+    pub bracket: [f64; 2],
+    pub max_index: usize,
 }
 
 pub(super) struct ProbabilityWorkspace {
@@ -124,42 +163,131 @@ impl ProbabilityWorkspace {
         }
     }
 
-    /// Evaluate tail-stable adaptive angular/complement rejection probability.
+    pub(super) fn evaluate_with_tail(
+        &mut self,
+        omega: &[f64],
+        width: usize,
+        cv: f64,
+        tail: TailKind,
+        rel_tol_scale: f64,
+    ) -> Result<ProbabilityEval, CoreError> {
+        match self.eigensolver.rejection_eigen_ratios_checked(
+            omega,
+            width,
+            cv,
+            tail,
+            &mut self.ratios,
+            &mut self.logs,
+        )? {
+            RejectionOutcome::ZeroDenomPosNum => {
+                return Err(CoreError::calibration(
+                    "SCPC benchmark covariance has strictly positive numerator variance and identically zero denominator variance (infinite cutoff)",
+                ));
+            }
+            RejectionOutcome::ExactProbability(p) => {
+                return Ok(ProbabilityEval {
+                    probability: p,
+                    error_estimate: 0.0,
+                });
+            }
+            RejectionOutcome::Integrate => {}
+        }
+
+        if self.ratios.is_empty() {
+            return Err(CoreError::calibration(
+                "SCPC benchmark covariance has zero denominator variance",
+            ));
+        }
+        if self.ratios.len() == 1 {
+            let p = FRAC_2_PI * (-0.5 * self.logs[0]).exp().atan();
+            return Ok(ProbabilityEval {
+                probability: p.clamp(0.0, 1.0),
+                error_estimate: 8.0 * f64::EPSILON,
+            });
+        }
+
+        let scale: f64 = self.ratios.iter().sum();
+        if scale == 0.0 {
+            return Err(CoreError::calibration(
+                "SCPC benchmark covariance has zero denominator eigenvalues",
+            ));
+        }
+        let (raw_prob, err_est) = if scale < 0.0625 {
+            let root_scale = scale.sqrt();
+            let (deficit, def_err) = integrate(
+                &|sin2, cos2| {
+                    complement_integrand(sin2, cos2 + scale * sin2, &self.ratios, scale)
+                },
+                rel_tol_scale,
+            )?;
+            (1.0 - root_scale * deficit, root_scale * def_err)
+        } else {
+            integrate(
+                &|_, cos2| angular_product(cos2, &self.ratios, &self.logs),
+                rel_tol_scale,
+            )?
+        };
+
+        let clamp_allow = err_est.max(1e-11) + 64.0 * f64::EPSILON;
+        if raw_prob < -clamp_allow || raw_prob > 1.0 + clamp_allow {
+            return Err(CoreError::numerical_accuracy(
+                "SCPC quadrature excursion exceeded error allowance outside [0, 1]",
+            ));
+        }
+        Ok(ProbabilityEval {
+            probability: raw_prob.clamp(0.0, 1.0),
+            error_estimate: err_est + 16.0 * f64::EPSILON,
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn evaluate(
         &mut self,
         omega: &[f64],
         width: usize,
         cv: f64,
     ) -> Result<f64, CoreError> {
-        if let Some(p) = self.eigensolver.rejection_eigen_ratios(
-            omega,
-            width,
-            cv,
-            &mut self.ratios,
-            &mut self.logs,
-        )? {
-            return Ok(p);
-        }
-        if self.ratios.is_empty() {
-            return Ok(1.0);
-        }
-        if self.ratios.len() == 1 {
-            return Ok(FRAC_2_PI * (-0.5 * self.logs[0]).exp().atan());
-        }
+        self.evaluate_with_tail(omega, width, cv, TailKind::Strict, 1.0)
+            .map(|ev| ev.probability)
+    }
 
-        let scale: f64 = self.ratios.iter().sum();
-        if scale == 0.0 {
-            return Ok(1.0);
-        }
-        let probability = if scale < 0.0625 {
-            let deficit = integrate(&|sin2, cos2| {
-                complement_integrand(sin2, cos2 + scale * sin2, &self.ratios, scale)
-            });
-            1.0 - scale.sqrt() * deficit
-        } else {
-            integrate(&|_, cos2| angular_product(cos2, &self.ratios, &self.logs))
+    #[cfg(test)]
+    pub(super) fn evaluate_inclusive(
+        &mut self,
+        omega: &[f64],
+        width: usize,
+        cv: f64,
+    ) -> Result<f64, CoreError> {
+        self.evaluate_with_tail(omega, width, cv, TailKind::Inclusive, 1.0)
+            .map(|ev| ev.probability)
+    }
+
+    pub(super) fn maximum_with_tail(
+        &mut self,
+        omegas: &[f64],
+        width: usize,
+        cv: f64,
+        tail: TailKind,
+        known: Option<(ProbabilityEval, usize)>,
+        rel_tol_scale: f64,
+    ) -> Result<(ProbabilityEval, usize), CoreError> {
+        let mut best_idx = 0usize;
+        let mut best_eval = ProbabilityEval {
+            probability: -1.0,
+            error_estimate: 0.0,
         };
-        Ok(probability.clamp(0.0, 1.0))
+        for (i, omega) in omegas.chunks_exact(width * width).enumerate() {
+            let ev = if let Some((kev, _ki)) = known.filter(|&(_, index)| index == i) {
+                kev
+            } else {
+                self.evaluate_with_tail(omega, width, cv, tail, rel_tol_scale)?
+            };
+            if ev.probability > best_eval.probability {
+                best_eval = ev;
+                best_idx = i;
+            }
+        }
+        Ok((best_eval, best_idx))
     }
 
     pub(super) fn maximum(
@@ -167,101 +295,264 @@ impl ProbabilityWorkspace {
         omegas: &[f64],
         width: usize,
         cv: f64,
+        tail: TailKind,
         known: Option<(f64, usize)>,
     ) -> Result<(f64, usize), CoreError> {
-        let mut best = (-1.0, 0);
-        for (i, omega) in omegas.chunks_exact(width * width).enumerate() {
-            let p = if let Some((p, known_i)) = known.filter(|&(_, index)| index == i) {
-                debug_assert_eq!(i, known_i);
-                p
-            } else {
-                self.evaluate(omega, width, cv)?
-            };
-            if p > best.0 {
-                best = (p, i);
-            }
-        }
-        Ok(best)
+        let known_eval = known.map(|(p, idx)| {
+            (
+                ProbabilityEval {
+                    probability: p,
+                    error_estimate: 0.0,
+                },
+                idx,
+            )
+        });
+        let (ev, idx) = self.maximum_with_tail(omegas, width, cv, tail, known_eval, 1.0)?;
+        Ok((ev.probability, idx))
     }
 
-    /// Released `get_cv(Oms, q, level)` solver: steps out by `1/sqrt(q)` and
-    /// bisects to `tol / sqrt(q)`, returning the upper bracket endpoint in `t` units.
-    pub(super) fn critical(
+    /// Pre-check every covariance in `omegas` so zero-denominator degeneracy is caught
+    /// before any critical-value root finding.
+    pub(super) fn check_family_nondegenerate(
+        &mut self,
+        omegas: &[f64],
+        width: usize,
+    ) -> Result<(), CoreError> {
+        for (idx, omega) in omegas.chunks_exact(width * width).enumerate() {
+            match self.eigensolver.rejection_eigen_ratios_checked(
+                omega,
+                width,
+                1.0,
+                TailKind::Strict,
+                &mut self.ratios,
+                &mut self.logs,
+            )? {
+                RejectionOutcome::ZeroDenomPosNum => {
+                    return Err(CoreError::calibration("SCPC benchmark covariance has zero denominator variance and positive numerator variance").with_message(format!(
+                        "SCPC benchmark covariance point {idx} has positive numerator variance and identically zero denominator variance (infinite cutoff)."
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Warm-started bidirectional error-aware critical-value solver over `omegas` (NO Student-t floor).
+    pub(super) fn critical_with_hint(
         &mut self,
         omegas: &[f64],
         width: usize,
         q: usize,
         level: f64,
         tolerance: f64,
-    ) -> Result<f64, CoreError> {
+        cv_hint_t: Option<f64>,
+    ) -> Result<CriticalSolution, CoreError> {
         let root_q = (q as f64).sqrt();
-        let step = 1.0 / root_q;
-        let tol = tolerance * step;
+        let tol = (tolerance / root_q).max(16.0 * f64::EPSILON);
         let matrix_size = width * width;
         let grid_count = omegas.len() / matrix_size;
+        if grid_count == 0 {
+            return Err(CoreError::invalid_input("empty SCPC covariance family"));
+        }
 
-        let mut rp = 1.0;
-        let mut active = 0usize;
-        let mut cv0 = student_t_ppf(1.0 - 0.5 * level, q)? / root_q;
-        let mut cv1 = cv0;
-        let mut converged = false;
+        // First validate every covariance point (catches zero-denominator / PSD errors up front).
+        self.check_family_nondegenerate(omegas, width)?;
 
-        for _ in 0..=grid_count + 4 {
-            if rp <= level {
-                converged = true;
-                break;
-            }
-            let omega = &omegas[active * matrix_size..(active + 1) * matrix_size];
-            cv1 = cv0;
-            let mut p_upper = self.evaluate(omega, width, cv1)?;
-            for iter in 0..1024 {
-                if p_upper > level {
-                    cv0 = cv1;
-                    cv1 += if iter < 32 { step } else { cv1 };
-                    if !cv1.is_finite() {
-                        return Err(CoreError::calibration(
-                            "SCPC critical value could not be bracketed",
-                        ));
+        let rel_tol = 1.0;
+        let start = cv_hint_t
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .map_or(2.0 / root_q, |v| v / root_q);
+
+        // Helper checking error-aware strict upper / lower endpoint criteria on a single omega.
+        let is_valid_upper = |ev: ProbabilityEval| -> bool {
+            ev.probability + ev.error_estimate <= level
+        };
+        let is_valid_lower = |ev: ProbabilityEval| -> bool {
+            ev.probability - ev.error_estimate > level
+        };
+
+        // Check global family at `start` to establish an initial direction cleanly.
+        let (init_max, init_idx) =
+            self.maximum_with_tail(omegas, width, start, TailKind::Strict, None, rel_tol)?;
+
+        let (mut cv0, mut cv1, mut active) = if is_valid_upper(init_max) {
+            // Search downward until some covariance violates `level`, or we hit 0 (atom below cv=0).
+            let mut upper = start;
+            let mut upper_max = init_max;
+            let mut upper_idx = init_idx;
+            let mut lower = start * 0.5;
+            let mut found_lower = false;
+            let mut lower_idx = init_idx;
+            for _ in 0..1024 {
+                if lower <= f64::MIN_POSITIVE {
+                    let (zmax, zidx) = self.maximum_with_tail(
+                        omegas,
+                        width,
+                        0.0,
+                        TailKind::Strict,
+                        None,
+                        rel_tol,
+                    )?;
+                    if is_valid_upper(zmax) {
+                        return Ok(CriticalSolution {
+                            cv: 0.0,
+                            bracket: [0.0, upper * root_q],
+                            max_index: zidx,
+                        });
                     }
-                    p_upper = self.evaluate(omega, width, cv1)?;
-                } else {
+                    lower = 0.0;
+                    lower_idx = zidx;
+                    found_lower = true;
                     break;
                 }
+                let (m_eval, m_idx) = self.maximum_with_tail(
+                    omegas,
+                    width,
+                    lower,
+                    TailKind::Strict,
+                    None,
+                    rel_tol,
+                )?;
+                if !is_valid_upper(m_eval) {
+                    lower_idx = m_idx;
+                    found_lower = true;
+                    break;
+                }
+                upper = lower;
+                upper_max = m_eval;
+                upper_idx = m_idx;
+                lower *= 0.5;
             }
-            if p_upper > level {
+            if !found_lower {
+                return Err(CoreError::numerical_accuracy(
+                    "failed to locate lower rejection bracket for SCPC critical value",
+                ));
+            }
+            let _ = (upper_max, upper_idx);
+            (lower, upper, lower_idx)
+        } else {
+            (start, start, init_idx)
+        };
+
+        let mut converged = false;
+        let mut final_idx = active;
+
+        for _ in 0..=grid_count + 8 {
+            let omega = &omegas[active * matrix_size..(active + 1) * matrix_size];
+
+            // Ensure lower bracket strictly rejects (error-aware or refine if tiny band overlaps).
+            let mut ev0 =
+                self.evaluate_with_tail(omega, width, cv0, TailKind::Strict, rel_tol)?;
+            if !is_valid_lower(ev0) {
+                // Retry once at 10x tighter quadrature if error band overlaps `level`.
+                ev0 = self.evaluate_with_tail(omega, width, cv0, TailKind::Strict, 0.05)?;
+                if ev0.probability <= level {
+                    // `active` already satisfied upper bound; check whole family at cv0/cv1.
+                }
+            }
+
+            // Expand cv1 upward if needed until `active` satisfies upper error-aware bound.
+            let mut ev1 =
+                self.evaluate_with_tail(omega, width, cv1, TailKind::Strict, rel_tol)?;
+            for iter in 0..1024 {
+                if is_valid_upper(ev1) {
+                    break;
+                }
+                cv0 = cv1;
+                cv1 = if cv1 == 0.0 {
+                    1.0 / root_q
+                } else if iter < 32 {
+                    cv1 + 1.0 / root_q
+                } else {
+                    cv1 * 2.0
+                };
+                if !cv1.is_finite() {
+                    return Err(CoreError::calibration(
+                        "SCPC critical value upper bracket overflowed",
+                    ));
+                }
+                ev1 = self.evaluate_with_tail(omega, width, cv1, TailKind::Strict, rel_tol)?;
+                if !is_valid_upper(ev1) && ev1.probability + 0.05 * ev1.error_estimate <= level {
+                    ev1 = self.evaluate_with_tail(omega, width, cv1, TailKind::Strict, 0.05)?;
+                }
+            }
+            if !is_valid_upper(ev1) {
                 return Err(CoreError::calibration(
                     "SCPC critical value could not be bracketed",
                 ));
             }
 
+            // Bisect inside `[cv0, cv1]` maintaining error-aware bounds.
             while cv1 - cv0 > tol {
                 let mid = cv0 + 0.5 * (cv1 - cv0);
                 if mid == cv0 || mid == cv1 {
                     break;
                 }
-                let p_mid = self.evaluate(omega, width, mid)?;
-                if p_mid > level {
+                let mut ev_mid =
+                    self.evaluate_with_tail(omega, width, mid, TailKind::Strict, rel_tol)?;
+                if (ev_mid.probability - level).abs() <= ev_mid.error_estimate {
+                    ev_mid =
+                        self.evaluate_with_tail(omega, width, mid, TailKind::Strict, 0.05)?;
+                }
+                if ev_mid.probability > level {
                     cv0 = mid;
-                } else {
+                } else if is_valid_upper(ev_mid) {
                     cv1 = mid;
-                    p_upper = p_mid;
+                    ev1 = ev_mid;
+                } else {
+                    // Within error allowance above `level`: treat conservatively as lower.
+                    cv0 = mid;
                 }
             }
 
-            let (max_p, max_i) = self.maximum(omegas, width, cv1, Some((p_upper, active)))?;
-            if max_i == active {
+            // Certify ALL covariances in `omegas` at `cv1` using error-aware check.
+            let (max_ev, max_i) = self.maximum_with_tail(
+                omegas,
+                width,
+                cv1,
+                TailKind::Strict,
+                Some((ev1, active)),
+                rel_tol,
+            )?;
+            let max_ev_checked = if !is_valid_upper(max_ev)
+                && (max_ev.probability - level).abs() <= max_ev.error_estimate
+            {
+                let refined = self.evaluate_with_tail(
+                    &omegas[max_i * matrix_size..(max_i + 1) * matrix_size],
+                    width,
+                    cv1,
+                    TailKind::Strict,
+                    0.05,
+                )?;
+                if refined.probability > max_ev.probability {
+                    refined
+                } else {
+                    max_ev
+                }
+            } else {
+                max_ev
+            };
+
+            if is_valid_upper(max_ev_checked) {
                 converged = true;
+                final_idx = max_i;
                 break;
             }
             active = max_i;
-            rp = max_p;
             cv0 = cv1;
         }
+
         if !converged {
-            return Err(CoreError::calibration(
-                "SCPC critical value calibration did not converge across scale grid",
+            return Err(CoreError::numerical_accuracy(
+                "SCPC critical value calibration did not satisfy upper family criterion within budget",
             ));
         }
-        Ok(cv1 * root_q)
+
+        Ok(CriticalSolution {
+            cv: cv1 * root_q,
+            bracket: [cv0 * root_q, cv1 * root_q],
+            max_index: final_idx,
+        })
     }
 }

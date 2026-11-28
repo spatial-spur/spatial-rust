@@ -1,6 +1,7 @@
-//! Symmetric eigensolvers and the centered SCPC working basis.
+//! Symmetric eigensolvers and the centered SCPC working basis (0.6.0 unified tolerances).
 
-use crate::{checked_len, linalg, CoreError};
+use crate::contract::{BasisKind, BasisMetadata};
+use crate::{checked_len, covariance::phi_neg_exp, linalg, CoreError};
 use rayon::prelude::*;
 use std::borrow::Cow;
 
@@ -59,6 +60,23 @@ extern "C" {
     );
 }
 
+/// Unified numerical rank/block floor per `spec/0.6.0/numerics.md#21-rank-and-eigenvalue-blocks`:
+/// `tau_floor = 64 * epsilon * m_op`, where `m_op` is the size of the spatial operator.
+#[inline]
+pub(crate) fn tau_floor(m_op: usize) -> f64 {
+    64.0 * f64::EPSILON * (m_op.max(1) as f64)
+}
+
+#[inline]
+pub(crate) fn positive_eigen_threshold(leading: f64, m_op: usize) -> f64 {
+    tau_floor(m_op).max(1e-12 * leading.max(0.0))
+}
+
+#[inline]
+pub(crate) fn eigen_gap_tolerance(leading: f64, m_op: usize) -> f64 {
+    tau_floor(m_op).max(1e-11 * leading.abs())
+}
+
 pub struct ScpcBasis {
     /// Row-major weights `n x (q + 1)`, with a normalized constant in column 0.
     pub weights: Vec<f64>,
@@ -72,15 +90,61 @@ pub struct ScpcBasis {
     pub cutoff_tied: bool,
     /// There are additional positive directions beyond the prefix.
     pub more_positive: bool,
+    /// True if the leading eigenvectors were computed via certified partial Lanczos/Arnoldi.
+    pub used_partial_solver: bool,
+}
+
+impl ScpcBasis {
+    pub(crate) fn metadata(&self, q_requested: usize, q_effective: usize) -> BasisMetadata {
+        let max_pos = self.candidates.last().copied().unwrap_or(0);
+        let (lb, total, all_used) = if self.used_partial_solver {
+            if self.more_positive {
+                (max_pos + 1, None, Some(false))
+            } else {
+                (max_pos, Some(max_pos), Some(q_effective == max_pos))
+            }
+        } else {
+            let total = if self.more_positive {
+                max_pos + 1
+            } else {
+                max_pos
+            };
+            (
+                total,
+                if self.more_positive { None } else { Some(max_pos) },
+                Some(!self.more_positive && q_effective == max_pos),
+            )
+        };
+        BasisMetadata {
+            kind: BasisKind::Exact,
+            q_requested,
+            q_effective,
+            positive_rank_lower_bound: lb,
+            total_positive_rank: total,
+            all_positive_directions_used: all_used,
+            retained_tie_count: usize::from(self.tied),
+        }
+    }
 }
 
 /// The leading algebraic eigenvectors of the exponential covariance restricted
 /// to the centered subspace, with the normalized constant prepended.
+/// Uses operator size `m_op = n` under the unified 0.6.0 rank/block rules.
 pub fn scpc_basis(
     distances: &[f64],
     n: usize,
     scale: f64,
     q: usize,
+) -> Result<ScpcBasis, CoreError> {
+    scpc_basis_with_op_size(distances, n, scale, q, n)
+}
+
+pub(crate) fn scpc_basis_with_op_size(
+    distances: &[f64],
+    n: usize,
+    scale: f64,
+    q: usize,
+    m_op: usize,
 ) -> Result<ScpcBasis, CoreError> {
     if q == 0 || q >= n || n > i32::MAX as usize / 26 || distances.len() != checked_len(&[n, n])? {
         return Err(CoreError::invalid_input(
@@ -100,8 +164,8 @@ pub fn scpc_basis(
 
     let dimension = n - 1;
     let covariance = contrast_covariance(distances, n, scale);
-    let eigen = leading_eigenpairs(Cow::Owned(covariance), dimension, q, 1.6e-11)?;
-    let blocks = positive_blocks(&eigen.values, eigen.next_value, 1.6e-11);
+    let eigen = leading_eigenpairs(Cow::Owned(covariance), dimension, q, m_op)?;
+    let blocks = positive_blocks(&eigen.values, eigen.next_value, m_op);
 
     let root_n = (n as f64).sqrt();
     let mut result = vec![root_n.recip(); checked_len(&[n, q + 1])?];
@@ -120,6 +184,7 @@ pub fn scpc_basis(
         candidates: blocks.ends,
         cutoff_tied: blocks.cutoff_tied,
         more_positive: blocks.more_positive,
+        used_partial_solver: eigen.used_partial_solver,
     })
 }
 
@@ -129,52 +194,55 @@ pub struct SymmetricEigen {
     pub tied: bool,
     pub cutoff_tied: bool,
     pub next_value: Option<f64>,
+    pub used_partial_solver: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn symmetric_eigenpairs(
     matrix: &[f64],
     n: usize,
     q: usize,
 ) -> Result<SymmetricEigen, CoreError> {
-    symmetric_eigenpairs_with_gap_floor(matrix, n, q, 1.6e-11)
+    symmetric_eigenpairs_with_op_size(matrix, n, q, n)
 }
 
-pub(crate) fn symmetric_eigenpairs_with_gap_floor(
+pub(crate) fn symmetric_eigenpairs_with_op_size(
     matrix: &[f64],
     n: usize,
     q: usize,
-    gap_floor: f64,
+    m_op: usize,
 ) -> Result<SymmetricEigen, CoreError> {
     if n == 0 || q == 0 || q > n || matrix.len() != checked_len(&[n, n])? {
         return Err(CoreError::invalid_input(
             "symmetric eigenproblem dimensions do not match",
         ));
     }
-    leading_eigenpairs(Cow::Borrowed(matrix), n, q, gap_floor)
+    leading_eigenpairs(Cow::Borrowed(matrix), n, q, m_op)
 }
 
 fn leading_eigenpairs(
     mut covariance: Cow<'_, [f64]>,
     n: usize,
     q: usize,
-    gap_floor: f64,
+    m_op: usize,
 ) -> Result<SymmetricEigen, CoreError> {
     let steps = (2 * q + 16).max(64);
     if n >= 256 && steps < n / 2 {
-        if let Some(mut pairs) = partial_eigenvectors(&covariance, n, q, steps, gap_floor)? {
+        if let Some(mut pairs) = partial_eigenvectors(&covariance, n, q, steps, m_op)? {
             return Ok(SymmetricEigen {
                 next_value: pairs.values.pop(),
                 values: pairs.values,
                 vectors: pairs.vectors,
                 tied: false,
                 cutoff_tied: false,
+                used_partial_solver: true,
             });
         }
     }
     let mut pairs = dense_eigenpairs(covariance.to_mut(), n, (q + 1).min(n))?;
-    let tied = has_tied_values(&pairs.values, gap_floor);
+    let tied = has_tied_values(&pairs.values, m_op);
     let cutoff_tied = q < n
-        && pairs.values[q - 1] - pairs.values[q] <= eigen_gap_tolerance(pairs.values[0], gap_floor);
+        && pairs.values[q - 1] - pairs.values[q] <= eigen_gap_tolerance(pairs.values[0], m_op);
     let next_value = pairs.values.get(q).copied();
     pairs.values.truncate(q);
     pairs.vectors.truncate(q * n);
@@ -184,7 +252,30 @@ fn leading_eigenpairs(
         tied,
         cutoff_tied,
         next_value,
+        used_partial_solver: false,
     })
+}
+
+fn fill_centered_kernel_slice(distances: &[f64], scale: f64, out: &mut [f64]) {
+    if scale == 0.0 {
+        for (o, &d) in out.iter_mut().zip(distances) {
+            *o = -0.5 * d;
+        }
+    } else if scale < 0.01 {
+        // Constant-annihilating projected representative: -0.5 * d * phi(scale * d) = expm1(-scale * d) / (2 * scale),
+        // wait: H_0 = C_m K(c0) C_m has unscaled eigenvalues, so expm1(-scale * d) = K(c0) - 1 has IDENTICAL
+        // C_m (...) C_m matrix without the 1.0 - ... cancellation!
+        for (o, &d) in out.iter_mut().zip(distances) {
+            let x = scale * d;
+            *o = if x == 0.0 {
+                0.0
+            } else {
+                -d * scale * phi_neg_exp(x)
+            };
+        }
+    } else {
+        linalg::exp_scaled(distances, -scale, out);
+    }
 }
 
 fn contrast_covariance(distances: &[f64], n: usize, scale: f64) -> Vec<f64> {
@@ -193,13 +284,13 @@ fn contrast_covariance(distances: &[f64], n: usize, scale: f64) -> Vec<f64> {
     let m = n - 1;
     let root_n = (n as f64).sqrt();
     let mut last_row = vec![0.0; n];
-    linalg::exp_scaled(&distances[m * n..], -scale, &mut last_row);
+    fill_centered_kernel_slice(&distances[m * n..], scale, &mut last_row);
     let projection = |row_sum: f64, last: f64| (row_sum / root_n + last) / (root_n + 1.0);
     let mut projected = vec![0.0; n];
     let mut covariance = vec![0.0; m * m];
     let fill_row = |i, (row, result): (&mut [f64], &mut f64)| {
         let start = i * n;
-        linalg::exp_scaled(&distances[start..start + m], -scale, row);
+        fill_centered_kernel_slice(&distances[start..start + m], scale, row);
         *result = projection(row.iter().sum::<f64>() + last_row[i], last_row[i]);
     };
     let parallel = !crate::threads::is_serial() && m >= 256;
@@ -243,10 +334,6 @@ pub(crate) struct Eigenpairs {
     pub(crate) vectors: Vec<f64>,
 }
 
-pub(crate) fn eigen_gap_tolerance(leading: f64, gap_floor: f64) -> f64 {
-    (1.6e-11 * leading.abs()).max(gap_floor)
-}
-
 pub(crate) struct PositiveBlocks {
     pub ends: Vec<usize>,
     pub tied: bool,
@@ -254,9 +341,11 @@ pub(crate) struct PositiveBlocks {
     pub more_positive: bool,
 }
 
-pub(crate) fn positive_blocks(values: &[f64], next: Option<f64>, gap_floor: f64) -> PositiveBlocks {
-    let leading = values[0];
-    if !leading.is_finite() || leading <= gap_floor {
+/// Partition leading eigenvalues under `spec/0.6.0/numerics.md#21-rank-and-eigenvalue-blocks`:
+/// - positive predicate: `lambda > max(64 * eps * m_op, 1e-12 * lmax)`
+/// - block-gap predicate: `lambda_k - lambda_{k+1} > max(64 * eps * m_op, 1e-11 * lmax)`
+pub(crate) fn positive_blocks(values: &[f64], next: Option<f64>, m_op: usize) -> PositiveBlocks {
+    if values.is_empty() {
         return PositiveBlocks {
             ends: Vec::new(),
             tied: false,
@@ -264,8 +353,17 @@ pub(crate) fn positive_blocks(values: &[f64], next: Option<f64>, gap_floor: f64)
             more_positive: false,
         };
     }
-    let threshold = (1e-12 * leading).max(0.0);
-    let tolerance = eigen_gap_tolerance(leading, gap_floor);
+    let leading = values[0];
+    let threshold = positive_eigen_threshold(leading, m_op);
+    if !leading.is_finite() || leading <= threshold {
+        return PositiveBlocks {
+            ends: Vec::new(),
+            tied: false,
+            cutoff_tied: false,
+            more_positive: false,
+        };
+    }
+    let tolerance = eigen_gap_tolerance(leading, m_op);
     let mut ends = Vec::new();
     let mut tied = false;
     let mut cutoff_tied = false;
@@ -275,7 +373,9 @@ pub(crate) fn positive_blocks(values: &[f64], next: Option<f64>, gap_floor: f64)
             ends.push(i + 1);
         } else {
             tied = true;
-            cutoff_tied = i + 1 == values.len();
+            if i + 1 == values.len() {
+                cutoff_tied = true;
+            }
         }
     }
     PositiveBlocks {
@@ -286,8 +386,11 @@ pub(crate) fn positive_blocks(values: &[f64], next: Option<f64>, gap_floor: f64)
     }
 }
 
-fn has_tied_values(values: &[f64], gap_floor: f64) -> bool {
-    let tolerance = eigen_gap_tolerance(values[0], gap_floor);
+fn has_tied_values(values: &[f64], m_op: usize) -> bool {
+    if values.len() < 2 {
+        return false;
+    }
+    let tolerance = eigen_gap_tolerance(values[0], m_op);
     values.windows(2).any(|pair| pair[0] - pair[1] <= tolerance)
 }
 
@@ -613,7 +716,7 @@ fn partial_eigenvectors(
     n: usize,
     q: usize,
     steps: usize,
-    gap_floor: f64,
+    m_op: usize,
 ) -> Result<Option<Eigenpairs>, CoreError> {
     const STARTS: usize = 2;
     let capacity = steps + STARTS;
@@ -697,7 +800,7 @@ fn partial_eigenvectors(
             retained,
             true,
         );
-        let tolerance = eigen_gap_tolerance(ritz.values[0], gap_floor) / 8.0;
+        let tolerance = eigen_gap_tolerance(ritz.values[0], m_op) / 8.0;
         let residuals_small = ritz.vectors.chunks_exact(steps).take(q + 1).all(|vector| {
             coupling
                 .chunks_exact(steps)
@@ -724,12 +827,22 @@ fn partial_eigenvectors(
                     .sqrt()
                     <= tolerance
             });
+            let ortho_tol = 64.0 * f64::EPSILON * (q as f64).max(1.0);
+            let orthonormal = certified
+                && (0..=q).all(|i| {
+                    (i..=q).all(|j| {
+                        let dot: f64 = basis
+                            .chunks_exact(retained)
+                            .map(|row| row[i] * row[j])
+                            .sum();
+                        let expected = if i == j { 1.0 } else { 0.0 };
+                        (dot - expected).abs() <= ortho_tol
+                    })
+                });
             return Ok(
-                (certified && !has_tied_values(&ritz.values[..=q], gap_floor)).then(|| {
-                    Eigenpairs {
-                        values: ritz.values[..=q].to_vec(),
-                        vectors: (0..q).flat_map(transpose).collect(),
-                    }
+                (orthonormal && !has_tied_values(&ritz.values[..=q], m_op)).then(|| Eigenpairs {
+                    values: ritz.values[..=q].to_vec(),
+                    vectors: (0..q).flat_map(transpose).collect(),
                 }),
             );
         }
@@ -757,8 +870,6 @@ mod tests {
 
     #[test]
     fn partial_solver_checks_interior_and_cutoff_ties() {
-        // n and q enter the partial-solver branch. Well-separated low
-        // eigenvalues make its q+1 residual certification deterministic.
         let n = 260;
         let q = 2;
         let steps = (2 * q + 16).max(64);
@@ -769,18 +880,17 @@ mod tests {
         for (i, &v) in [10.0, 9.0, 8.0].iter().enumerate() {
             matrix[i * n + i] = v;
         }
-        assert!(partial_eigenvectors(&matrix, n, q, steps, 1.6e-11)
+        assert!(partial_eigenvectors(&matrix, n, q, steps, n)
             .unwrap()
             .is_some());
         assert!(!symmetric_eigenpairs(&matrix, n, q).unwrap().tied);
 
-        // Ties within the retained prefix and across its cutoff both force
-        // dense fallback, which reports ambiguity to the host.
+        // Ties within the retained prefix and across its cutoff force dense fallback.
         for leading in [[10.0, 10.0, 8.0], [10.0, 9.0, 9.0]] {
             for (i, &v) in leading.iter().enumerate() {
                 matrix[i * n + i] = v;
             }
-            assert!(partial_eigenvectors(&matrix, n, q, steps, 1.6e-11)
+            assert!(partial_eigenvectors(&matrix, n, q, steps, n)
                 .unwrap()
                 .is_none());
             assert!(symmetric_eigenpairs(&matrix, n, q).unwrap().tied);
@@ -803,13 +913,9 @@ mod tests {
         let pairs = dense_eigenpairs(&mut a, n, n).unwrap();
         assert_eq!(pairs.values.len(), n);
         assert_eq!(pairs.vectors.len(), n * n);
-
-        // Descending eigenvalues
         for w in pairs.values.windows(2) {
             assert!(w[0] >= w[1] - 1e-14);
         }
-
-        // Orthonormality V^T V = I_n
         for i in 0..n {
             for j in 0..n {
                 let dot: f64 = (0..n)
@@ -819,8 +925,6 @@ mod tests {
                 assert!((dot - expected).abs() < 1e-12, "V'V[{i},{j}]={dot}");
             }
         }
-
-        // Reconstruction A = V diag(lambda) V^T
         for i in 0..n {
             for j in 0..n {
                 let rec: f64 = (0..n)

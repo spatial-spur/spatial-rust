@@ -1,21 +1,77 @@
-//! Geographic and Euclidean distances in the host's requested units.
+//! Geographic and Euclidean distances and 0.6.0 unit-diameter geometry.
 
-use crate::{checked_len, CoreError};
+use crate::contract::{DistanceUnits, RateUnits};
+use crate::threads::is_serial;
+use crate::{checked_len, CoreError, EARTH_RADIUS_M};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Metric {
     Euclidean,
-    /// Great-circle distance as fraction of 2 * pi * R (equivalently asin(...) / pi).
+    /// Great-circle arc distance in meters on a sphere of radius 6,371,008.8 m.
     /// Input columns are `(lat, lon)` in degrees.
+    GreatCircleLatLon,
+    /// Great-circle arc distance in meters on a sphere of radius 6,371,008.8 m.
+    /// Input columns are `(lon, lat)` in degrees.
+    GreatCircleLonLat,
+    /// Legacy 0.5.0 fractional Earth-circumference representation (`asin(...) / pi`),
+    /// retained strictly for untouched 0.5.0 host bridge compatibility.
+    #[deprecated(note = "0.5.0 bridge compatibility only; use GreatCircleLatLon")]
     GreatCircleFractionLatLon,
-    /// Same as `GreatCircleFractionLatLon`, with input columns `(lon, lat)` in degrees.
+    /// Legacy 0.5.0 fractional Earth-circumference representation (`asin(...) / pi`),
+    /// retained strictly for untouched 0.5.0 host bridge compatibility.
+    #[deprecated(note = "0.5.0 bridge compatibility only; use GreatCircleLonLat")]
     GreatCircleFractionLonLat,
     /// Great-circle distance in the units of `radius`. Input columns are `(lat, lon)` in degrees.
-    GreatCircle {
-        radius: f64,
-    },
+    GreatCircle { radius: f64 },
+}
+
+impl Metric {
+    pub fn is_geographic(self) -> bool {
+        !matches!(self, Self::Euclidean)
+    }
+
+    #[allow(deprecated)]
+    pub fn is_lon_first(self) -> bool {
+        matches!(self, Self::GreatCircleLonLat | Self::GreatCircleFractionLonLat)
+    }
+
+    pub fn distance_units(self) -> DistanceUnits {
+        #[allow(deprecated)]
+        match self {
+            Self::Euclidean => DistanceUnits::InputUnits,
+            Self::GreatCircleLatLon | Self::GreatCircleLonLat => DistanceUnits::Meters,
+            Self::GreatCircleFractionLatLon | Self::GreatCircleFractionLonLat => {
+                DistanceUnits::EarthCircumferences
+            }
+            Self::GreatCircle { radius } => {
+                if (radius - EARTH_RADIUS_M).abs() <= 1e-9 {
+                    DistanceUnits::Meters
+                } else {
+                    DistanceUnits::InputUnits
+                }
+            }
+        }
+    }
+
+    pub fn rate_units(self) -> RateUnits {
+        #[allow(deprecated)]
+        match self {
+            Self::Euclidean => RateUnits::InverseInputUnits,
+            Self::GreatCircleLatLon | Self::GreatCircleLonLat => RateUnits::InverseMeters,
+            Self::GreatCircleFractionLatLon | Self::GreatCircleFractionLonLat => {
+                RateUnits::InverseEarthCircumferences
+            }
+            Self::GreatCircle { radius } => {
+                if (radius - EARTH_RADIUS_M).abs() <= 1e-9 {
+                    RateUnits::InverseMeters
+                } else {
+                    RateUnits::InverseInputUnits
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +118,7 @@ impl GeographicPoint {
     }
 }
 
-fn positive_zero(value: f64) -> f64 {
+pub(crate) fn positive_zero(value: f64) -> f64 {
     if value == 0.0 {
         0.0
     } else {
@@ -72,17 +128,17 @@ fn positive_zero(value: f64) -> f64 {
 
 fn canonical_longitude(lon: f64) -> f64 {
     let lon = lon % 360.0;
-    positive_zero(if lon >= 180.0 {
+    positive_zero(if lon > 180.0 {
         lon - 360.0
-    } else if lon < -180.0 {
+    } else if lon <= -180.0 {
         lon + 360.0
     } else {
         lon
     })
 }
 
-/// The distinction between repeated observations at a location and separately
-/// declared regression sites belongs to the caller. This map is for geometry.
+/// Co-location group assignment computed strictly from canonical coordinate equality.
+#[derive(Clone, Debug)]
 pub(crate) struct Locations {
     pub ids: Vec<usize>,
     pub representatives: Vec<usize>,
@@ -90,14 +146,18 @@ pub(crate) struct Locations {
 
 impl Locations {
     pub fn pair_fraction(&self) -> f64 {
-        let mut counts = vec![0.0; self.representatives.len()];
-        let mut matching = 0.0;
+        let mut counts = vec![0usize; self.representatives.len()];
+        let mut matching = 0usize;
         for &g in &self.ids {
             matching += counts[g];
-            counts[g] += 1.0;
+            counts[g] += 1;
         }
-        let n = self.ids.len() as f64;
-        matching / (n * (n - 1.0) * 0.5)
+        let n = self.ids.len();
+        matching as f64 / ((n as f64) * ((n - 1) as f64) * 0.5)
+    }
+
+    pub fn distinct_count(&self) -> usize {
+        self.representatives.len()
     }
 }
 
@@ -124,6 +184,7 @@ impl<'a> Distances<'a> {
         if coordinates.iter().any(|v| !v.is_finite()) {
             return Err(CoreError::invalid_input("coordinates must be finite"));
         }
+        #[allow(deprecated)]
         let geographic = match metric {
             Metric::Euclidean => None,
             _ => {
@@ -132,17 +193,19 @@ impl<'a> Distances<'a> {
                         "geographic coordinates require two columns",
                     ));
                 }
-                let lat = usize::from(metric == Metric::GreatCircleFractionLonLat);
+                let lat_idx = usize::from(metric.is_lon_first());
                 Some(
                     coordinates
                         .chunks_exact(2)
-                        .map(|row| GeographicPoint::new(row[lat], row[1 - lat]))
+                        .map(|row| GeographicPoint::new(row[lat_idx], row[1 - lat_idx]))
                         .collect::<Result<_, _>>()?,
                 )
             }
         };
+        #[allow(deprecated)]
         let multiplier = match metric {
             Metric::Euclidean => 1.0,
+            Metric::GreatCircleLatLon | Metric::GreatCircleLonLat => 2.0 * EARTH_RADIUS_M,
             Metric::GreatCircleFractionLatLon | Metric::GreatCircleFractionLonLat => {
                 std::f64::consts::FRAC_1_PI
             }
@@ -162,9 +225,17 @@ impl<'a> Distances<'a> {
         })
     }
 
+    pub fn n(&self) -> usize {
+        self.coordinates.len() / self.width
+    }
+
+    pub fn metric(&self) -> Metric {
+        self.metric
+    }
+
     pub fn canonical_coordinates(&self) -> Option<Vec<f64>> {
         self.geographic.as_ref().map(|points| {
-            let lat_first = self.metric != Metric::GreatCircleFractionLonLat;
+            let lat_first = !self.metric.is_lon_first();
             points
                 .iter()
                 .flat_map(|p| {
@@ -179,7 +250,7 @@ impl<'a> Distances<'a> {
     }
 
     pub fn coordinate_order(&self) -> Vec<usize> {
-        let mut rows: Vec<_> = (0..self.coordinates.len() / self.width).collect();
+        let mut rows: Vec<_> = (0..self.n()).collect();
         rows.sort_by(|&i, &j| {
             if let Some(points) = &self.geographic {
                 return points[i]
@@ -198,7 +269,7 @@ impl<'a> Distances<'a> {
     }
 
     pub fn locations(&self) -> Locations {
-        let mut ids = Vec::with_capacity(self.coordinates.len() / self.width);
+        let mut ids = Vec::with_capacity(self.n());
         let mut representatives = Vec::new();
         let mut groups = HashMap::new();
         for (i, row) in self.coordinates.chunks_exact(self.width).enumerate() {
@@ -222,24 +293,10 @@ impl<'a> Distances<'a> {
         }
     }
 
-    pub fn rounding_resolution(&self, i: usize) -> f64 {
-        fn ulp(v: f64) -> f64 {
-            let a = v.abs();
-            let bits = a.to_bits();
-            let next = f64::from_bits(if a == f64::MAX { bits - 1 } else { bits + 1 });
-            (next - a).abs()
-        }
-        if let Some(points) = &self.geographic {
-            let p = points[i];
-            let lat_arc = ulp(p.lat).to_radians();
-            let lon_arc = ulp(p.lon).to_radians() * p.cos_lat;
-            return self.multiplier * 0.5 * lat_arc.hypot(lon_arc);
-        }
-        let row = &self.coordinates[i * self.width..(i + 1) * self.width];
-        row.iter().fold(0.0_f64, |norm, &v| norm.hypot(ulp(v)))
-    }
-
     pub(crate) fn pair(&self, i: usize, j: usize) -> f64 {
+        if i == j {
+            return 0.0;
+        }
         if let Some(points) = &self.geographic {
             self.multiplier * points[i].half_angle(points[j])
         } else {
@@ -261,13 +318,222 @@ impl<'a> Distances<'a> {
             }
         }
     }
+}
 
-    pub(crate) fn fill_tile(&self, i: usize, j: usize, nj: usize, scale: f64, tile: &mut [f64]) {
-        for (row, values) in tile.chunks_exact_mut(nj).enumerate() {
-            for (col, value) in values.iter_mut().enumerate() {
-                *value = self.pair(i + row, j + col) / scale;
+/// Unit-diameter normalized geometry (`d = D / Delta`) used across SCPC, SPUR, and half-life.
+/// Standalone NN/ISO transforms MUST NOT construct this type (no all-pairs diameter work).
+pub(crate) struct UnitDiameterGeometry<'a> {
+    distances: Distances<'a>,
+    locations: Locations,
+    n: usize,
+    pub diameter: f64,
+    pub d_min_norm: f64,
+    pub colocation_fraction: f64,
+    pair_cache: Option<Vec<f64>>,
+}
+
+const PAIR_CACHE_MAX_N: usize = 4096;
+
+impl<'a> UnitDiameterGeometry<'a> {
+    pub(crate) fn new(
+        coordinates: &'a [f64],
+        n: usize,
+        width: usize,
+        metric: Metric,
+        allow_pair_cache: bool,
+    ) -> Result<Self, CoreError> {
+        if n < 2 {
+            return Err(CoreError::invalid_input(
+                "at least two spatial sites or observations are required",
+            ));
+        }
+        let distances = Distances::new(coordinates, n, width, metric)?;
+        let locations = distances.locations();
+        if locations.distinct_count() < 2 {
+            return Err(CoreError::calibration("all sites are co-located").with_message(format!(
+                "All {n} sites share identical canonical coordinates (1 distinct location, co-located-pair fraction 1.0); spatial contrast requires positive diameter."
+            )));
+        }
+
+        let scan_row = |i: usize| -> Result<(f64, f64), CoreError> {
+            let mut max_d = 0.0_f64;
+            let mut min_pos_d = f64::INFINITY;
+            let loc_i = locations.ids[i];
+            for j in 0..i {
+                let d = distances.pair(i, j);
+                if !d.is_finite() || d < 0.0 {
+                    return Err(CoreError::numerical_accuracy(
+                        "pairwise distance exceeded floating-point range",
+                    ));
+                }
+                let loc_j = locations.ids[j];
+                if loc_i != loc_j && d == 0.0 {
+                    return Err(CoreError::numerical_accuracy(
+                        "distinct canonical coordinates collapsed to zero working distance",
+                    ));
+                }
+                if loc_i != loc_j {
+                    max_d = max_d.max(d);
+                    min_pos_d = min_pos_d.min(d);
+                }
+            }
+            Ok((max_d, min_pos_d))
+        };
+
+        let row_bounds: Vec<(f64, f64)> = if !is_serial() && n >= 64 {
+            (1..n)
+                .into_par_iter()
+                .map(scan_row)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            (1..n).map(scan_row).collect::<Result<Vec<_>, _>>()?
+        };
+
+        let (diameter, min_pos_phys) = row_bounds
+            .into_iter()
+            .fold((0.0_f64, f64::INFINITY), |acc, (mx, mn)| {
+                (acc.0.max(mx), acc.1.min(mn))
+            });
+
+        if !diameter.is_finite() || diameter <= 0.0 {
+            return Err(CoreError::numerical_accuracy(
+                "sample diameter is zero or non-finite",
+            ));
+        }
+        let d_min_norm = min_pos_phys / diameter;
+        if !d_min_norm.is_finite() || d_min_norm <= 0.0 {
+            return Err(CoreError::numerical_accuracy(
+                "minimum positive normalized distance collapsed to zero or non-finite after diameter scaling",
+            ));
+        }
+
+        let colocation_fraction = locations.pair_fraction();
+
+        let pair_cache = if allow_pair_cache && n <= PAIR_CACHE_MAX_N {
+            let mut cache = crate::zeroed(&[n * (n - 1) / 2], "normalized pair distances")?;
+            let build_row = |i: usize| -> Result<Vec<f64>, CoreError> {
+                let mut row = vec![0.0_f64; i];
+                let loc_i = locations.ids[i];
+                for j in 0..i {
+                    if loc_i != locations.ids[j] {
+                        let d_norm = distances.pair(i, j) / diameter;
+                        if !d_norm.is_finite() || d_norm <= 0.0 {
+                            return Err(CoreError::numerical_accuracy(
+                                "distinct canonical coordinates collapsed to zero normalized distance",
+                            ));
+                        }
+                        row[j] = d_norm;
+                    }
+                }
+                Ok(row)
+            };
+            let rows: Vec<Vec<f64>> = if !is_serial() && n >= 64 {
+                (1..n)
+                    .into_par_iter()
+                    .map(build_row)
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                (1..n).map(build_row).collect::<Result<Vec<_>, _>>()?
+            };
+            let mut offset = 0;
+            for (i, row) in rows.into_iter().enumerate() {
+                let len = i + 1;
+                cache[offset..offset + len].copy_from_slice(&row);
+                offset += len;
+            }
+            Some(cache)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            distances,
+            locations,
+            n,
+            diameter,
+            d_min_norm,
+            colocation_fraction,
+            pair_cache,
+        })
+    }
+
+    pub(crate) fn n(&self) -> usize {
+        self.n
+    }
+
+    pub(crate) fn metric(&self) -> Metric {
+        self.distances.metric()
+    }
+
+    pub(crate) fn locations(&self) -> &Locations {
+        &self.locations
+    }
+
+    pub(crate) fn pair_cache(&self) -> Option<&[f64]> {
+        self.pair_cache.as_deref()
+    }
+
+    pub(crate) fn distinct_locations(&self) -> usize {
+        self.locations.distinct_count()
+    }
+
+    pub(crate) fn rate_to_physical(&self, c_norm: f64) -> f64 {
+        c_norm / self.diameter
+    }
+
+    pub(crate) fn halflife_to_physical(&self, h_norm: f64) -> f64 {
+        h_norm * self.diameter
+    }
+
+    #[inline]
+    pub(crate) fn dist_norm(&self, i: usize, j: usize) -> f64 {
+        if i == j || self.locations.ids[i] == self.locations.ids[j] {
+            return 0.0;
+        }
+        if let Some(cache) = &self.pair_cache {
+            let (hi, lo) = if i > j { (i, j) } else { (j, i) };
+            return cache[hi * (hi - 1) / 2 + lo];
+        }
+        self.distances.pair(i, j) / self.diameter
+    }
+
+    pub(crate) fn fill_tile_norm(&self, i: usize, j: usize, ni: usize, nj: usize, tile: &mut [f64]) {
+        for r in 0..ni {
+            let row = &mut tile[r * nj..(r + 1) * nj];
+            let gi = i + r;
+            for (c, slot) in row.iter_mut().enumerate() {
+                *slot = self.dist_norm(gi, j + c);
             }
         }
+    }
+
+    pub(crate) fn dense_norm_matrix(&self) -> Result<Vec<f64>, CoreError> {
+        let mut mat = crate::zeroed(&[self.n, self.n], "normalized dense distance matrix")?;
+        for i in 0..self.n {
+            for j in 0..i {
+                let d = self.dist_norm(i, j);
+                mat[i * self.n + j] = d;
+                mat[j * self.n + i] = d;
+            }
+        }
+        Ok(mat)
+    }
+
+    pub(crate) fn dense_brownian(&self) -> Result<Vec<f64>, CoreError> {
+        let mut mat = crate::zeroed(&[self.n, self.n], "Brownian distance kernel")?;
+        let fill_row = |(i, row): (usize, &mut [f64])| {
+            for (j, val) in row.iter_mut().enumerate() {
+                *val = -0.5 * self.dist_norm(i, j);
+            }
+        };
+        if is_serial() || self.n < 64 {
+            mat.chunks_exact_mut(self.n).enumerate().for_each(fill_row);
+        } else {
+            mat.par_chunks_exact_mut(self.n)
+                .enumerate()
+                .for_each(fill_row);
+        }
+        Ok(mat)
     }
 }
 
@@ -296,7 +562,7 @@ pub fn distance_matrix(
     if n == 0 {
         return Ok(matrix);
     }
-    if crate::threads::is_serial() || n < 64 {
+    if is_serial() || n < 64 {
         for (i, row) in matrix.chunks_exact_mut(n).enumerate() {
             for (j, value) in row[..i].iter_mut().enumerate() {
                 *value = distances.pair(i, j);
@@ -322,15 +588,8 @@ pub fn distance_matrix(
     Ok(matrix)
 }
 
-pub(crate) fn distinct_location_count(distances: &[f64], n: usize) -> usize {
-    distances
-        .chunks_exact(n)
-        .enumerate()
-        .filter(|(i, row)| !row[..*i].contains(&0.0))
-        .count()
-}
-
 /// Extract strict lower triangle from a symmetric `n x n` matrix.
+#[cfg(test)]
 pub(crate) fn lower_triangle(distances: &[f64], n: usize) -> Vec<f64> {
     let pairs = n.saturating_mul(n.saturating_sub(1)) / 2;
     let mut out = Vec::with_capacity(pairs);
@@ -356,6 +615,36 @@ mod tests {
     }
 
     #[test]
+    fn geographic_meters_and_longitude_wrapping() {
+        // 1 degree along equator is ~111,195.08 m on R=6,371,008.8 m
+        let coords = [0.0, 180.0, 0.0, -179.0];
+        let d = distance_matrix(&coords, 2, 2, Metric::GreatCircleLatLon).unwrap();
+        let expected = EARTH_RADIUS_M * 1.0_f64.to_radians();
+        assert!((d[1] - expected).abs() < 1e-7);
+
+        // Canonical longitude wraps +180 and -180 to +180, poles map lon to 0
+        let canon = canonical_coordinates(&[-90.0, 123.0, 0.0, -180.0], 2, 2, Metric::GreatCircleLatLon).unwrap();
+        assert_eq!(canon, [-90.0, 0.0, 0.0, 180.0]);
+    }
+
+    #[test]
+    fn unit_diameter_rejects_distinct_coordinate_collapse() {
+        // Distinct Euclidean coordinates whose positive pair distance underflows relative to diameter.
+        let coords = [0.0, 1e-310, 1e200];
+        let err = UnitDiameterGeometry::new(&coords, 3, 1, Metric::Euclidean, true)
+            .err()
+            .expect("distinct collapsing coordinates must fail cleanly");
+        assert_eq!(err.kind(), crate::ErrorKind::NumericalAccuracy);
+
+        // Distinct geographic coordinates whose haversine arc collapses to 0.0 in float64.
+        let geo = [0.0, 0.0, 0.0, 1e-322, 1.0, 0.0];
+        let err_geo = UnitDiameterGeometry::new(&geo, 3, 2, Metric::GreatCircleLatLon, true)
+            .err()
+            .expect("distinct collapsing geographic coordinates must fail cleanly");
+        assert_eq!(err_geo.kind(), crate::ErrorKind::NumericalAccuracy);
+    }
+
+    #[test]
     fn geographic_nn_rounding_preserves_decimal_grid_ties_without_merging_distinct_sites() {
         let coords = [
             0.0,
@@ -371,7 +660,7 @@ mod tests {
             &coords,
             4,
             2,
-            Metric::GreatCircle { radius: 6_371_008.8 },
+            Metric::GreatCircleLatLon,
         )
         .unwrap();
         let index = crate::neighbors::NeighborIndex::new(distances).unwrap();
@@ -384,7 +673,7 @@ mod tests {
             &distinct,
             3,
             2,
-            Metric::GreatCircle { radius: 6_371_008.8 },
+            Metric::GreatCircleLatLon,
         )
         .unwrap();
         let index = crate::neighbors::NeighborIndex::new(distances).unwrap();

@@ -28,21 +28,29 @@ program _spatial_spur, rclass
                 exit 199
             }
         }
-        capture plugin call _spatial_spur_plugin, require_spec 0.5.0
+        capture plugin call _spatial_spur_plugin, require_spec 0.6.0
         if _rc {
-            di as error "The installed spatial_spur.plugin does not match specification 0.5.0"
+            di as error "The installed spatial_spur.plugin does not match specification 0.6.0"
             exit 199
         }
         quietly plugin call _spatial_spur_plugin, result_metadata
         return local backend "rust"
         return local provider "`native_provider'"
         return local specification "`native_methods'"
+        return local profile "`native_profile'"
+        return local rng_id "`native_rng'"
         exit
     }
 
     if "`operation'" == "invoke" {
         syntax , VARS(string) SAMPLE(varname) COMMAND(string)
         plugin call _spatial_spur_plugin `vars' if `sample', `command'
+        if "`native_cal_status'" != "" return local cal_status "`native_cal_status'"
+        if "`native_tune_status'" != "" return local tune_status "`native_tune_status'"
+        if "`native_dist_units'" != "" return local dist_units "`native_dist_units'"
+        if "`native_rate_units'" != "" return local rate_units "`native_rate_units'"
+        if "`native_hl_status'" != "" return local hl_status "`native_hl_status'"
+        if "`native_hl_bypass'" != "" return local hl_bypass "`native_hl_bypass'"
         exit
     }
 
@@ -91,33 +99,15 @@ program _spatial_spur, rclass
         exit
     }
 
-    if "`operation'" == "draws" {
-        syntax , Q(integer) NRep(integer) SEED(real) FILE(string)
-        if `q' < 1 | `nrep' < 1 | !inrange(`seed',0,2147483647) | `seed' != floor(`seed') {
-            di as error "Draw dimensions must be positive and seed() must be an integer in [0, 2147483647]"
-            exit 198
-        }
-        local seed_str = trim(string(`seed', "%15.0f"))
-        local rngstate `"`c(rngstate)'"'
-        capture erase `"`file'"'
-        tempname m_fd m_fmt m_draws
-        mata: `m_fd' = -1
-        capture noisily {
-            quietly set seed `seed_str'
-            mata: `m_draws' = rnormal(`q', `nrep', 0, 1); `m_fmt' = bufio(); bufbyteorder(`m_fmt', 2); `m_fd' = fopen(st_local("file"), "w"); fbufput(`m_fmt', `m_fd', "%8z", rowshape(`m_draws', 1)); fclose(`m_fd'); `m_fd' = -1; `m_draws' = .
-        }
-        local rc = _rc
-        capture mata: if (`m_fd' >= 0) fclose(`m_fd')
-        capture mata: mata drop `m_fd' `m_fmt' `m_draws'
-        quietly set rngstate `rngstate'
-        if `rc' exit `rc'
-        exit
-    }
-
     if "`operation'" == "advisory" {
-        syntax , Q(integer) NRep(integer) [LEVEL(real -1) ALLdir(integer 0) POWer(real -1) TESTname(string)]
-        if `q' >= 40 | `alldir' == 1 {
-            local scope = cond(`alldir' == 1, " uses all positive directions and", "")
+        syntax , Q(integer) NRep(integer) [LEVEL(real -1) ALLdir(integer 0) POWer(real -1) TESTname(string) FLAGS(integer 0)]
+        local flag_large = mod(floor(`flags' / 4), 2)
+        local flag_alldir = mod(floor(`flags' / 8), 2)
+        local flag_lowpow = mod(floor(`flags' / 16), 2)
+        local flag_uninf = mod(floor(`flags' / 64), 2)
+        local flag_ep = mod(floor(`flags' / 128), 2)
+        if `q' >= 40 | `alldir' == 1 | `flag_large' == 1 | `flag_alldir' == 1 {
+            local scope = cond(`alldir' == 1 | `flag_alldir' == 1, " uses all positive directions and", "")
             di as text "Note: q=`q'`scope' retains higher spatial frequencies. Results can be sensitive to local noise."
         }
         if `level' < 0 {
@@ -129,9 +119,9 @@ program _spatial_spur, rclass
             }
             if "`unatt'" != "" {
                 local minp = trim(string(1 / (`nrep' + 1), "%8.4g"))
-                di as text "Note: With nrep=`nrep', minimum p-value is `minp'. Rejection is unattainable at`unatt'."
+                di as text "Note: With nrep=`nrep', minimum p-value is `minp'. Rejection is unattainable at `unatt'."
             }
-            if `power' >= 0 & `power' < 0.45 {
+            if (`flag_lowpow' == 1 | (`power' >= 0 & `power' < 0.45)) & `power' < . {
                 local pct = trim(string(100 * `power', "%5.1f"))
                 di as text "Note: `testname' did not reach the 50% tuning target (best estimated power `pct'%)."
             }
@@ -144,6 +134,12 @@ program _spatial_spur, rclass
                 local minp = trim(string(1 / (`nrep' + 1), "%8.4g"))
                 di as text "Note: With nrep=`nrep', minimum p-value is `minp'. The `level'% confidence set covers [0, infinity]."
             }
+            if `flag_ep' == 1 {
+                di as text "Note: Numeric bracket reaches an extreme boundary where the exact endpoint null was rejected."
+            }
+        }
+        if `flag_uninf' == 1 {
+            di as text "Note: Model covariance is numerically indistinguishable under this profile; results reflect conservative full-domain behavior."
         }
         exit
     }

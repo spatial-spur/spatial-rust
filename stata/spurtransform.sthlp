@@ -63,10 +63,14 @@
 {cmd:spurtransform} stores the following in {cmd:r()}:
 
 {synoptset 22 tabbed}{...}
+{p2col 5 22 26 2: Scalars}{p_end}
+{synopt:{cmd:r(whitening_rank)}}numerical rank for {cmd:lbmgls} transformation{p_end}
+{synopt:{cmd:r(isolated_count)}}count of isolated observations under {cmd:iso}{p_end}
+
 {p2col 5 22 26 2: Macros}{p_end}
 {synopt:{cmd:r(outputs)}}list of created output variable names{p_end}
 {synopt:{cmd:r(transformation)}}transformation applied ({cmd:lbmgls}, {cmd:nn}, {cmd:iso}, or {cmd:cluster}){p_end}
-{synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(provider)}}Rust runtime metadata{p_end}
+{synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(profile_id)}, {cmd:r(rng_id)}, {cmd:r(provider)}}Rust runtime and 0.6.0 metadata{p_end}
 {p2colreset}{...}
 
 

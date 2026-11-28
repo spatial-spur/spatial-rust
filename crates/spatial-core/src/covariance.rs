@@ -1,7 +1,23 @@
+use crate::threads::is_serial;
 use crate::{checked_len, linalg, CoreError};
 use rayon::prelude::*;
 
 const TILE: usize = 256;
+
+/// Stable evaluation of `phi(x) = -expm1(-x) / x` with `phi(0) = 1`.
+#[inline]
+pub(crate) fn phi_neg_exp(x: f64) -> f64 {
+    if x == 0.0 {
+        1.0
+    } else if x.abs() < 1e-8 {
+        1.0 - 0.5 * x + (x * x) * (1.0 / 6.0)
+    } else if x > 745.0 {
+        // (-x).exp_m1() saturates cleanly at -1.0 without overflow or NaN.
+        x.recip()
+    } else {
+        -(-x).exp_m1() / x
+    }
+}
 
 /// The exponential family at infinite decay. Combine rows at identical
 /// coordinates before forming the Gram matrix, including different declared sites.
@@ -29,13 +45,16 @@ pub(crate) fn independence_limit(
     Ok(grid)
 }
 
-/// The supported centered covariance families. Infinite decay is handled by
-/// independence_limit so equivalent sites contribute once via their row sums.
+/// The supported covariance kernel families on normalized distances `d in [0, 1]`.
+/// Infinite decay `K(infinity)` is handled algebraically via `independence_limit`.
 #[derive(Clone, Copy)]
 pub(crate) enum Kernel {
     Exponential(f64),
-    CenteredExponential(f64),
-    HalfLife(f64),
+    /// Stable constant-annihilating representative `-0.5 * d * phi(c * d)` (= expm1(-c*d)/(2*c)).
+    /// Valid ONLY for contrasts R with `R' 1 = 0`.
+    ProjectedSmallDecay(f64),
+    /// Stable half-life kernel `-0.5 * d * phi(ln(2) * d / h)` for finite positive `h`.
+    HalfLifeDirect(f64),
     Brownian,
 }
 
@@ -43,19 +62,29 @@ impl Kernel {
     fn fill(self, distance: &[f64], out: &mut [f64]) {
         match self {
             Self::Exponential(rate) => linalg::exp_scaled(distance, -rate, out),
-            Self::CenteredExponential(rate) => {
+            Self::ProjectedSmallDecay(rate) => {
                 for (value, &d) in out.iter_mut().zip(distance) {
-                    *value = (-rate * d).exp_m1();
+                    *value = -0.5 * d * phi_neg_exp(rate * d);
                 }
             }
-            Self::HalfLife(half_life) => {
-                let rate = std::f64::consts::LN_2 / half_life;
+            Self::HalfLifeDirect(half_life) => {
+                // Target: -0.5 * d * phi(ln(2) * d / h) = (h / (2 ln 2)) * expm1(-ln(2) * d / h).
+                // For very small h (large x = ln(2)*d/h > 700 on d > 0), expm1 saturates at -1.0,
+                // giving exact limit -0.5 * h / ln(2) without dividing d by overflowed ratio.
+                let ln2 = std::f64::consts::LN_2;
+                let asymp_scale = 0.5 * half_life / ln2;
                 for (value, &d) in out.iter_mut().zip(distance) {
-                    *value = if rate.is_infinite() {
-                        (-std::f64::consts::LN_2 * (d / half_life)).exp()
+                    if d == 0.0 {
+                        *value = 0.0;
                     } else {
-                        0.5 * (-rate * d).exp_m1() / rate
-                    };
+                        let ratio = d / half_life;
+                        let x = ln2 * ratio;
+                        *value = if !x.is_finite() || x > 700.0 {
+                            -asymp_scale
+                        } else {
+                            -0.5 * d * phi_neg_exp(x)
+                        };
+                    }
                 }
             }
             Self::Brownian => {
@@ -67,7 +96,7 @@ impl Kernel {
     }
 }
 
-/// Project a symmetric covariance kernel for several bases and decay scales.
+/// Project a symmetric exponential covariance kernel across multiple bases and decay scales.
 pub(crate) fn project(
     n: usize,
     bases: &[&[f64]],
@@ -91,6 +120,8 @@ pub(crate) fn project(
     project_kernels(n, bases, widths, &kernels, fill_tile)
 }
 
+/// Tile pairwise distances strictly ONCE per tile across all kernels and bases, preserving
+/// deterministic tile-ordered summation independent of worker thread count.
 pub(crate) fn project_kernels(
     n: usize,
     bases: &[&[f64]],
@@ -123,7 +154,7 @@ pub(crate) fn project_kernels(
     }
     let size = checked_len(&[kernels.len(), scale_width])?;
     let blocks = n.div_ceil(TILE);
-    let mut tiles = Vec::new();
+    let mut tiles = Vec::with_capacity(blocks * (blocks + 1) / 2);
     for i in 0..blocks {
         for j in i..blocks {
             tiles.push((i * TILE, j * TILE));
@@ -137,35 +168,39 @@ pub(crate) fn project_kernels(
         scale_width,
         fill_tile: &fill_tile,
     };
+
     let mut result = crate::zeroed(&[size], "projected covariance grid")?;
-    // Keep shard boundaries independent of the execution budget so summation
-    // does not change with the number of workers.
-    if tiles.len() > 8 && size <= 2_000_000 {
-        let stride = tiles.len().div_ceil(8);
-        let eval = |chunk: &[(usize, usize)]| {
-            let mut shard = vec![0.0; size];
-            grid.evaluate(chunk, kernels, &mut shard);
-            shard
-        };
-        let shards: Vec<_> = if crate::threads::is_serial() {
-            tiles.chunks(stride).map(eval).collect()
+    // Partition into fixed deterministic tile shards (always outer-loop over tiles so each
+    // tile's distances are computed once) with identical reduction order in serial and parallel.
+    let max_shards = (32 * 1024 * 1024 / (size * size_of::<f64>()).max(1)).clamp(1, 8);
+    if tiles.len() <= 1 || max_shards == 1 {
+        grid.evaluate(&tiles, kernels, &mut result);
+    } else {
+        let stride = tiles.len().div_ceil(max_shards);
+        let shards: Vec<Vec<f64>> = if is_serial() {
+            tiles
+                .chunks(stride)
+                .map(|chunk| {
+                    let mut shard = vec![0.0_f64; size];
+                    grid.evaluate(chunk, kernels, &mut shard);
+                    shard
+                })
+                .collect()
         } else {
-            tiles.par_chunks(stride).map(eval).collect()
+            tiles
+                .par_chunks(stride)
+                .map(|chunk| {
+                    let mut shard = vec![0.0_f64; size];
+                    grid.evaluate(chunk, kernels, &mut shard);
+                    shard
+                })
+                .collect()
         };
         for shard in shards {
             for (total, value) in result.iter_mut().zip(shard) {
                 *total += value;
             }
         }
-    } else if crate::threads::is_serial() {
-        grid.evaluate(&tiles, kernels, &mut result);
-    } else {
-        result
-            .par_chunks_mut(scale_width)
-            .zip(kernels.par_iter())
-            .for_each(|(out, kernel)| {
-                grid.evaluate(&tiles, std::slice::from_ref(kernel), out);
-            });
     }
 
     Ok(widths

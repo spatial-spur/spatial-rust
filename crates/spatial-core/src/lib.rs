@@ -4,35 +4,52 @@
 
 pub mod basis;
 pub mod calibration;
+pub mod contract;
 mod covariance;
 pub mod distance;
 pub mod linalg;
+pub mod mesh;
 mod neighbors;
 pub mod nystrom;
 pub mod preparation;
 mod quadrature;
+pub mod rng;
 mod scpc_op;
 pub mod spur_op;
-mod student_t;
 pub mod threads;
 
+pub use contract::{
+    AdvisoryFlags, BasisKind, BasisMetadata, BypassReason, CalibrationStatus, DecayMeshSummary,
+    DistanceUnits, DrawProvenance, HalfLifeStatus, RateUnits, TuningStatus,
+};
 pub use distance::Metric;
 pub use preparation::{
     run_fitted_scpc, run_model_scpc, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
 };
+pub use rng::{DrawSource, RngStream, RNG_ID};
 pub use scpc_op::{Residualize, ScpcOutput};
+pub use spur_op::halflife::{
+    run_spur_halflife_point, run_spur_halflife_point_in_units, run_spur_halflife_v06,
+    HalfLifeBracket, HalfLifeComponent, HalfLifeDraws, HalfLifeEndpointState, HalfLifeTraceEntry,
+    HalfLifeTraceStage, PreparedHalfLife, SpurHalfLifePointOutput, SpurHalfLifePointRequest,
+    SpurHalfLifeV06Request,
+};
+pub use spur_op::transform::{run_spur_transform_detailed, SpurTransformOutput};
 pub use spur_op::{
-    run_spur_halflife, run_spur_i0, run_spur_i0_resid, run_spur_i1, run_spur_i1_resid,
-    run_spur_pipeline, run_spur_transform, SpurHalfLifeOutput, SpurHalfLifeRequest, SpurI0Output,
-    SpurI1Output, SpurPipelineOutput, SpurPipelineRequest, SpurTestRequest, SpurTransformKind,
-    SpurTransformRequest,
+    run_spur_halflife, run_spur_i0, run_spur_i0_resid, run_spur_i0_resid_v06, run_spur_i0_v06,
+    run_spur_i1, run_spur_i1_resid, run_spur_i1_resid_v06, run_spur_i1_v06, run_spur_pipeline,
+    run_spur_pipeline_v06, run_spur_transform, SpurDraws, SpurHalfLifeOutput, SpurHalfLifeRequest,
+    SpurI0Output, SpurI1Output, SpurPipelineOutput, SpurPipelineRequest, SpurPipelineV06Request,
+    SpurTestRequest, SpurTransformKind, SpurTransformRequest, SpurV06Request,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SPEC_VERSION: &str = "0.5.0";
+pub const SPEC_VERSION: &str = "0.6.0";
+pub const PROFILE_ID: &str = "spatial-spur-finite-mesh-0.6.0";
 pub const SCPC_API_VERSION: usize = 8;
 pub const SPUR_API_VERSION: usize = 6;
-pub const EARTH_CIRCUMFERENCE_M: f64 = 2.0 * std::f64::consts::PI * 6_371_008.8;
+pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
+pub const EARTH_CIRCUMFERENCE_M: f64 = 2.0 * std::f64::consts::PI * EARTH_RADIUS_M;
 
 /// Returns the active linear algebra provider compiled into `spatial-core`.
 pub const fn linalg_provider() -> &'static str {
@@ -57,6 +74,8 @@ pub enum ErrorKind {
     TiedEigenspace,
     CalibrationFailed,
     DegenerateVariance,
+    ResourceLimit,
+    NumericalAccuracy,
     InternalFailure,
 }
 
@@ -93,6 +112,14 @@ impl CoreError {
 
     pub const fn degenerate(message: &'static str) -> Self {
         Self::new(ErrorKind::DegenerateVariance, message)
+    }
+
+    pub const fn resource_limit(message: &'static str) -> Self {
+        Self::new(ErrorKind::ResourceLimit, message)
+    }
+
+    pub const fn numerical_accuracy(message: &'static str) -> Self {
+        Self::new(ErrorKind::NumericalAccuracy, message)
     }
 
     pub const fn internal(message: &'static str) -> Self {
@@ -133,7 +160,7 @@ pub(crate) fn zeroed(dimensions: &[usize], name: &str) -> Result<Vec<f64>, CoreE
     let count = checked_len(dimensions)?;
     let mut output = Vec::new();
     output.try_reserve_exact(count).map_err(|_| {
-        CoreError::invalid_input("matrix allocation failed")
+        CoreError::resource_limit("matrix allocation failed")
             .with_message(format!("Unable to allocate {name} ({count} doubles)."))
     })?;
     output.resize(count, 0.0);

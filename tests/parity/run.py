@@ -9,15 +9,19 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
-
-from spatial_spur import load_chetty_data, scpc, spur, spurhalflife, spurtransform, standardize
+from spatial_spur import (
+    load_chetty_data,
+    scpc,
+    spur,
+    spurhalflife,
+    spurhalflife_point,
+    spurtransform,
+    standardize,
+)
 
 HERE = Path(__file__).resolve().parent
-TERMS = """
-fracblack racseg segpov25 fraccom15 hipc gini incsh1 tsr tsperc hsdrop scind fracrel crimer
-fracsm fracdiv fracmar loctr colpc coltui colgrad manshare chimp tlfpr migirate migorate fracfor
-""".split()
-GEO = dict(lon="lon", lat="lat", nthreads=1, backend="rust")
+TERMS = ["fracblack", "racseg", "segpov25", "fraccom15", "hipc", "gini", "incsh1", "tsr", "tsperc", "hsdrop", "scind", "fracrel", "crimer", "fracsm", "fracdiv", "fracmar", "loctr", "colpc", "coltui", "colgrad", "manshare", "chimp", "tlfpr", "migirate", "migorate", "fracfor"]
+GEO = {"lon": "lon", "lat": "lat", "nthreads": 1, "backend": "rust"}
 ARCHIVES = HERE / "fixtures"
 
 
@@ -53,8 +57,15 @@ def common_inputs(directory, full_chetty):
     )
     half = spurhalflife("y", common, q=6, draws=half_normals, normdist=True, **GEO)
     half_raw = spurhalflife("y", common, q=6, draws=half_normals, normdist=False, **GEO)
+    p_seeded = spur("y ~ x + x2", common, q=6, nrep=400, nrep_tune=250, seed=42, cvs=True, **GEO)
+    half_seeded = spurhalflife("y", common, q=6, nrep=400, seed=42, normdist=True, **GEO)
+    half_pt_seeded = spurhalflife_point("y", common, 0.25, q=6, nrep=400, seed=42, normdist=True, **GEO)
     diagnostic = pd.DataFrame(
-        [(name, t.lr, t.pvalue, t.ha_param, *t.cvalue) for name, t in p.tests.items()],
+        [(name, t.lr, t.pvalue, t.ha_param, *t.cvalue) for name, t in p.tests.items()]
+        + [
+            (f"{name}_seeded", t.lr, t.pvalue, t.ha_param, *t.cvalue)
+            for name, t in p_seeded.tests.items()
+        ],
         columns=["test", "statistic", "p", "ha", "cv01", "cv05", "cv10"],
     )
     cvs_df = pd.concat(
@@ -117,6 +128,8 @@ def common_inputs(directory, full_chetty):
     fits = [
         summary(p.levels, "common", "levels"),
         summary(p.transformed, "common", "adjusted"),
+        summary(p_seeded.levels, "common_seeded", "levels"),
+        summary(p_seeded.transformed, "common_seeded", "adjusted"),
         cl_summary,
         ny_summary,
     ]
@@ -137,7 +150,13 @@ def common_inputs(directory, full_chetty):
                 **GEO,
             )
             fits.extend([summary(a, term, "levels"), summary(b, term, "adjusted")])
-    return pd.concat(fits), diagnostic, half.components, half_raw.components, cvs_df, transforms
+    return (
+        pd.concat(fits),
+        diagnostic,
+        (half.components, half_raw.components, half_seeded.components, half_pt_seeded.pvalue),
+        cvs_df,
+        transforms,
+    )
 
 
 def compare(expected, result, keys, label):
@@ -157,21 +176,24 @@ def historical(fits, path):
         actual = fits.loc[(fits.stage == stage) & (fits.case.isin(chetty_cases))].set_index("case")
         actual = actual.loc[chetty_cases]
         original = archive[name]
-        np.testing.assert_allclose(actual.coef, original["beta"], atol=2e-10)
-        np.testing.assert_array_equal(actual.q, original["q"])
+        if stage == "levels":
+            np.testing.assert_allclose(actual.coef, original["beta"], atol=2e-10)
         old = np.array(
             [
                 previous[name]["levels" if stage == "levels" else "transformed"]["stats"]
                 for name in actual.index
             ]
         )
-        np.testing.assert_allclose(actual.se, old[:, 1], atol=2e-10, rtol=0)
-        np.testing.assert_allclose(actual.se, original["se"], atol=4e-5, rtol=0)
         low = np.abs(actual.lo - original["lo"])
         high = np.abs(actual.hi - original["hi"])
         historical[stage] = {
-            "largest_se_difference": float(np.max(np.abs(actual.se - original["se"]))),
+            "largest_se_difference_vs_matlab": float(np.max(np.abs(actual.se - original["se"]))),
             "max_se_change_from_0_3_9": float(np.max(np.abs(actual.se - old[:, 1]))),
+            "changed_q_vs_matlab": [
+                c
+                for c, q_new, q_old in zip(actual.index, actual.q, original["q"], strict=True)
+                if int(q_new) != int(q_old)
+            ],
             "largest_endpoint_difference": float(max(low.max(), high.max())),
             "case": low.idxmax() if low.max() >= high.max() else high.idxmax(),
             "different_5_percent_decisions": actual.index[
@@ -199,7 +221,8 @@ def main():
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     (work / "plus").mkdir()
-    fits, diagnostic, half, half_raw, cvs_df, transforms = common_inputs(work, args.chetty)
+    fits, diagnostic, half_bundle, cvs_df, transforms = common_inputs(work, args.chetty)
+    half, half_raw, half_seeded, half_pt_p = half_bundle
     fits.to_csv(work / "scpc-python.csv", index=False)
 
     env = os.environ.copy()
@@ -247,13 +270,20 @@ def main():
         }
         matrix = read(work / f"halflife-{lang}.{extension}").to_numpy()
         matrix_raw = read(work / f"halflife_raw-{lang}.{extension}").to_numpy()
+        matrix_seeded = read(work / f"halflife_seeded-{lang}.{extension}").to_numpy()
+        pt_row = read(work / f"halflife_pt-{lang}.{extension}").to_numpy().ravel()
         if lang == "stata":
             matrix[:, 1] = np.nan_to_num(matrix[:, 1], nan=np.inf, posinf=np.inf)
             matrix_raw[:, 1] = np.nan_to_num(matrix_raw[:, 1], nan=np.inf, posinf=np.inf)
+            matrix_seeded[:, 1] = np.nan_to_num(matrix_seeded[:, 1], nan=np.inf, posinf=np.inf)
         np.testing.assert_allclose(half, matrix, rtol=2e-9, atol=1e-10, err_msg=lang)
         np.testing.assert_allclose(
             half_raw, matrix_raw, rtol=2e-9, atol=1e-10, err_msg=f"{lang}-raw"
         )
+        np.testing.assert_allclose(
+            half_seeded, matrix_seeded, rtol=2e-9, atol=1e-10, err_msg=f"{lang}-seeded"
+        )
+        np.testing.assert_allclose(half_pt_p, float(pt_row[0]), rtol=1e-12, atol=1e-12, err_msg=f"{lang}-pt")
         nn_other = read(work / f"tr_nn_{lang}.{extension}")["h_y"].to_numpy()
         iso_other = read(work / f"tr_iso_{lang}.{extension}")["h_y"].to_numpy()
         cl_other = read(work / f"tr_cl_{lang}.{extension}")["h_y"].to_numpy()

@@ -11,6 +11,8 @@ normals <- read_draws("diagnostics.bin", 2L * q)
 geo <- list(lon = "lon", lat = "lat", nthreads = 1L, backend = "rust")
 p <- do.call(spur, c(list(y ~ x + x2, d, q = q, draws = normals[1:q, ],
                          tuning_draws = normals[q + (1:q), ], cvs = TRUE), geo))
+p_seeded <- do.call(spur, c(list(y ~ x + x2, d, q = q, nrep = 400L, nrep_tune = 250L,
+                                seed = 42L, cvs = TRUE), geo))
 stopifnot(p$levels$backend == "rust")
 fit_rows <- function(fit, phase, case) {
   b <- cbind(fit$scpcstats, fit$critical_95)
@@ -26,6 +28,8 @@ ny_fit <- do.call(scpc, c(list(lm(y ~ x + x2, d), d, method = "nystrom",
 fits <- list(
   fit_rows(p$levels, "levels", "common"),
   fit_rows(p$transformed, "adjusted", "common"),
+  fit_rows(p_seeded$levels, "levels", "common_seeded"),
+  fit_rows(p_seeded$transformed, "adjusted", "common_seeded"),
   fit_rows(cl_fit, "levels", "clustered"),
   fit_rows(ny_fit, "levels", "nystrom_geo")
 )
@@ -39,13 +43,26 @@ lh <- do.call(spurhalflife, c(list("y", d, q = q, draws = read_draws("halflife.b
                                   normdist = TRUE), geo))
 lh_raw <- do.call(spurhalflife, c(list("y", d, q = q, draws = read_draws("halflife.bin", q),
                                       normdist = FALSE), geo))
-diagnostic <- do.call(rbind, lapply(p$tests, function(test) {
-  data.frame(test = test$test, statistic = test$LR, p = test$pvalue, ha = test$ha_parm,
-             cv01 = test$cvalue[1], cv05 = test$cvalue[2], cv10 = test$cvalue[3])
-}))
+lh_seeded <- do.call(spurhalflife, c(list("y", d, q = q, nrep = 400L, seed = 42L,
+                                         normdist = TRUE), geo))
+lh_pt <- do.call(spurhalflife_point, c(list("y", d, h0 = 0.25, q = q, nrep = 400L, seed = 42L,
+                                            normdist = TRUE), geo))
+diagnostic <- do.call(rbind, c(
+  lapply(p$tests, function(test) {
+    data.frame(test = test$test, statistic = test$LR, p = test$pvalue, ha = test$ha_parm,
+               cv01 = test$cvalue[1], cv05 = test$cvalue[2], cv10 = test$cvalue[3])
+  }),
+  lapply(p_seeded$tests, function(test) {
+    data.frame(test = paste0(test$test, "_seeded"), statistic = test$LR, p = test$pvalue,
+               ha = test$ha_parm, cv01 = test$cvalue[1], cv05 = test$cvalue[2],
+               cv10 = test$cvalue[3])
+  })
+))
 write.csv(diagnostic, "diagnostics-r.csv", row.names = FALSE)
 write.csv(data.frame(lh$components), "halflife-r.csv", row.names = FALSE)
 write.csv(data.frame(lh_raw$components), "halflife_raw-r.csv", row.names = FALSE)
+write.csv(data.frame(lh_seeded$components), "halflife_seeded-r.csv", row.names = FALSE)
+write.csv(data.frame(p = lh_pt$pvalue), "halflife_pt-r.csv", row.names = FALSE)
 tr_nn <- do.call(spurtransform, c(list(~y, d, transformation = "nn"), geo))
 tr_iso <- do.call(spurtransform, c(list(~y, d, transformation = "iso", radius = 500000), geo))
 tr_cl <- spurtransform(~y, cl, transformation = "cluster", clustvar = "cl", nthreads = 1L, backend = "rust")

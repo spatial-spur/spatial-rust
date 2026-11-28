@@ -7,6 +7,7 @@ program scpc, eclass sortpreserve
     if "`capabilities'" != "" {
         _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads')
         di as text "specification: " as result "`r(specification)'" ///
+            as text "  profile: " as result "`r(profile)'" ///
             as text "  backend: " as result "`r(backend)'" ///
             as text "  provider: " as result "`r(provider)'"
         exit
@@ -19,6 +20,10 @@ program scpc, eclass sortpreserve
     }
     if "`e(wtype)'" != "" {
         di as error "SCPC requires an unweighted fit"
+        exit 198
+    }
+    if `"`e(offset)'"' != "" | `"`e(offset1)'"' != "" {
+        di as error "SCPC does not support regression offsets"
         exit 198
     }
     if "`estimator'" == "ivregress" {
@@ -62,8 +67,8 @@ program scpc, eclass sortpreserve
         di as error "Use method(auto), method(exact), or method(nystrom) and a positive k()"
         exit 198
     }
-    if !(`avc' > 0.001 & `avc' < 0.99) {
-        di as error "avc() must be strictly between 0.001 and 0.99"
+    if !(`avc' > 0 & `avc' < 1) {
+        di as error "avc() must be strictly between 0 and 1"
         exit 198
     }
     if !(`tolerance' > 0 & `tolerance' < .) | `landmarks' < 2 | `samples' < 1 {
@@ -78,6 +83,8 @@ program scpc, eclass sortpreserve
     _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads')
     local provider "`r(provider)'"
     local specification "`r(specification)'"
+    local profile_id "`r(profile)'"
+    local rng_id "`r(rng_id)'"
     tempvar esample residual
     quietly gen byte `esample' = e(sample)
     _spatial_spur coords, sample(`esample') `latlong' minobs(5)
@@ -219,7 +226,7 @@ program scpc, eclass sortpreserve
     tempname table cuts crit meta w site_rows
     matrix `table' = J(`report',6,.)
     matrix `crit' = J(`report',1,.)
-    matrix `meta' = J(1,8,.)
+    matrix `meta' = J(1,13,.)
     local cuts_arg _
     if `cv' {
         matrix `cuts' = J(`report',4,.)
@@ -230,6 +237,9 @@ program scpc, eclass sortpreserve
     if "`weights'" != "" local weights_path `"`weights_data'"'
     _spatial_spur invoke, vars("`coords' `residual' `groups' `regressors' `excluded'") sample(`esample') ///
         command(`"fitted_scpc `d' `p' `report' `has_cons' `endog_count' `nz' `cl' `ll' `avc_arg' `un' `cv' "`nthreads'" `method' `seed_arg' `landmarks' `samples' `tolerance_arg' `subset' `table' `cuts_arg' `crit' `meta' "`weights_path'" `y_scale_arg'"')
+    local native_cal_status "`r(cal_status)'"
+    local native_dist_units "`r(dist_units)'"
+    local native_rate_units "`r(rate_units)'"
 
     local labels
     forvalues j = 1/`report' {
@@ -310,12 +320,17 @@ program scpc, eclass sortpreserve
     ereturn matrix critical_95 = `crit'
     ereturn scalar c0 = `meta'[1,1]
     ereturn scalar cmax = `meta'[1,2]
+    ereturn scalar c_end = `meta'[1,2]
     ereturn scalar cv = `meta'[1,3]
     ereturn scalar q = `meta'[1,4]
     ereturn scalar tied = `meta'[1,5]
     ereturn scalar n_obs = `meta'[1,6]
     ereturn scalar n_sites = `meta'[1,7]
     ereturn scalar distance_scale = `meta'[1,8]
+    ereturn scalar diameter = `meta'[1,9]
+    ereturn scalar colocation_fraction = `meta'[1,10]
+    ereturn scalar d_min_norm = `meta'[1,11]
+    ereturn scalar advisory_flags = `meta'[1,13]
     ereturn scalar avc = `avc'
     ereturn scalar cv_tolerance = `tolerance'
     ereturn scalar nthreads_requested = `nthreads'
@@ -324,12 +339,17 @@ program scpc, eclass sortpreserve
         ereturn scalar landmarks = min(`landmarks', `n_sites')
         ereturn scalar landmark_samples = `samples'
     }
-    local units = cond(`ll', "fraction of Earth circumference", "coordinate units")
+    local units = cond(`ll', "meters", "coordinate units")
     ereturn local inference "`inference'"
     ereturn local method "`method'"
     ereturn local backend "rust"
     ereturn local specification "`specification'"
+    ereturn local profile_id "`profile_id'"
+    ereturn local rng_id "`rng_id'"
     ereturn local provider "`provider'"
+    ereturn local calibration_status "`native_cal_status'"
+    ereturn local distance_units "`native_dist_units'"
+    ereturn local rate_units "`native_rate_units'"
     ereturn local spatial_cluster "`cluster'"
     ereturn local coordinate_units "`units'"
 end

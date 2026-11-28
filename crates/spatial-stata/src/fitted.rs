@@ -10,7 +10,9 @@ use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
 };
 
-use crate::stata_spi::{active_obs, plugin_var_count, read_matrix, read_var_matrix, write_matrix};
+use crate::stata_spi::{
+    active_obs, plugin_var_count, read_matrix, read_var_matrix, save_macro, write_matrix,
+};
 use crate::{
     cluster_coordinates, format_core_error, parse_bool_flag, parse_nthreads, parse_seed,
     parse_usize, StataDesign,
@@ -60,7 +62,7 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
         ScpcInference::ConditionalOls
     };
     let metric = if geographic {
-        Metric::GreatCircleFractionLatLon
+        Metric::GreatCircleLatLon
     } else {
         Metric::Euclidean
     };
@@ -154,7 +156,7 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     write_matrix(
         meta,
         1,
-        8,
+        13,
         &[
             output.c0,
             output.cmax,
@@ -164,8 +166,16 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
             n_obs as f64,
             n_sites as f64,
             output.distance_scale,
+            output.diameter,
+            output.colocation_fraction,
+            output.d_min_norm,
+            f64::from(output.calibration_status as u32),
+            f64::from(output.advisory_flags.0),
         ],
     )?;
+    save_macro("_native_cal_status", output.calibration_status.as_str())?;
+    save_macro("_native_dist_units", output.distance_units.as_str())?;
+    save_macro("_native_rate_units", output.rate_units.as_str())?;
     if weights_file != "_" {
         write_f64(weights_file, &output.wfin)
             .map_err(|error| format!("cannot write spatial weights: {error}"))?;

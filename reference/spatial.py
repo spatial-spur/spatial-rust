@@ -5,11 +5,13 @@ from scipy.integrate import quad
 from scipy.optimize import brentq
 from scipy.spatial.distance import cdist
 
+EARTH_RADIUS_M = 6_371_008.8
+
 
 def distances(coordinates, geographic=False):
     if not geographic:
         return cdist(coordinates, coordinates)
-    lon, lat = np.asarray(coordinates).T
+    lon, lat = np.asarray(coordinates, dtype=float).T
     lon = np.remainder(lon + 180, 360) - 180
     at_pole = np.abs(lat) == 90
     lon[at_pole] = 0
@@ -19,7 +21,7 @@ def distances(coordinates, geographic=False):
     cos_lat[at_pole] = 0
     hav = np.sin(np.deg2rad(dlat / 2)) ** 2
     hav += np.outer(cos_lat, cos_lat) * np.sin(np.deg2rad(dlon / 2)) ** 2
-    return np.arcsin(np.sqrt(np.clip(hav, 0, 1))) / np.pi
+    return 2.0 * EARTH_RADIUS_M * np.arcsin(np.sqrt(np.clip(hav, 0, 1)))
 
 
 def center(n):
@@ -38,25 +40,37 @@ def brownian_gls(y, d):
 
 def distance_kernels(d, avc):
     n = len(d)
-    pairs = d[np.tril_indices(n, -1)]
-    floor = np.mean(pairs == 0)
+    diameter = float(np.max(d))
+    if diameter <= 0.0:
+        raise ValueError("Sample diameter must be strictly positive")
+    d_norm = d / diameter
+    pairs = d_norm[np.tril_indices(n, -1)]
+    floor = float(np.mean(pairs == 0))
     if not floor < avc < 1:
         raise ValueError("Unattainable average correlation")
-
-    def decay(rho):
-        def f(rate):
-            return np.exp(-rate * pairs).mean() - rho
-
-        end = 1.0
-        while f(end) > 0:
-            end *= 2
-        return brentq(f, 0, end, xtol=1e-13)
-
-    c0 = decay(avc)
-    cmax = decay(floor + min(1e-5 * (1 - floor), 0.1 * (avc - floor)))
-    steps = max(2, int(np.ceil(np.log(cmax / c0) / np.log(1.05))))
-    scales = np.unique(np.r_[c0 * 1.05 ** np.arange(steps), cmax])
-    return [np.exp(-rate * d) for rate in scales] + [np.asarray(d == 0, dtype=float)]
+    pos = pairs[pairs > 0]
+    d_min = float(np.min(pos))
+    a = (avc - floor) / (1.0 - floor)
+    l_val = -np.log(a) if a <= 0.5 else -np.log1p((avc - 1.0) / (1.0 - floor))
+    c0 = float(
+        brentq(
+            lambda rate: float(np.mean(np.exp(-rate * pairs))) - avc,
+            l_val,
+            l_val / d_min,
+            xtol=1e-13,
+        )
+    )
+    c_end = max(c0, 36.0 / d_min)
+    if c_end <= c0:
+        scales = np.array([c0])
+    else:
+        steps = int(np.ceil(np.log(c_end / c0) / np.log(1.10)))
+        if steps + 2 > 512:
+            raise ValueError("Decay mesh exceeds 512-point budget")
+        scales = np.exp(np.linspace(np.log(c0), np.log(c_end), steps + 1))
+        scales[0] = c0
+        scales[-1] = c_end
+    return [np.exp(-rate * d_norm) for rate in scales] + [np.asarray(d_norm == 0, dtype=float)]
 
 
 def rejection(omega, statistic):
@@ -142,16 +156,16 @@ def scpc_at_dimension(y, x, d, q, avc, *, z=None, membership=None):
         cutoffs.append(critical(families))
         endpoints.append(critical([location[-1], conditional[-1]]))
         pvalues.append(max(rejection(omega, stat) for omega in families))
-    return dict(
-        coef=estimate,
-        se=se,
-        t=t,
-        p=pvalues,
-        critical=cutoffs,
-        endpoint=endpoints,
-        location_cutoff=location_cutoff,
-        weights=w,
-    )
+    return {
+        "coef": estimate,
+        "se": se,
+        "t": t,
+        "p": pvalues,
+        "critical": cutoffs,
+        "endpoint": endpoints,
+        "location_cutoff": location_cutoff,
+        "weights": w,
+    }
 
 
 def angular_log_density(covariance, z):
@@ -166,29 +180,35 @@ def rank_pvalue(observed, simulated):
     return (1 + np.count_nonzero(simulated >= observed)) / (len(simulated) + 1)
 
 
+def _sym_sqrt(shape):
+    vals, vecs = np.linalg.eigh(shape)
+    vals = np.maximum(vals, 0.0)
+    return (vecs * np.sqrt(vals)) @ vecs.T
+
+
 def i1_calibration(y, d, q, rate, draws):
-    """Dense levels I(1) reference given the alternative rate selected by tuning."""
+    """Dense levels I(1) reference given the normalized alternative rate selected by tuning."""
     d = d / d.max()
     p = center(len(d))
     brownian = -0.5 * p @ d @ p
     values, vectors = np.linalg.eigh(brownian)
     basis = vectors[:, -q:][:, ::-1]
-    for col in basis.T:
-        absolute = np.abs(col)
-        anchor = col[np.flatnonzero(absolute >= (1 - 1e-12) * absolute.max())[0]]
-        col *= np.sign(anchor)
-    alternative = basis.T @ np.exp(-rate * d) @ basis
+    k_alt = (d == 0).astype(float) if np.isinf(rate) else np.exp(-rate * d)
+    alternative = basis.T @ k_alt @ basis
     null = np.diag(values[-q:][::-1])
-    l0 = np.linalg.cholesky(null)
-    la = np.linalg.cholesky(alternative)
+    null_shape = null / np.trace(null)
+    alt_shape = alternative / np.trace(alternative)
+    h0 = _sym_sqrt(null_shape)
+    la = np.linalg.cholesky(alt_shape)
+    l0 = np.linalg.cholesky(null_shape)
 
     def ratio(z):
         return np.sum(np.linalg.solve(l0, z) ** 2, axis=0) / np.sum(
             np.linalg.solve(la, z) ** 2, axis=0
         )
 
-    statistic = ratio(basis.T @ (y - y.mean()))
-    simulated = ratio(l0 @ draws)
+    statistic = float(ratio(basis.T @ (y - y.mean())))
+    simulated = ratio(h0 @ draws)
     ranked = np.sort(simulated)[::-1]
     ranks = [(len(simulated) + 1) // quantile for quantile in [100, 20, 10]]
     return (

@@ -1,14 +1,11 @@
 # SCPC and SPUR methods specification
 
-[Version 0.6.0](0.6.0/README.md) is the adopted complete specification and next
-implementation target. Its chapter map defines all normative material without
-implicit inheritance from historical editions.
-
-[Version 0.5.0](0.5.0/README.md) remains the implemented baseline identified by
-spec/VERSION, the core and host compatibility guards. Those markers must advance
-together only after the [0.6.0 conformance gates](0.6.0/verification.md) pass.
-Adding the new specification alone does not claim a 0.6.0 implementation.
-Earlier editions preserve historical algorithms and verification references.
+[Version 0.6.0](0.6.0/README.md) is the active implemented specification
+identified by `spec/VERSION`, core `SPEC_VERSION`, and host compatibility
+guards. Its chapter map defines all normative material without implicit
+inheritance from historical editions. Earlier editions (including
+[Version 0.5.0](0.5.0/README.md), the prior baseline) preserve historical
+algorithms and verification references.
 
 | Document | Contents |
 | --- | --- |

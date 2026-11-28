@@ -2,15 +2,24 @@
 program spur, rclass sortpreserve
     version 16.0
     syntax varlist(numeric min=2) [if] [in], [Q(integer 15) NRep(integer 100000) ///
-        SEED(real 42) LATlong AVC(real .03) UNCond CVS REPLACE BACKend(string) ///
-        NThreads(integer -1) DRAWfile(string) METHOD(string) PREFIX(name)]
+        NRep_tune(integer -1) SEED(real 42) LATlong AVC(real .03) UNCond CVS REPLACE ///
+        BACKend(string) NThreads(integer -1) DRAWfile(string) TUNEfile(string) ///
+        METHOD(string) PREFIX(name)]
     if "`prefix'" == "" local prefix h_
     if `q' < 2 | `nrep' < 1 {
         di as error "q() must be at least two and nrep() must be positive"
         exit 198
     }
-    if !(`avc' > 0.001 & `avc' < 0.99) {
-        di as error "avc() must be strictly between 0.001 and 0.99"
+    if `nrep_tune' != -1 & `nrep_tune' < 19 {
+        di as error "nrep_tune() must be -1 or >= 19"
+        exit 198
+    }
+    if !inrange(`seed',0,4294967295) | `seed' != floor(`seed') {
+        di as error "seed() must be an integer in [0, 2^32 - 1]"
+        exit 198
+    }
+    if !(`avc' > 0 & `avc' < 1) {
+        di as error "avc() must be strictly between 0 and 1"
         exit 198
     }
     local method = lower(trim(`"`method'"'))
@@ -22,10 +31,13 @@ program spur, rclass sortpreserve
     _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads')
     local provider "`r(provider)'"
     local specification "`r(specification)'"
+    local profile_id "`r(profile)'"
+    local rng_id "`r(rng_id)'"
     _spatial_spur coords, sample(`touse') `latlong'
     local coords `r(coords)'
     local d = r(d)
     local n = r(n)
+    local n_excluded = _N - `n'
 
     gettoken y x : varlist
     local p : word count `x'
@@ -42,19 +54,16 @@ program spur, rclass sortpreserve
         local source `source' `result'
     }
     _spatial_spur validate, outputs("`outputs'") `replace'
-    local use_file `"`drawfile'"'
-    if `"`use_file'"' == "" {
-        tempfile normals
-        _spatial_spur draws, q(`=2*`q'') nrep(`nrep') seed(`seed') file(`"`normals'"')
-        local use_file `"`normals'"'
-    }
+    local use_file = cond(`"`drawfile'"' == "", "_", `"`drawfile'"')
+    local use_tune = cond(`"`tunefile'"' == "", "_", `"`tunefile'"')
+    local seed_arg = trim(string(`seed', "%15.0f"))
     local ll = "`latlong'" != ""
     tempname diagnostics cuts info prior
     matrix `diagnostics' = J(4,3,.)
     matrix `cuts' = J(4,3,.)
-    matrix `info' = J(4,3,.)
+    matrix `info' = J(4,8,.)
     _spatial_spur invoke, vars("`coords' `varlist' `source'") sample(`touse') ///
-        command(`"spur_pipeline `d' `p' 1 `ll' `q' `nrep' "`nthreads'" "`use_file'" `diagnostics' `cuts' `info'"')
+        command(`"spur_pipeline `d' `p' 1 `ll' `q' `nrep' "`nrep_tune'" `seed_arg' "`nthreads'" "`use_file'" "`use_tune'" `diagnostics' `cuts' `info'"')
 
     _estimates hold `prior', restore nullok
     local scpc_opts avc(`avc') `latlong' `uncond' `cvs' backend(`"`backend'"') nthreads(`nthreads')
@@ -98,7 +107,8 @@ program spur, rclass sortpreserve
         local ++row
         local alldir = `info'[`row',2]
         local power = `info'[`row',3]
-        _spatial_spur advisory, q(`q') nrep(`nrep') alldir(`alldir') power(`power') testname("SPUR `test'")
+        local adv = `info'[`row',4]
+        _spatial_spur advisory, q(`q') nrep(`nrep') alldir(`alldir') power(`power') testname("SPUR `test'") flags(`adv')
         return scalar `test'_p = `diagnostics'[`row',2]
         return scalar `test'_teststat = `diagnostics'[`row',1]
         return scalar `test'_ha_param = `diagnostics'[`row',3]
@@ -117,14 +127,18 @@ program spur, rclass sortpreserve
     }
     return scalar q = `q'
     return scalar nrep = `nrep'
-    return scalar tuning_draws = `nrep'
+    return scalar tuning_draws = cond(`nrep_tune' > 0, `nrep_tune', `nrep')
     return scalar n_obs = `n'
+    return scalar n_excluded = `n_excluded'
     return scalar n_sites = `n'
+    return scalar whitening_rank = scalar(_native_pipe_rank)
     return scalar levels_q = `levels_q'
     return scalar transformed_q = `transformed_q'
     if `"`drawfile'"' == "" return scalar seed = `seed'
     return local outputs "`outputs'"
     return local backend "rust"
     return local specification "`specification'"
+    return local profile_id "`profile_id'"
+    return local rng_id "`rng_id'"
     return local provider "`provider'"
 end

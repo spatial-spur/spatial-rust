@@ -1,10 +1,10 @@
 """Spatial persistence diagnostics, confidence sets, and transformations."""
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from importlib.resources import files
 import re
 import warnings
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from importlib.resources import files
 
 import numpy as np
 import pandas as pd
@@ -14,7 +14,6 @@ from patsy import INTERCEPT, EvalEnvironment, ModelDesc, PatsyError, dmatrices, 
 
 from . import _native
 from ._model import (
-    EARTH_CIRCUMFERENCE_M,
     FloatMatrix,
     canonical_coordinates,
     coefficient_bread,
@@ -36,6 +35,7 @@ class Simulation:
     inference_draws: int
     tuning_draws: int
     seed: int | None
+    rng_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,38 @@ class TestResult:
     null_grid: FloatMatrix | None = None
     null_pvalues: FloatMatrix | None = None
     cvalue_mat: FloatMatrix | None = None
+    reference_tuning_power: float | None = None
+    exceedance_count: int = 0
+    reject_10: bool = False
+    reject_05: bool = False
+    reject_01: bool = False
+    alternative_strength: float = 0.0
+    calibration_status: str = "finite_grid"
+    tuning_status: str = "not_applicable"
+    tuning_candidates_evaluated: int = 0
+    basis_metadata: dict = field(default_factory=dict)
+    draw_provenance: dict = field(default_factory=dict)
+    advisory_flags: int = 0
+    advisories: tuple[str, ...] = ()
+    diameter: float = 0.0
+    distance_units: str = "input_units"
+    rate_units: str = "1/input_units"
+    statistic_normalization: str = "unit_trace"
+    mesh_rates_norm: FloatMatrix | None = None
+    mesh_rates_phys: FloatMatrix | None = None
+    mesh_is_exact_limit: tuple[bool, ...] = ()
+    mesh_exceedances: tuple[int, ...] = ()
+    worst_mesh_index: int | None = None
+    reference_c_star_norm: float | None = None
+    reference_c_star_phys: float | None = None
+    reference_is_exact_limit: bool | None = None
+    mesh_summary: dict = field(default_factory=dict)
+    c_ref_norm: float | None = None
+    c_ref_phys: float | None = None
+    c_a_norm: float | None = None
+    c_a_phys: float | None = None
+    achieved_avc: float | None = None
+    alternative_is_exact_limit: bool | None = None
 
     def __repr__(self) -> str:
         return (
@@ -73,6 +105,7 @@ class TestResult:
             f"CV 1%:                  {self.cvalue[0]:9.4f}",
             f"CV 5%:                  {self.cvalue[1]:9.4f}",
             f"CV 10%:                 {self.cvalue[2]:9.4f}",
+            f"Calibration / Tuning:   {self.calibration_status} / {self.tuning_status}",
             "-" * 45,
         ]
         return "\n".join(lines)
@@ -109,6 +142,20 @@ class HalfLifeResult:
     simulation: Simulation
     observations: pd.Index
     execution: dict
+    status: str = "heuristic_complete"
+    quadrature_panels: int = 0
+    quadrature_nodes: int = 0
+    basis_metadata: dict = field(default_factory=dict)
+    draw_provenance: dict = field(default_factory=dict)
+    exact_zero: dict = field(default_factory=dict)
+    exact_inf: dict = field(default_factory=dict)
+    exact_inf_accepted: bool = False
+    upper_bound_is_inf: bool = False
+    component_details: tuple[dict, ...] = ()
+    trace: tuple[dict, ...] = ()
+    brackets: tuple[dict, ...] = ()
+    advisory_flags: int = 0
+    advisories: tuple[str, ...] = ()
 
     @property
     def backend(self) -> str:
@@ -125,16 +172,33 @@ class HalfLifeResult:
     def __repr__(self) -> str:
         return (
             f"HalfLifeResult(level={self.level:g}, ci=({self.ci_lower:.4g}, {self.ci_upper:.4g}), "
-            f"q={self.simulation.q}, normdist={self.normdist})"
+            f"q={self.simulation.q}, normdist={self.normdist}, status={self.status!r})"
         )
 
     def summary(self) -> str:
         units = "sample diameters" if self.normdist else self.distance_units
-        lines = [f"{self.level:g}% spatial half-life confidence set ({units})"]
-        if self.components.size:
+        lines = [
+            (
+                f"{self.level:g}% spatial half-life detected numerical confidence set "
+                f"({units}; status={self.status})"
+            )
+        ]
+        if self.component_details:
+            for comp in self.component_details:
+                lo = comp["h_lo_norm"] if self.normdist else comp["h_lo_phys"]
+                hi = comp["h_hi_norm"] if self.normdist else comp["h_hi_phys"]
+                lbr = "[" if comp["lower_closed"] else "("
+                rbr = "]" if comp["upper_closed"] else ")"
+                lines.append(f"{lbr}{lo:.6g}, {hi:.6g}{rbr}")
+        elif self.components.size:
             lines.extend(f"[{lo:.6g}, {hi:.6g}]" for lo, hi in self.components)
         else:
             lines.append("Empty confidence set")
+        if "endpoint_resolution_limit" in self.advisories:
+            lines.append(
+                "Note: Numerical bracket reaches an extreme boundary where the exact endpoint "
+                "null was rejected."
+            )
         lines.append(f"Max distance in sample {self.max_dist:.6g} {self.distance_units}")
         return "\n".join(lines)
 
@@ -143,55 +207,113 @@ class HalfLifeResult:
 
 
 @dataclass(frozen=True)
+class HalfLifePointResult:
+    h0_norm: float
+    h0_phys: float
+    t0: float
+    has_count: bool
+    exceedance_count: int | None
+    b_draws: int
+    pvalue: float
+    accepted: bool
+    level: float
+    normdist: bool
+    diameter: float
+    distance_units: str
+    quadrature_panels: int
+    quadrature_nodes: int
+    basis_metadata: dict
+    draw_provenance: dict
+    bypass_reason: str
+    advisory_flags: int
+    advisories: tuple[str, ...]
+    simulation: Simulation
+    observations: pd.Index
+    execution: dict
+
+    def __repr__(self) -> str:
+        h0 = self.h0_norm if self.normdist else self.h0_phys
+        return (
+            f"HalfLifePointResult(h0={h0:.4g}, pvalue={self.pvalue:.4g}, "
+            f"accepted={self.accepted}, level={self.level:g})"
+        )
+
+
+@dataclass(frozen=True)
 class PipelineResult:
     tests: dict[str, TestResult]
     levels: SCPCResult
     transformed: SCPCResult
     transformed_data: pd.DataFrame
+    whitening_rank: int = 0
+    n_obs: int = 0
+    n_excluded: int = 0
+    observations: pd.Index | None = None
 
     def summary(self) -> str:
         diagnostics = pd.Series({name: result.pvalue for name, result in self.tests.items()})
         return (
-            f"SPUR diagnostic p-values\n{diagnostics.to_string()}\n\n"
+            f"SPUR diagnostic p-values (n={self.n_obs}, excluded={self.n_excluded}, "
+            f"whitening_rank={self.whitening_rank})\n{diagnostics.to_string()}\n\n"
             f"Levels\n{self.levels.summary()}\n\nTransformed\n{self.transformed.summary()}"
         )
 
 
-def _draw_blocks(q, nrep, seed, draws, tuning_draws, *, tune):
+def _draw_blocks(q, nrep, nrep_tune, seed, draws, tuning_draws, *, tune, rng_id=None):
     q = integer(q, "q", 2)
     if draws is None:
         if tuning_draws is not None:
             raise ValueError("Supply both inference and tuning draws for a diagnostic")
+        if seed is None:
+            raise ValueError(
+                "seed=None is unsupported in 0.6.0; supply an integer seed in [0, 2**32 - 1] "
+                "or explicit draws"
+            )
+        seed = integer(seed, "seed", 0, 2**32 - 1)
         nrep = 100_000 if nrep is None else integer(nrep, "nrep", 1)
-        seed = integer(seed, "seed", 0)
-        rng = np.random.default_rng(seed)
-        block = rng.standard_normal((q * (2 if tune else 1), nrep))
-    else:
-        inference = numeric_matrix(draws, "Inference draws")
-        if inference.shape[0] != q:
-            raise ValueError("Inference draws must have shape (q, nrep)")
-        if nrep is not None and integer(nrep, "nrep", 1) != inference.shape[1]:
-            raise ValueError("nrep does not match the supplied draws")
-        nrep = inference.shape[1]
-        seed = None
-        if tune:
-            if tuning_draws is None:
-                raise ValueError("Diagnostics require a separate tuning draw block")
-            tuning = numeric_matrix(tuning_draws, "Tuning draws")
-            if tuning.shape != inference.shape:
-                raise ValueError("Inference and tuning blocks must have the same shape")
-            block = np.vstack((inference, tuning))
-        elif tuning_draws is not None:
-            raise ValueError("Half-life uses one supplied draw block")
-        else:
-            block = inference
-    return block, Simulation(q, nrep, nrep, nrep if tune else 0, seed)
+        b_tune = (nrep if nrep_tune is None else integer(nrep_tune, "nrep_tune", 19)) if tune else 0
+        return None, None, Simulation(q, nrep, nrep, b_tune, seed, rng_id)
+
+    inference = numeric_matrix(draws, "Inference draws")
+    if inference.shape[0] != q:
+        raise ValueError("Inference draws must have shape (q, nrep)")
+    if nrep is not None and integer(nrep, "nrep", 1) != inference.shape[1]:
+        raise ValueError("nrep does not match the supplied draws")
+    b_inf = inference.shape[1]
+    if tune:
+        if tuning_draws is None:
+            raise ValueError("Diagnostics require a separate tuning draw block")
+        tuning = numeric_matrix(tuning_draws, "Tuning draws")
+        if tuning.shape[0] != q:
+            raise ValueError("Tuning draws must have q rows")
+        if nrep_tune is not None and integer(nrep_tune, "nrep_tune", 19) != tuning.shape[1]:
+            raise ValueError("nrep_tune does not match the supplied tuning_draws")
+        b_tune = tuning.shape[1]
+        return inference, tuning, Simulation(q, b_inf, b_inf, b_tune, None, None)
+    if tuning_draws is not None:
+        raise ValueError("Half-life uses one supplied draw block")
+    return inference, None, Simulation(q, b_inf, b_inf, 0, None, None)
 
 
 def _coordinates(frame, lon, lat, coords_euclidean):
     columns = coordinate_columns(lon, lat, coords_euclidean)
     geographic = lon is not None
     return canonical_coordinates(coordinates_from_frame(frame, columns), geographic), geographic
+
+
+def _complete_coordinate_sample(data, lon, lat, coords_euclidean):
+    columns = coordinate_columns(lon, lat, coords_euclidean)
+    mask = np.ones(len(data), dtype=bool)
+    for col in columns:
+        if col not in data:
+            raise ValueError(f"Coordinate column {col!r} is missing")
+        if not is_real_numeric_dtype(data[col]):
+            raise ValueError(f"Coordinate column {col!r} must be numeric")
+        vals = data[col].to_numpy(dtype=float, na_value=np.nan)
+        if np.isinf(vals).any():
+            raise ValueError(f"Coordinate column {col!r} contains non-finite values")
+        mask &= ~np.isnan(vals)
+    return data.loc[mask]
 
 
 def _require_dataframe(data: pd.DataFrame) -> None:
@@ -217,10 +339,16 @@ def _warn_spur_inference(
     *,
     level: float | None = None,
     all_directions: bool = False,
+    advisories: Sequence[str] = (),
 ) -> None:
     notes = []
-    all_directions = all_directions or any(t.all_directions for t in tests)
-    if q >= 40 or all_directions:
+    merged = set(advisories)
+    for t in tests:
+        merged.update(t.advisories)
+    all_directions = all_directions or ("all_positive_directions" in merged) or any(
+        t.all_directions for t in tests
+    )
+    if q >= 40 or "large_q" in merged or all_directions:
         scope = " uses all positive directions and" if all_directions else ""
         notes.append(
             f"q={q}{scope} retains higher spatial frequencies. "
@@ -234,7 +362,7 @@ def _warn_spur_inference(
                 f"Rejection is unattainable at {', '.join(unattainable)}."
             )
         for test in tests:
-            if test.best_tuning_power is not None and test.best_tuning_power < 0.45:
+            if "low_tuning_power" in test.advisories and test.best_tuning_power is not None:
                 notes.append(
                     f"{test.test} did not reach the 50% tuning target. "
                     f"The best estimated power was {test.best_tuning_power:.1%}."
@@ -247,6 +375,16 @@ def _warn_spur_inference(
                 f"With nrep={nrep}, the minimum p-value is {1 / (nrep + 1):.4g}. "
                 f"The {level:g}% confidence set necessarily covers [0, infinity]."
             )
+        if "endpoint_resolution_limit" in merged:
+            notes.append(
+                "Numeric bracket reaches an extreme boundary where the exact endpoint null "
+                "was rejected."
+            )
+    if "uninformative_within_profile" in merged:
+        notes.append(
+            "Model covariance is numerically indistinguishable under this profile; "
+            "results reflect conservative full-domain behavior."
+        )
     if notes:
         warnings.warn(" ".join(notes), UserWarning, stacklevel=3)
 
@@ -269,6 +407,45 @@ def _diagnostic(test, native, sim, rows, geographic, execution):
         native.get("rho_grid"),
         native.get("pvalue_mat"),
         native.get("cvalue_mat"),
+        reference_tuning_power=native.get("reference_tuning_power"),
+        exceedance_count=int(
+            native.get("max_exceedance_count", native.get("exceedance_count", [0]))[0]
+        ),
+        reject_10=bool(native["reject_10"][0]),
+        reject_05=bool(native["reject_05"][0]),
+        reject_01=bool(native["reject_01"][0]),
+        alternative_strength=float(native["alternative_strength"]),
+        calibration_status=native["calibration_status"],
+        tuning_status=native["tuning_status"],
+        tuning_candidates_evaluated=int(native["tuning_candidates_evaluated"]),
+        basis_metadata=dict(native["basis_metadata"]),
+        draw_provenance=dict(native["draw_provenance"]),
+        advisory_flags=int(native["advisory_flags"]),
+        advisories=tuple(native["advisories"]),
+        diameter=float(native["diameter"]),
+        distance_units=native["distance_units"],
+        rate_units=native["rate_units"],
+        mesh_rates_norm=native.get("mesh_rates_norm"),
+        mesh_rates_phys=native.get("mesh_rates_phys"),
+        mesh_is_exact_limit=tuple(bool(v) for v in native.get("mesh_is_exact_limit", ())),
+        mesh_exceedances=(
+            tuple(int(v) for v in native["mesh_exceedances"][:, 0])
+            if "mesh_exceedances" in native
+            else ()
+        ),
+        worst_mesh_index=(
+            int(native["worst_mesh_index"][0]) if "worst_mesh_index" in native else None
+        ),
+        reference_c_star_norm=native.get("reference_c_star_norm"),
+        reference_c_star_phys=native.get("reference_c_star_phys"),
+        reference_is_exact_limit=native.get("reference_is_exact_limit"),
+        mesh_summary=dict(native.get("mesh_summary", {})),
+        c_ref_norm=native.get("c_ref_norm"),
+        c_ref_phys=native.get("c_ref_phys"),
+        c_a_norm=native.get("c_a_norm"),
+        c_a_phys=native.get("c_a_phys"),
+        achieved_avc=native.get("achieved_avc"),
+        alternative_is_exact_limit=native.get("alternative_is_exact_limit"),
     )
 
 
@@ -314,6 +491,7 @@ def spurtest(
     coords_euclidean: Sequence[str] | None = None,
     q: int = 15,
     nrep: int | None = None,
+    nrep_tune: int | None = None,
     seed: int = 42,
     draws: ArrayLike | None = None,
     tuning_draws: ArrayLike | None = None,
@@ -341,7 +519,9 @@ def spurtest(
     coords, geographic = _coordinates(sample, lon, lat, coords_euclidean)
     if q > max_q:
         raise ValueError("q exceeds the available spatial or residual degrees of freedom")
-    block, sim = _draw_blocks(q, nrep, seed, draws, tuning_draws, tune=True)
+    d_inf, d_tune, sim = _draw_blocks(
+        q, nrep, nrep_tune, seed, draws, tuning_draws, tune=True, rng_id=execution.get("rng_id")
+    )
     compute = {
         "i0": _native.run_spur_i0,
         "i1": _native.run_spur_i1,
@@ -351,9 +531,12 @@ def spurtest(
     result = compute(
         coords,
         *model_inputs,
-        block,
         sim.q,
-        sim.inference_draws,
+        nrep=sim.inference_draws,
+        nrep_tune=sim.tuning_draws,
+        seed=sim.seed,
+        draws=d_inf,
+        tuning_draws=d_tune,
         latlong=geographic,
         nthreads=execution["nthreads_requested"],
     )
@@ -382,6 +565,16 @@ def spurtest_i1resid(formula: str, data: pd.DataFrame, **kwargs) -> TestResult:
     )
 
 
+def _scale_component_details(details: Sequence[dict], factor: float) -> tuple[dict, ...]:
+    out = []
+    for item in details:
+        copied = dict(item)
+        copied["scaled_lo"] = copied["h_lo_norm"] * factor
+        copied["scaled_hi"] = copied["h_hi_norm"] * factor
+        out.append(copied)
+    return tuple(out)
+
+
 def spurhalflife(
     var: str,
     data: pd.DataFrame,
@@ -400,7 +593,7 @@ def spurhalflife(
 ) -> HalfLifeResult:
     _require_dataframe(data)
     if not isinstance(normdist, (bool, np.bool_)):
-        raise ValueError("normdist must be a boolean")
+        raise TypeError("normdist must be a boolean")
     normdist = bool(normdist)
     execution = native_info(backend, nthreads)
     q = integer(q, "q", 2, 100)
@@ -408,22 +601,30 @@ def spurhalflife(
     coords, geographic = _coordinates(data, lon, lat, coords_euclidean)
     if q >= len(coords):
         raise ValueError("q must be smaller than the fitted sample size")
-    block, sim = _draw_blocks(q, nrep, seed, draws, None, tune=False)
+    d_inf, _, sim = _draw_blocks(
+        q, nrep, None, seed, draws, None, tune=False, rng_id=execution.get("rng_id")
+    )
     out = _native.run_spur_halflife(
         coords,
         _response(data, var),
-        block,
         q,
-        sim.inference_draws,
+        nrep=sim.inference_draws,
+        seed=sim.seed,
+        draws=d_inf,
         level=level / 100,
         latlong=geographic,
         nthreads=execution["nthreads_requested"],
     )
     _warn_spur_inference(
-        sim.q, sim.inference_draws, [], level=level, all_directions=out["all_directions"]
+        sim.q,
+        sim.inference_draws,
+        [],
+        level=level,
+        all_directions=out["all_directions"],
+        advisories=out["advisories"],
     )
-    diameter = out["max_dist"] * (EARTH_CIRCUMFERENCE_M if geographic else 1)
-    factor = 1 if normdist else diameter
+    diameter = out["max_dist"]
+    factor = 1.0 if normdist else diameter
     return HalfLifeResult(
         out["ci_lower"] * factor,
         out["ci_upper"] * factor,
@@ -436,6 +637,97 @@ def spurhalflife(
         np.asarray(out["components"], dtype=float).reshape(-1, 2) * factor,
         out["tied"],
         out["all_directions"],
+        sim,
+        data.index.copy(),
+        execution,
+        status=out["status"],
+        quadrature_panels=int(out["quadrature_panels"]),
+        quadrature_nodes=int(out["quadrature_nodes"]),
+        basis_metadata=dict(out["basis_metadata"]),
+        draw_provenance=dict(out["draw_provenance"]),
+        exact_zero=dict(out["exact_zero"]),
+        exact_inf=dict(out["exact_inf"]),
+        exact_inf_accepted=bool(out["exact_inf_accepted"]),
+        upper_bound_is_inf=bool(out["upper_bound_is_inf"]),
+        component_details=_scale_component_details(out["component_details"], factor),
+        trace=tuple(dict(item) for item in out["trace"]),
+        brackets=tuple(dict(item) for item in out["brackets"]),
+        advisory_flags=int(out["advisory_flags"]),
+        advisories=tuple(out["advisories"]),
+    )
+
+
+def spurhalflife_point(
+    var: str,
+    data: pd.DataFrame,
+    h0: float,
+    *,
+    lon: str | None = None,
+    lat: str | None = None,
+    coords_euclidean: Sequence[str] | None = None,
+    q: int = 15,
+    nrep: int | None = None,
+    level: float = 95,
+    normdist: bool = False,
+    seed: int = 42,
+    draws: ArrayLike | None = None,
+    backend: str | None = None,
+    nthreads: int | None = None,
+) -> HalfLifePointResult:
+    _require_dataframe(data)
+    if not isinstance(normdist, (bool, np.bool_)):
+        raise TypeError("normdist must be a boolean")
+    normdist = bool(normdist)
+    if isinstance(h0, (bool, np.bool_, complex, np.complexfloating, str, bytes)):
+        raise TypeError("h0 must be a real number in [0, +infinity]")
+    try:
+        h0_val = float(h0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("h0 must be a real number in [0, +infinity]") from exc
+    if np.isnan(h0_val) or h0_val < 0.0:
+        raise ValueError("h0 must be in [0, +infinity]")
+    execution = native_info(backend, nthreads)
+    q = integer(q, "q", 2, 100)
+    level = real_float(level, "level", gt=0.0, lt=100.0)
+    coords, geographic = _coordinates(data, lon, lat, coords_euclidean)
+    if q >= len(coords):
+        raise ValueError("q must be smaller than the fitted sample size")
+    d_inf, _, sim = _draw_blocks(
+        q, nrep, None, seed, draws, None, tune=False, rng_id=execution.get("rng_id")
+    )
+    out = _native.run_spur_halflife_point(
+        coords,
+        _response(data, var),
+        q,
+        h0_val,
+        normdist=normdist,
+        nrep=sim.inference_draws,
+        seed=sim.seed,
+        draws=d_inf,
+        level=level / 100,
+        latlong=geographic,
+        nthreads=execution["nthreads_requested"],
+    )
+    return HalfLifePointResult(
+        float(out["h0_norm"]),
+        float(out["h0_phys"]),
+        float(out["t0"]),
+        bool(out["has_count"]),
+        out["exceedance_count"],
+        int(out["b_draws"]),
+        float(out["pvalue"]),
+        bool(out["accepted"]),
+        level,
+        normdist,
+        float(out["diameter"]),
+        out["distance_units"],
+        int(out["quadrature_panels"]),
+        int(out["quadrature_nodes"]),
+        dict(out["basis_metadata"]),
+        dict(out["draw_provenance"]),
+        out["bypass_reason"],
+        int(out["advisory_flags"]),
+        tuple(out["advisories"]),
         sim,
         data.index.copy(),
         execution,
@@ -511,7 +803,7 @@ def spurtransform(
 ) -> pd.DataFrame:
     _require_dataframe(data)
     if not isinstance(replace, (bool, np.bool_)):
-        raise ValueError("replace must be a boolean")
+        raise TypeError("replace must be a boolean")
     replace = bool(replace)
     if not isinstance(prefix, str) or not prefix:
         raise ValueError("Supply a nonempty string output prefix")
@@ -574,9 +866,7 @@ def spurtransform(
         coords = None
         groups, _ = factor_codes(cluster_series.iloc[valid_rows], "Spatial cluster")
 
-    if radius is not None and geographic:
-        radius /= EARTH_CIRCUMFERENCE_M
-    result = _native.run_spur_transform(
+    native = _native.run_spur_transform(
         transformation,
         len(valid_rows),
         np.ascontiguousarray(resp_raw[valid_rows]),
@@ -585,12 +875,24 @@ def spurtransform(
         radius=radius,
         cluster_id=groups,
         nthreads=execution["nthreads_requested"],
-    )["transformed"]
+    )
+    result = native["transformed"]
     padded = np.full((len(data), len(outputs)), np.nan, dtype=float)
     padded[valid_rows] = result
     out = data.copy()
     for name, col in zip(outputs, padded.T, strict=True):
         out[name] = col
+    isolated = [int(valid_rows[idx]) for idx in native["isolated_rows"]]
+    out.attrs["spatial_spur"] = {
+        "transformation": transformation,
+        "whitening_rank": native["whitening_rank"],
+        "isolated_rows": isolated,
+        "isolated_count": len(isolated),
+        "n_obs": len(valid_rows),
+        "n_excluded": len(data) - len(valid_rows),
+        "distance_units": "meters" if geographic else "coordinate units",
+        "execution": execution,
+    }
     return out
 
 
@@ -603,6 +905,7 @@ def spur(
     coords_euclidean: Sequence[str] | None = None,
     q: int = 15,
     nrep: int | None = None,
+    nrep_tune: int | None = None,
     seed: int = 42,
     draws: ArrayLike | None = None,
     tuning_draws: ArrayLike | None = None,
@@ -614,26 +917,39 @@ def spur(
     backend: str | None = None,
     nthreads: int | None = None,
 ) -> PipelineResult:
+    _require_dataframe(data)
     execution = native_info(backend, nthreads)
-    avc = real_float(avc, "avc", gt=0.001, lt=0.99)
-    response, design, sample = _formula_design(formula, data, EvalEnvironment.capture(1))
-    intercept = design.design_info.term_slices.get(INTERCEPT)
-    if intercept is None:
-        raise ValueError("The SPUR pipeline requires a fitted intercept")
+    avc = real_float(avc, "avc", gt=0.0, lt=1.0)
+    coord_sample = _complete_coordinate_sample(data, lon, lat, coords_euclidean)
+    response, design, sample = _formula_design(formula, coord_sample, EvalEnvironment.capture(1))
     y, x = response.to_numpy(), design.to_numpy()
-    regressors = [i for i in range(x.shape[1]) if i != intercept.start]
+    const_cols = [
+        j for j in range(x.shape[1]) if x[0, j] != 0.0 and np.all(x[:, j] == x[0, j])
+    ]
+    if len(const_cols) != 1 or x.shape[1] < 2:
+        raise ValueError(
+            "The combined SPUR workflow requires one explicit, separable nonzero constant column "
+            "and at least one slope regressor; refit with an intercept and explicit contrasts."
+        )
+    const_col = const_cols[0]
+    regressors = [i for i in range(x.shape[1]) if i != const_col]
     coords, geographic = _coordinates(sample, lon, lat, coords_euclidean)
     if integer(q, "q", 2) > len(coords) - x.shape[1]:
         raise ValueError("q exceeds the residual degrees of freedom")
-    block, sim = _draw_blocks(q, nrep, seed, draws, tuning_draws, tune=True)
+    d_inf, d_tune, sim = _draw_blocks(
+        q, nrep, nrep_tune, seed, draws, tuning_draws, tune=True, rng_id=execution.get("rng_id")
+    )
     out = _native.run_spur_pipeline(
         coords,
         y,
         x,
-        block,
         sim.q,
-        sim.inference_draws,
         np.column_stack((y, x[:, regressors])),
+        nrep=sim.inference_draws,
+        nrep_tune=sim.tuning_draws,
+        seed=sim.seed,
+        draws=d_inf,
+        tuning_draws=d_tune,
         latlong=geographic,
         nthreads=execution["nthreads_requested"],
     )
@@ -645,21 +961,22 @@ def spur(
     raw = out["transformed_vars"]
     column_names = design.columns
     slope_names = [column_names[i] for i in regressors]
+    coefficient_bread(raw[:, 1:], tuple(slope_names))
     transformed_fit = sm.OLS(
         pd.Series(raw[:, 0], index=sample.index),
         pd.DataFrame(raw[:, 1:], index=sample.index, columns=slope_names),
     ).fit()
-    options = dict(
-        coords=coords,
-        geographic=geographic,
-        avc=avc,
-        uncond=uncond,
-        cvs=cvs,
-        method=method,
-        large_n_seed=large_n_seed,
-        backend=backend,
-        nthreads=nthreads,
-    )
+    options = {
+        "coords": coords,
+        "geographic": geographic,
+        "avc": avc,
+        "uncond": uncond,
+        "cvs": cvs,
+        "method": method,
+        "large_n_seed": large_n_seed,
+        "backend": backend,
+        "nthreads": nthreads,
+    }
     levels = scpc(sm.OLS(response, design).fit(), **options)
     transformed = scpc(transformed_fit, **options)
     names = [response.name, *slope_names]
@@ -669,7 +986,16 @@ def spur(
         while column in transformed_data:
             column = "h_" + column
         transformed_data[column] = values
-    return PipelineResult(tests, levels, transformed, transformed_data)
+    return PipelineResult(
+        tests,
+        levels,
+        transformed,
+        transformed_data,
+        whitening_rank=int(out["whitening_rank"]),
+        n_obs=len(sample),
+        n_excluded=len(data) - len(sample),
+        observations=sample.index.copy(),
+    )
 
 
 def load_chetty_data() -> pd.DataFrame:

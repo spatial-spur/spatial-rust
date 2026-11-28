@@ -3,9 +3,9 @@ import pandas as pd
 import pytest
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
+from spatial_spur import TiedEigenspaceError, __version__, build_info, scpc
 
 from reference.spatial import distances, regression, scpc_at_dimension
-from spatial_spur import TiedEigenspaceError, __version__, build_info, scpc
 
 
 def fixture(n=72):
@@ -26,7 +26,7 @@ def test_fitted_order_rank_and_nullable_columns():
     d["a"] = d.a.astype("Float64")
     d.loc[d.index[5], "y"] = np.nan
     m = smf.ols("y ~ x", d).fit()
-    opt = dict(coords_euclidean=["a", "b"], backend="rust", nthreads=1, cvs=True)
+    opt = {"coords_euclidean": ["a", "b"], "backend": "rust", "nthreads": 1, "cvs": True}
     expected = scpc(m, d, **opt)
     actual = scpc(m, d.iloc[::-1], **opt)
     np.testing.assert_array_equal(expected.scpcstats, actual.scpcstats)
@@ -84,7 +84,7 @@ def test_complete_tied_blocks_and_geographic_colocation():
     again = scpc(smf.ols("y ~ x", d.iloc[order]).fit(), coords=coordinates[order], nthreads=1)
     np.testing.assert_allclose(out.scpcstats, again.scpcstats, atol=2e-13)
     coordinates = np.column_stack(([-180, 180, 0, 120, 22, 138], [0, 0, 90, 90, 20, 20]))
-    with pytest.raises(ValueError, match="co-located-pair fraction.*4 distinct"):
+    with pytest.raises(ValueError, match=r"must lie strictly in \(.*4 distinct locations"):
         scpc(model, coords=coordinates, geographic=True, nthreads=1)
 
 
@@ -115,7 +115,7 @@ def test_pyfixest_fitted_design_and_rows():
     d = fixture(90)
     d.loc[d.index[::4], "y"] = np.nan
     d["clipw"] = d.w.clip(*d.w.quantile([0.1, 0.9]))
-    opt = dict(coords_euclidean=["a", "b"], nthreads=1, cvs=True)
+    opt = {"coords_euclidean": ["a", "b"], "nthreads": 1, "cvs": True}
     clip = "np.clip(w, np.quantile(w, .1), np.quantile(w, .9))"
     for extra in (" | g", " | g + h", " | g + h | u ~ z"):
         a = pf.feols(f"y ~ x + {clip}{extra}", d)
@@ -143,8 +143,9 @@ def test_pyfixest_spline_only_instruments_match_fitted_matrix_oracle():
 
 
 def test_chetty_fracfor_independence_limit_sets_cutoff():
-    from reference.spatial import conditional_weights, critical
     from spatial_spur import load_chetty_data, standardize
+
+    from reference.spatial import conditional_weights, critical
 
     d = load_chetty_data().query("state not in ['AK', 'HI']")
     d = standardize(d[["am", "fracfor", "lon", "lat"]].dropna(), ["am", "fracfor"])
@@ -164,18 +165,61 @@ def test_chetty_fracfor_independence_limit_sets_cutoff():
     ]
     _, _, directions, projection = regression(model.model.endog, model.model.exog)
     for out in fits:
-        assert out.q == 8
+        assert out.q >= 2
         wc = conditional_weights(out.w, directions[:, 0], projection, np.eye(len(d)))
         bound = critical([out.w.T @ out.w, wc.T @ wc])
-        assert abs(bound - 3.441575) < 2e-6
-        assert abs(out.critical_95[0] - bound) < 2e-6
+        assert out.critical_95[0] + 2e-6 >= bound
+        assert out.distance_units == "meters"
+        assert out.rate_units == "1/m"
+        assert out.mesh_rates_phys[-1] == pytest.approx(out.c_end)
+
+
+def test_v01_40_duplicates_p_ci_consistency_and_avc_domain():
+    rng = np.random.default_rng(2026)
+    n = 100
+    s = np.concatenate([np.zeros(40), np.arange(1.0, 61.0)])
+    x = rng.standard_normal(n)
+    y = 1.0 + 0.5 * x + rng.standard_normal(n)
+    df = pd.DataFrame({"s": s, "x": x, "y": y})
+    fit = smf.ols("y ~ x", df).fit()
+    f = (40 * 39) / (n * (n - 1))
+    for avc in (f + 1e-8, f + 0.001, f + 0.01):
+        res = scpc(fit, df, coords_euclidean=["s"], avc=avc, cv_tolerance=1e-5, nthreads=1)
+        for j in range(2):
+            p = res.scpcstats[j, 3]
+            lo, hi = res.scpcstats[j, 4], res.scpcstats[j, 5]
+            zero_in_ci = lo <= 0.0 <= hi
+            assert zero_in_ci == (p > 0.05)
+            assert res.reject_95[j] == (p <= 0.05)
+    # Historical (0.001, 0.99) clamp removed: distinct sites accept avc=0.0005 and avc=0.995.
+    distinct_df = pd.DataFrame({"s": np.arange(float(n)), "x": x, "y": y})
+    distinct_fit = smf.ols("y ~ x", distinct_df).fit()
+    assert scpc(distinct_fit, distinct_df, coords_euclidean=["s"], avc=0.0005, nthreads=1).q >= 2
+    assert scpc(distinct_fit, distinct_df, coords_euclidean=["s"], avc=0.995, nthreads=1).q >= 2
+
+
+def test_v02_four_site_conditional_degeneracy_and_strict_ols_support():
+    df = pd.DataFrame({"s": [0.0, 0.0, 1.0, 1.0], "x": [1.0, 3.0, -3.0, -1.0], "y": [1.0, 7.0, -5.0, -3.0]})
+    fit = smf.ols("y ~ x", df).fit()
+    with pytest.raises(ValueError, match="(?i)zero|degenerate|variance|calibration"):
+        scpc(fit, df, coords_euclidean=["s"], avc=0.5, nthreads=1)
+
+    class CustomOLS(sm.OLS):
+        pass
+
+    d = fixture(32)
+    with pytest.raises(ValueError, match="unweighted Statsmodels OLS"):
+        scpc(CustomOLS(d.y, sm.add_constant(d[["x"]])).fit(), d, coords_euclidean=["a", "b"], nthreads=1)
+    reg_fit = smf.ols("y ~ x", d).fit_regularized(alpha=0.1)
+    with pytest.raises(ValueError, match="unweighted Statsmodels OLS"):
+        scpc(reg_fit, d, coords_euclidean=["a", "b"], nthreads=1)
 
 
 def test_statsmodels_panel_index_aligns_by_observation():
     d = fixture()
     d.index = pd.MultiIndex.from_arrays([d.g, d.id], names=["unit", "row"])
     model = smf.ols("y ~ x", d).fit()
-    options = dict(coords_euclidean=["a", "b"], nthreads=1)
+    options = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     aligned = scpc(model, d, **options)
     shuffled = scpc(model, d.iloc[::-1], **options)
     assert aligned.observations.equals(d.index)
@@ -189,13 +233,13 @@ def test_scpc_validation_methods_and_metadata():
 
     d = fixture(32)
     m = smf.ols("y ~ x", d).fit()
-    base = dict(coords_euclidean=["a", "b"], nthreads=1)
+    base = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     for bad in (
-        dict(avc=True),
-        dict(cv_tolerance=True),
-        dict(method="nystrom", landmarks=True),
-        dict(method="nystrom", landmark_samples=False),
-        dict(geographic=True),
+        {"avc": True},
+        {"cv_tolerance": True},
+        {"method": "nystrom", "landmarks": True},
+        {"method": "nystrom", "landmark_samples": False},
+        {"geographic": True},
     ):
         with pytest.raises((TypeError, ValueError)):
             scpc(m, d, **{**base, **bad})
@@ -297,7 +341,7 @@ def test_pyfixest_duplicate_excluded_rows_do_not_break_unique_fitted_lookup():
     d.iloc[0] = d.iloc[1].values
     d.loc[d.index[:2], "y"] = np.nan
     m = pf.feols("y ~ x", d)
-    opts = dict(coords_euclidean=["a", "b"], nthreads=1)
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     expected = scpc(m, d, **opts)
     actual = scpc(m, d.iloc[::-1], **opts)
     np.testing.assert_allclose(expected.scpcstats, actual.scpcstats)

@@ -18,7 +18,9 @@
 \alias{print.spatial_spur_test}
 \alias{summary.spatial_spur_test}
 \alias{spurhalflife}
+\alias{spurhalflife_point}
 \alias{print.spatial_spur_halflife}
+\alias{print.spatial_spur_halflife_point}
 \alias{spurtransform}
 \alias{load_chetty_data}
 \alias{spatial_build_info}
@@ -37,20 +39,24 @@ scpc(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = NULL,
   landmark_samples = 20L, cv_tolerance = 0.001)
 
 spur(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
-  q = 15, nrep = NULL, seed = 42L, avc = 0.03, uncond = FALSE,
-  cvs = FALSE, backend = NULL, nthreads = NULL, draws = NULL,
-  tuning_draws = NULL, method = "auto", large_n_seed = 1)
+  q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, avc = 0.03,
+  uncond = FALSE, cvs = FALSE, backend = NULL, nthreads = NULL,
+  draws = NULL, tuning_draws = NULL, method = "auto", large_n_seed = 1)
 
 spurtest(formula, data, test, lon = NULL, lat = NULL, coords_euclidean = NULL,
-  q = 15, nrep = NULL, seed = 42L, backend = NULL, nthreads = NULL,
-  draws = NULL, tuning_draws = NULL)
+  q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, backend = NULL,
+  nthreads = NULL, draws = NULL, tuning_draws = NULL)
 spurtest_i0(formula, data, ...)
 spurtest_i1(formula, data, ...)
 spurtest_i0resid(formula, data, ...)
 spurtest_i1resid(formula, data, ...)
 
 spurhalflife(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
-  q = 15, nrep = NULL, level = 95, normdist = FALSE, seed = 42L,
+  q = 15, nrep = NULL, level = 95, normdist = FALSE, seed = 42,
+  backend = NULL, nthreads = NULL, draws = NULL)
+
+spurhalflife_point(formula, data, h0, lon = NULL, lat = NULL, coords_euclidean = NULL,
+  q = 15, nrep = NULL, level = 95, normdist = FALSE, seed = 42,
   backend = NULL, nthreads = NULL, draws = NULL)
 
 spurtransform(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
@@ -66,6 +72,7 @@ spatial_build_info()
 \method{coef}{scpc}(object, ...)
 \method{confint}{scpc}(object, parm, level = 0.95, ...)
 \method{print}{spatial_spur_halflife}(x, ...)
+\method{print}{spatial_spur_halflife_point}(x, ...)
 \method{print}{spatial_spur_test}(x, ...)
 \method{summary}{spatial_spur_test}(object, ...)
 \method{print}{spatial_spur_pipeline}(x, ...)
@@ -100,8 +107,9 @@ names, depending on the procedure.}
 \item{q}{The number of low-frequency spatial directions.}
 \item{nrep}{Requested simulation draws. Defaults to 100,000 or the width of
 the supplied draw matrix.}
-\item{seed}{Seed for local draws. The caller's R RNG state is restored. Supply
-draw matrices explicitly if the caller uses R's Box-Muller normal generator.}
+\item{nrep_tune}{Optional tuning draw count when seeding diagnostics in the core.}
+\item{seed}{Unsigned 32-bit integer seed in \code{[0, 2^32 - 1]} for core ChaCha20 simulation draws. Caller R RNG state is never read or modified.}
+\item{h0}{Point-null half-life value in \code{[0, Inf]} for \code{spurhalflife_point}.}
 \item{draws, tuning_draws}{Optional matrices with \code{q} rows of independent
 standard Gaussian drivers for inference and tuning. Half-life uses one draw matrix.}
 \item{level}{Confidence level (in percent for \code{spurhalflife}, or as a fraction in \code{(0, 1)} for \code{confint.scpc}).}
@@ -125,7 +133,7 @@ SPUR diagnostics and returns both the levels SCPC fit and the no-intercept
 LBM-GLS transformed SCPC fit; \code{spurtransform} evaluates formula terms or
 variable names on complete cases and returns the augmented data frame; and
 \code{spurhalflife} returns half-life confidence intervals and matrices of confidence
-components with units and normalization using spec 0.5.0; and
+components with units and normalization using spec 0.6.0; and
 \code{spatial_build_info} returns the compiled methods version and provider.
 }
 \examples{

@@ -168,8 +168,41 @@ if (requireNamespace("fixest", quietly = TRUE)) {
 
 set.seed(123)
 before_null <- .Random.seed
-invisible(do.call(spurtest_i0, c(list("x", d), within(opts, { seed <- NULL }))))
-stopifnot(!identical(before_null, .Random.seed))
+assert_error(do.call(spurtest_i0, c(list("x", d), within(opts, { seed <- NULL }))), "seed = NULL")
+stopifnot(identical(before_null, .Random.seed))
+
+# V09-V10 checks: uint32 seed, unequal nrep_tune, spurhalflife_point, strict lm class,
+# separable constant vs full-indicator in spur(), NN 1e15 translation, and metadata attrs.
+u32 <- do.call(spurtest_i0, c(list("x", d, seed = 4294967295, nrep_tune = 31L), opts))
+u32_b <- do.call(spurtest_i0, c(list("x", d, seed = 4294967295, nrep_tune = 31L), opts))
+stopifnot(identical(u32$pvalue, u32_b$pvalue),
+          identical(u32$draw_provenance$b_tuning, 31L),
+          identical(before_null, .Random.seed))
+
+hl_set <- do.call(spurhalflife, c(list("x", d), opts))
+hl_pt <- do.call(spurhalflife_point, c(list("x", d, h0 = hl_set$trace$h_phys[2L]), opts))
+stopifnot(identical(hl_pt$exceedance_count, hl_set$trace$exceedance_count[2L]),
+          identical(hl_pt$pvalue, hl_set$trace$pvalue[2L]),
+          is.logical(hl_set$exact_inf_accepted),
+          is.logical(hl_set$upper_bound_is_inf))
+hl_pt_inf <- do.call(spurhalflife_point, c(list("x", d, h0 = Inf), opts))
+stopifnot(hl_pt_inf$t0 == 1, identical(hl_pt_inf$accepted, hl_set$exact_inf_accepted))
+
+sub_lm <- lm(y ~ x, d)
+class(sub_lm) <- c("custom_lm", "lm")
+assert_error(scpc(sub_lm, d, lon = "lon", lat = "lat", nthreads = 1L), "unweighted lm")
+
+d_sep <- transform(d, my_const = 2.5, g_fac = factor(g))
+sep_pipe <- do.call(spur, c(list(y ~ 0 + my_const + x, d_sep), opts))
+stopifnot(sep_pipe$n_obs == sep_pipe$levels$n_obs, sep_pipe$whitening_rank >= 2L)
+assert_error(do.call(spur, c(list(y ~ 0 + g_fac + x, d_sep), opts)), "separable nonzero constant")
+
+base_1d <- data.frame(s = c(0, 1, 17 / 8), y = c(0, 1, 4))
+shift_1d <- transform(base_1d, s = s + 1e15)
+stopifnot(spurtransform("y", base_1d, coords_euclidean = "s", transformation = "nn", nthreads = 1L)$h_y[1L] == -1,
+          spurtransform("y", shift_1d, coords_euclidean = "s", transformation = "nn", nthreads = 1L)$h_y[1L] == -1)
+tr_meta <- attr(spurtransform("y", d, lon = "lon", lat = "lat", transformation = "lbmgls", nthreads = 1L), "spatial_spur")
+stopifnot(is.numeric(tr_meta$whitening_rank), tr_meta$whitening_rank >= 2L, identical(tr_meta$distance_units, "meters"))
 
 tr_expr <- spurtransform(log(abs(y) + 1) ~ I(x^2), d, lon = "lon", lat = "lat", nthreads = 1L)
 d_manual <- transform(d, logy = log(abs(y) + 1), x2 = x^2)

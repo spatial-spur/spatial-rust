@@ -65,7 +65,7 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   uncond <- .scalar_logical(uncond, "uncond")
   cvs <- .scalar_logical(cvs, "cvs")
   geographic <- .scalar_logical(geographic, "geographic")
-  avc <- .scalar_double(avc, "avc", gt = 0.001, lt = 0.99)
+  avc <- .scalar_double(avc, "avc", gt = 0, lt = 1)
   cv_tolerance <- .scalar_double(cv_tolerance, "cv_tolerance", gt = 0)
   landmarks_val <- .integer_option(landmarks, "landmarks", 2)
   samples_val <- .integer_option(landmark_samples, "landmark_samples")
@@ -106,7 +106,7 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   method <- match.arg(method, c("auto", "exact", "nystrom"))
   if (method == "auto") method <- if (nrow(sites$coords) >= 4500L) "nystrom" else "exact"
   approximate <- method == "nystrom"
-  seed <- if (approximate) as.double(.integer_option(large_n_seed, "large_n_seed", 0, 2^32 - 1))
+  seed <- if (approximate) .uint32_option(large_n_seed, "large_n_seed")
   if (approximate) {
     landmarks_val <- min(landmarks_val, nrow(sites$coords))
   }
@@ -143,7 +143,7 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   out$n_obs <- length(rows)
   out$n_sites <- length(sites$ids)
   out$coordinate_units <- if (is.null(units)) {
-    if (geographic) "fraction of Earth circumference" else "coordinate units"
+    if (geographic) "meters" else "coordinate units"
   } else units
   out$approximation <- if (approximate) {
     list(seed = seed, landmarks = landmarks_val, samples = samples_val)
@@ -168,8 +168,13 @@ print.scpc <- function(x, ...) {
     cat("\nTwo-sided critical values:\n")
     print(x$scpccvs, ...)
   }
+  cat("\nCalibration: status =", x$calibration_status, ", rate_units =", x$rate_units,
+      ", profile =", x$execution$profile_id, "\n")
   if (isTRUE(x$diagnostics$tied_eigenvalues)) {
     cat("\nNote: Leading spatial eigenvalues exhibited a numerical tie.\n")
+  }
+  if ("zero_scpc_variance" %in% x$advisories) {
+    cat("\nNote: One or more coefficients exhibited zero SCPC estimated variance.\n")
   }
   if (identical(x$inference, "conditional_2sls")) {
     cat("\nNote: Conditional 2SLS intervals rely on strong identification; ",
@@ -233,8 +238,13 @@ print.summary.scpc <- function(x, ...) {
     cat("\nTwo-sided critical values:\n")
     print(obj$scpccvs, ...)
   }
+  cat("\nCalibration: status =", obj$calibration_status, "| Rate units:", obj$rate_units,
+      "| Profile:", obj$execution$profile_id, "\n")
   if (isTRUE(obj$diagnostics$tied_eigenvalues)) {
     cat("\nNote: Leading spatial eigenvalues exhibited a numerical tie.\n")
+  }
+  if ("zero_scpc_variance" %in% obj$advisories) {
+    cat("\nNote: One or more coefficients exhibited zero SCPC estimated variance.\n")
   }
   if (identical(obj$inference, "conditional_2sls")) {
     cat("\nNote: Conditional 2SLS intervals rely on strong identification; ",

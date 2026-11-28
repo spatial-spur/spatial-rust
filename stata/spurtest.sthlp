@@ -28,11 +28,13 @@ Levels diagnostics ({cmd:i0}, {cmd:i1}) take a single numeric variable; residual
 {synoptline}
 {synopt :{opt q(#)}}number of low-frequency spatial directions ({cmd:2 <= q < n}); default is {cmd:15}{p_end}
 {synopt :{opt nr:ep(#)}}number of Monte Carlo calibration draws; default is {cmd:100000}{p_end}
-{synopt :{opt seed(#)}}random seed in {cmd:[0, 2147483647]}; default is {cmd:42}{p_end}
+{synopt :{opt nrep_t:une(#)}}number of Monte Carlo draws for alternative tuning; defaults to {opt nrep()}{p_end}
+{synopt :{opt seed(#)}}random seed in {cmd:[0, 4294967295]}; default is {cmd:42}{p_end}
 {synopt :{opt lat:long}}interpret {cmd:s_1}, {cmd:s_2} as latitude and longitude in degrees{p_end}
 {synopt :{opt back:end(string)}}native backend ({cmd:rust} or {cmd:auto}){p_end}
 {synopt :{opt nt:hreads(#)}}thread count override for the Rust backend{p_end}
-{synopt :{opt drawfile(filename)}}precomputed little-endian float64 draws of dimension {cmd:2*q x nrep}{p_end}
+{synopt :{opt drawfile(filename)}}precomputed little-endian float64 inference draws of dimension {cmd:q x nrep} (or legacy {cmd:2*q x nrep}){p_end}
+{synopt :{opt tunefile(filename)}}precomputed little-endian float64 tuning draws of dimension {cmd:q x nrep_tune}{p_end}
 {synoptline}
 {p2colreset}{...}
 
@@ -67,7 +69,8 @@ Levels diagnostics ({cmd:i0}, {cmd:i1}) take a single numeric variable; residual
 {synopt:{cmd:r(ha_param)}}selected normalized alternative scale parameter{p_end}
 {synopt:{cmd:r(tied)}}1 if boundary eigenspaces were tied, 0 otherwise{p_end}
 {synopt:{cmd:r(all_directions)}}1 if all positive directions were retained, 0 otherwise{p_end}
-{synopt:{cmd:r(best_tuning_power)}}estimated power of the selected alternative grid point{p_end}
+{synopt:{cmd:r(best_tuning_power)}, {cmd:r(reference_tuning_power)}}estimated power at selected alternative and reference limit{p_end}
+{synopt:{cmd:r(exceedance_count)}, {cmd:r(reject_01)}, {cmd:r(reject_05)}, {cmd:r(reject_10)}}exact exceedance count and rational level rejection flags{p_end}
 {synopt:{cmd:r(n_obs)}, {cmd:r(n_sites)}}number of observations and sites{p_end}
 {synopt:{cmd:r(q)}, {cmd:r(nrep)}, {cmd:r(tuning_draws)}}test order and simulation draw counts{p_end}
 {synopt:{cmd:r(seed)}}seed used when {opt drawfile()} is not specified{p_end}
@@ -75,8 +78,10 @@ Levels diagnostics ({cmd:i0}, {cmd:i1}) take a single numeric variable; residual
 {p2col 5 24 28 2: Macros}{p_end}
 {synopt:{cmd:r(test)}}test name ({cmd:i0}, {cmd:i1}, {cmd:i0resid}, or {cmd:i1resid}){p_end}
 {synopt:{cmd:r(normalization)}}{cmd:sample diameter}{p_end}
+{synopt:{cmd:r(statistic_normalization)}}{cmd:unit_trace}{p_end}
 {synopt:{cmd:r(coordinate_units)}}{cmd:meters} or {cmd:coordinate units}{p_end}
-{synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(provider)}}Rust runtime metadata{p_end}
+{synopt:{cmd:r(calibration_status)}, {cmd:r(tuning_status)}}calibration and tuning status labels{p_end}
+{synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(profile_id)}, {cmd:r(rng_id)}, {cmd:r(provider)}}Rust runtime and 0.6.0 metadata{p_end}
 
 {p2col 5 24 28 2: Matrices}{p_end}
 {synopt:{cmd:r(cv)}}3x1 matrix of critical values at the 1%, 5%, and 10% levels{p_end}

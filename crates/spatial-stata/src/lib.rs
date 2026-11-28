@@ -19,6 +19,8 @@ fn error_kind_label(kind: ErrorKind) -> &'static str {
         ErrorKind::TiedEigenspace => "tied eigenspace",
         ErrorKind::CalibrationFailed => "calibration failed",
         ErrorKind::DegenerateVariance => "degenerate variance",
+        ErrorKind::ResourceLimit => "resource limit",
+        ErrorKind::NumericalAccuracy => "numerical accuracy",
         ErrorKind::InternalFailure => "internal failure",
     }
 }
@@ -217,9 +219,11 @@ fn handle_build_info(args: &[&str]) -> Result<(), String> {
         return Err("build_info takes no arguments".to_string());
     }
     stata_spi::display(&format!(
-        "spatial-core {} (spec {}, {}, {}-{}, SCPC API {}, SPUR API {})",
+        "spatial-core {} (spec {}, profile {}, rng {}, {}, {}-{}, SCPC API {}, SPUR API {})",
         spatial_core::VERSION,
         spatial_core::SPEC_VERSION,
+        spatial_core::PROFILE_ID,
+        spatial_core::RNG_ID,
         spatial_core::linalg_provider(),
         std::env::consts::ARCH,
         std::env::consts::OS,
@@ -251,7 +255,9 @@ fn dispatch(args: &[&str]) -> Result<(), String> {
         }
         "result_metadata" => {
             stata_spi::save_macro("_native_provider", spatial_core::linalg_provider())?;
-            stata_spi::save_macro("_native_methods", spatial_core::SPEC_VERSION)
+            stata_spi::save_macro("_native_methods", spatial_core::SPEC_VERSION)?;
+            stata_spi::save_macro("_native_profile", spatial_core::PROFILE_ID)?;
+            stata_spi::save_macro("_native_rng", spatial_core::RNG_ID)
         }
         "build_info" => handle_build_info(&args[1..]),
         "spur_i0" => spur_stata::handle_spur_test(&args[1..], spur_stata::SpurTestFlavor::I0),
@@ -263,6 +269,7 @@ fn dispatch(args: &[&str]) -> Result<(), String> {
             spur_stata::handle_spur_test(&args[1..], spur_stata::SpurTestFlavor::I1Resid)
         }
         "spur_halflife" => spur_stata::handle_spur_halflife(&args[1..]),
+        "spur_halflife_point" => spur_stata::handle_spur_halflife_point(&args[1..]),
         "spur_transform" => spur_stata::handle_spur_transform(&args[1..]),
         "spur_pipeline" => spur_stata::handle_spur_pipeline(&args[1..]),
         other => Err(format!("unknown spatial-stata subcommand '{other}'")),
@@ -545,7 +552,7 @@ mod tests {
         assert!((out_euclid.scpcstats[0] - 1.5473280763431876).abs() < 1e-10);
         assert!((out_euclid.scpcstats[12] - 1.4834167407175964).abs() < 1e-10);
 
-        // Stata latlong: s_1=lat, s_2=lon
+        // Stata latlong: s_1=lat, s_2=lon (meter-native 0.6.0)
         let mut coords_lat_lon = Vec::with_capacity(n * 2);
         for pair in coords_lon_lat.chunks_exact(2) {
             coords_lat_lon.extend_from_slice(&[pair[1], pair[0]]);
@@ -554,7 +561,7 @@ mod tests {
             model.prepare_request(p),
             &coords_lat_lon,
             2,
-            Metric::GreatCircleFractionLatLon,
+            Metric::GreatCircleLatLon,
             0.03,
             true,
             Some(2),
@@ -566,7 +573,7 @@ mod tests {
             &coords_lat_lon,
             n,
             2,
-            Metric::GreatCircleFractionLatLon,
+            Metric::GreatCircleLatLon,
         )
         .unwrap();
         let mut dvec_geo = Vec::with_capacity(n * (n - 1) / 2);
@@ -577,8 +584,9 @@ mod tests {
             (spatial_core::calibration::avg_correlation(out_geo.c0, &dvec_geo) - 0.03).abs()
                 < 1e-12
         );
+        let expected_c0_geo = 1396.4193247376622 / spatial_core::EARTH_CIRCUMFERENCE_M;
         assert!(
-            (out_geo.c0 - 1396.4193247376622).abs() < 1.0,
+            (out_geo.c0 - expected_c0_geo).abs() < 1e-8,
             "geo c0={}",
             out_geo.c0
         );
@@ -978,6 +986,7 @@ mod tests {
         let b = [1.2, 0.4];
         let bread = [1.0 / m_obs as f64, 0.0, 0.0, 1.0 / m_obs as f64];
         let design = StataDesign::from_columns(m_obs, p, true, 0, 0, &x_raw, &[]).unwrap();
+        #[allow(deprecated)]
         let loaded = LoadedStataScpc {
             n_sites,
             n_obs: m_obs,

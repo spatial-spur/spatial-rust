@@ -50,11 +50,40 @@ forvalues j = 1/3 {
        (`levels'[`j',5]) (`levels'[`j',6]) (`cvlevels'[`j',1])
 }
 postclose `handles'
-postfile `handles' str8 test double(statistic p ha cv01 cv05 cv10) using diagnostics-stata.dta
+postfile `handles' str20 test double(statistic p ha cv01 cv05 cv10) using diagnostics-stata.dta
 local j = 0
 foreach test in i0 i1 i0resid i1resid {
     local ++j
     post `handles' ("`test'") (`diagnostics'[`j',1]) (`diagnostics'[`j',2]) (`diagnostics'[`j',3]) ///
+      (`cuts'[`j',1]) (`cuts'[`j',2]) (`cuts'[`j',3])
+}
+
+spur y x x2, q(6) nrep(400) nrep_tune(250) seed(42) latlong cvs replace backend(rust) nthreads(1)
+matrix `levels' = r(levels_scpcstats)
+matrix `adjusted' = r(transformed_scpcstats)
+matrix `cvlevels' = r(levels_critical_95)
+matrix `cvadjusted' = r(transformed_critical_95)
+matrix `diagnostics' = r(diagnostics)
+matrix `cuts' = r(diagnostic_cutoffs)
+local q_levels = r(levels_q)
+local q_adjusted = r(transformed_q)
+local n_common = r(n_obs)
+forvalues j = 1/3 {
+    local term : word `j' of x x2 _cons
+    post `stats' ("common_seeded") ("levels") ("`term'") (`n_common') (`q_levels') ///
+       (`levels'[`j',1]) (`levels'[`j',2]) (`levels'[`j',3]) (`levels'[`j',4]) ///
+       (`levels'[`j',5]) (`levels'[`j',6]) (`cvlevels'[`j',1])
+}
+forvalues j = 1/2 {
+    local term : word `j' of x x2
+    post `stats' ("common_seeded") ("adjusted") ("`term'") (`n_common') (`q_adjusted') ///
+       (`adjusted'[`j',1]) (`adjusted'[`j',2]) (`adjusted'[`j',3]) (`adjusted'[`j',4]) ///
+       (`adjusted'[`j',5]) (`adjusted'[`j',6]) (`cvadjusted'[`j',1])
+}
+local j = 0
+foreach test in i0 i1 i0resid i1resid {
+    local ++j
+    post `handles' ("`test'_seeded") (`diagnostics'[`j',1]) (`diagnostics'[`j',2]) (`diagnostics'[`j',3]) ///
       (`cuts'[`j',1]) (`cuts'[`j',2]) (`cuts'[`j',3])
 }
 postclose `handles'
@@ -79,6 +108,22 @@ if `components_raw' > 0 {
         post `handles' (bounds[`i',1]) (bounds[`i',2])
     }
 }
+postclose `handles'
+
+spurhalflife y, q(6) nrep(400) seed(42) latlong normdist backend(rust) nthreads(1)
+local components_s = r(n_components)
+postfile `handles' double(lower upper) using halflife_seeded-stata.dta
+if `components_s' > 0 {
+    matrix bounds = r(components)
+    forvalues i = 1/`components_s' {
+        post `handles' (bounds[`i',1]) (bounds[`i',2])
+    }
+}
+postclose `handles'
+
+spurhalflife y, q(6) nrep(400) seed(42) h0(0.25) latlong normdist backend(rust) nthreads(1)
+postfile `handles' double(p) using halflife_pt-stata.dta
+post `handles' (r(p))
 postclose `handles'
 
 preserve

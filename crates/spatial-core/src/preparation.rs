@@ -837,6 +837,21 @@ pub fn run_fitted_scpc(
         residualize,
     )?;
     out.distance_scale = scale;
+    if scale != 1.0 {
+        out.c0 /= scale;
+        out.cmax /= scale;
+        out.diameter *= scale;
+        for r in &mut out.mesh_rates_phys {
+            *r /= scale;
+        }
+        out.mesh_summary.diameter *= scale;
+        if let Some(ref mut c0p) = out.mesh_summary.c0_phys {
+            *c0p /= scale;
+        }
+        if let Some(ref mut cep) = out.mesh_summary.c_end_phys {
+            *cep /= scale;
+        }
+    }
     let width = out.q + 1;
     out.wfin = inverse
         .into_iter()

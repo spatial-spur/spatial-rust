@@ -1,7 +1,7 @@
 """Inference on a fitted OLS or ordinary 2SLS regression."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from operator import index
 from typing import Any
 
@@ -45,7 +45,7 @@ def real_float(
     lt: float | None = None,
 ) -> float:
     if isinstance(value, (bool, np.bool_, complex, np.complexfloating, str, bytes)):
-        raise ValueError(f"{name} must be a finite real number")
+        raise TypeError(f"{name} must be a finite real number")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
@@ -126,6 +126,25 @@ class SCPCResult:
     distance_scale: float
     tied: bool
     execution: dict
+    diameter: float = 0.0
+    c0_norm: float = 0.0
+    c_end: float = 0.0
+    c_end_norm: float = 0.0
+    colocation_fraction: float = 0.0
+    d_min_norm: float = 0.0
+    distance_units: str = "input_units"
+    rate_units: str = "1/input_units"
+    mesh_rates_norm: FloatMatrix | None = None
+    mesh_rates_phys: FloatMatrix | None = None
+    calibration_status: str = "finite_grid"
+    basis_metadata: dict = field(default_factory=dict)
+    mesh_summary: dict = field(default_factory=dict)
+    advisory_flags: int = 0
+    advisories: tuple[str, ...] = ()
+    reject_95: tuple[bool, ...] = ()
+    cv_loc_bracket: tuple[float, float] = (0.0, 0.0)
+    worst_mesh_index_loc: int = 0
+    worst_mesh_index_coef: tuple[int, ...] = ()
 
     @property
     def backend(self) -> str:
@@ -198,14 +217,27 @@ class SCPCResult:
         if self.scpccvs is not None:
             cvs = pd.DataFrame(self.scpccvs, index=self.coef_names, columns=CV_COLUMNS)
             lines.extend(["", "Two-sided critical values:", cvs.to_string()])
+        lines.extend(
+            [
+                "",
+                (
+                    f"Calibration: status={self.calibration_status}, rate_units={self.rate_units}, "
+                    f"profile={self.execution.get('profile_id', '0.6.0')}."
+                ),
+            ]
+        )
         if self.tied:
             lines.extend(["", "Note: Leading spatial eigenvalues exhibited a numerical tie."])
+        if "zero_scpc_variance" in self.advisories:
+            lines.extend(["", "Note: One or more coefficients exhibited zero SCPC estimated variance."])
         if self.inference == "conditional_2sls":
             lines.extend(
                 [
                     "",
-                    "Note: Conditional 2SLS intervals rely on strong identification; "
-                    "for weak IV, use scalar Anderson-Rubin testing.",
+                    (
+                        "Note: Conditional 2SLS intervals rely on strong identification; "
+                        "for weak IV, use scalar Anderson-Rubin testing."
+                    ),
                 ]
             )
         return "\n".join(lines)
@@ -246,14 +278,14 @@ def scpc(
     site_membership maps each fitted observation to a row of that matrix.
     """
     execution = native_info(backend, nthreads)
-    avc = real_float(avc, "avc", gt=0.001, lt=0.99)
+    avc = real_float(avc, "avc", gt=0.0, lt=1.0)
     cv_tolerance = real_float(cv_tolerance, "cv_tolerance", gt=0.0)
     if (
         not isinstance(uncond, (bool, np.bool_))
         or not isinstance(cvs, (bool, np.bool_))
         or not isinstance(geographic, (bool, np.bool_))
     ):
-        raise ValueError("uncond, cvs, and geographic must be booleans")
+        raise TypeError("uncond, cvs, and geographic must be booleans")
     uncond = bool(uncond)
     cvs = bool(cvs)
     geographic = bool(geographic)
@@ -350,4 +382,23 @@ def scpc(
         out["distance_scale"],
         out["tied"],
         execution,
+        diameter=float(out["diameter"]),
+        c0_norm=float(out["c0_norm"]),
+        c_end=float(out["c_end"]),
+        c_end_norm=float(out["c_end_norm"]),
+        colocation_fraction=float(out["colocation_fraction"]),
+        d_min_norm=float(out["d_min_norm"]),
+        distance_units=out["distance_units"],
+        rate_units=out["rate_units"],
+        mesh_rates_norm=out["mesh_rates_norm"],
+        mesh_rates_phys=out["mesh_rates_phys"],
+        calibration_status=out["calibration_status"],
+        basis_metadata=dict(out["basis_metadata"]),
+        mesh_summary=dict(out["mesh_summary"]),
+        advisory_flags=int(out["advisory_flags"]),
+        advisories=tuple(out["advisories"]),
+        reject_95=tuple(bool(v) for v in out["reject_95"]),
+        cv_loc_bracket=(float(out["cv_loc_bracket"][0]), float(out["cv_loc_bracket"][1])),
+        worst_mesh_index_loc=int(out["worst_mesh_index_loc"]),
+        worst_mesh_index_coef=tuple(int(v) for v in out["worst_mesh_index_coef"]),
     )

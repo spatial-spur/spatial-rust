@@ -3,23 +3,25 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
-
-from reference.spatial import brownian_gls, distances
 from spatial_spur import (
     load_chetty_data,
     spur,
     spurhalflife,
+    spurhalflife_point,
     spurtest_i0,
+    spurtest_i0resid,
     spurtest_i1resid,
     spurtransform,
 )
 
+from reference.spatial import brownian_gls, distances
+
 
 def test_geographic_nearest_neighbors_and_iso_radius():
-    d = pd.DataFrame(dict(lon=-120 + np.arange(17) / 4, lat=0, y=np.arange(17)))
+    d = pd.DataFrame({"lon": -120 + np.arange(17) / 4, "lat": 0, "y": np.arange(17)})
     nn = spurtransform("~y", d, transformation="nn", lon="lon", lat="lat", nthreads=1)
     np.testing.assert_array_equal(nn.h_y, np.r_[-1, np.zeros(15), 1])
-    coords = pd.DataFrame(dict(s=[0.0, 0.0, 1.0, 2.1], y=[2, 6, 9, 10]))
+    coords = pd.DataFrame({"s": [0.0, 0.0, 1.0, 2.1], "y": [2, 6, 9, 10]})
     iso = spurtransform(
         "y", coords, coords_euclidean=["s"], transformation="iso", radius=1, nthreads=1
     )
@@ -29,8 +31,8 @@ def test_geographic_nearest_neighbors_and_iso_radius():
 
 
 def test_stable_neighbors_under_common_offsets():
-    d = pd.DataFrame(dict(s=np.arange(1000), y=(np.arange(1000) % 13) / 8))
-    args = dict(coords_euclidean=["s"], transformation="iso", radius=2000, nthreads=2)
+    d = pd.DataFrame({"s": np.arange(1000), "y": (np.arange(1000) % 13) / 8})
+    args = {"coords_euclidean": ["s"], "transformation": "iso", "radius": 2000, "nthreads": 2}
     ref = spurtransform("y", d, **args)
     np.testing.assert_array_equal(ref.h_y, spurtransform("y", d.assign(y=d.y + 1e12), **args).h_y)
     np.testing.assert_array_equal(spurtransform("y", d.assign(y=1e12), **args).h_y, 0)
@@ -44,7 +46,7 @@ def test_lbmgls_and_pipeline_use_fitted_sample_and_named_inputs():
     d.loc[[4, 5], "y"] = np.nan
     clean = d.dropna()
     expected = brownian_gls(clean[["y", "x"]].to_numpy(), distances(clean[["a", "b"]].to_numpy()))
-    options = dict(coords_euclidean=["a", "b"], backend="rust", nthreads=1)
+    options = {"coords_euclidean": ["a", "b"], "backend": "rust", "nthreads": 1}
     separate = spurtransform("y~x", clean, **options)
     np.testing.assert_allclose(separate[["h_y", "h_x"]], expected, atol=1e-11)
     draws = rng.standard_normal((4, 240))
@@ -70,13 +72,13 @@ def test_pipeline_and_residual_diagnostics_preserve_formula_terms():
         return values**2
 
     draws = rng.standard_normal((4, 240))
-    options = dict(
-        coords_euclidean=["a", "b"],
-        q=4,
-        draws=draws,
-        tuning_draws=rng.standard_normal(draws.shape),
-        nthreads=1,
-    )
+    options = {
+        "coords_euclidean": ["a", "b"],
+        "q": 4,
+        "draws": draws,
+        "tuning_draws": rng.standard_normal(draws.shape),
+        "nthreads": 1,
+    }
     formula = "y ~ C(group) + squared(x)"
     result = spur(formula, data, **options)
     assert result.levels.table.index.tolist() == [
@@ -90,26 +92,36 @@ def test_pipeline_and_residual_diagnostics_preserve_formula_terms():
     direct = spurtest_i1resid(formula, data, **options)
     assert direct.pvalue == result.tests["i1resid"].pvalue
     np.testing.assert_allclose(direct.lr, result.tests["i1resid"].lr)
-    with pytest.raises(ValueError, match="requires a fitted intercept"):
-        spur("y ~ 0 + Intercept + x", data.assign(Intercept=1.0), **options)
+    # Any explicit separable nonzero constant column succeeds in spur().
+    sep = spur("y ~ 0 + my_const + x", data.assign(my_const=2.5), **options)
+    assert sep.levels.n_obs == result.levels.n_obs
+    # Full-indicator parameterization without a separable constant works in residual SPUR tests
+    # but is rejected by the combined spur() workflow.
+    clean_row_check = data.dropna()
+    assert spurtest_i0resid("y ~ 0 + C(group) + x", data, **options).n_obs == len(clean_row_check)
+    with pytest.raises(ValueError, match="separable nonzero constant"):
+        spur("y ~ 0 + C(group) + x", data, **options)
 
 
 def test_half_life_saved_units_and_components():
     d = load_chetty_data().loc[:, ["lat", "lon", "am"]].dropna().iloc[:39]
     draws = np.random.default_rng(14).standard_normal((4, 256))
-    opts = dict(lon="lon", lat="lat", q=4, draws=draws, backend="rust", nthreads=1)
+    opts = {"lon": "lon", "lat": "lat", "q": 4, "draws": draws, "backend": "rust", "nthreads": 1}
     raw = spurhalflife("am", d, **opts)
     normalized = spurhalflife("am", d, normdist=True, **opts)
     assert raw.distance_units == "meters"
-    assert str(normalized).startswith("95% spatial half-life confidence set (sample diameters)")
+    assert str(normalized).startswith(
+        "95% spatial half-life detected numerical confidence set (sample diameters; status="
+    )
     np.testing.assert_allclose(raw.components, normalized.components * raw.max_dist)
     np.testing.assert_allclose(raw.hl_grid, normalized.hl_grid * raw.max_dist)
     assert raw.simulation.tuning_draws == 0
 
 
 def test_i1_gaussian_calibration_against_independent_angular_ratio():
-    from reference.spatial import i1_calibration
     from spatial_spur import spurtest_i1
+
+    from reference.spatial import i1_calibration
 
     rng = np.random.default_rng(713)
     d = pd.DataFrame(rng.normal(size=(36, 3)), columns=["a", "b", "y"])
@@ -124,26 +136,32 @@ def test_i1_gaussian_calibration_against_independent_angular_ratio():
         tuning_draws=normals[4:],
     )
     dmat = distances(d[["a", "b"]].to_numpy())
-    lr, pvalue, cutoffs = i1_calibration(d.y.to_numpy(), dmat, 4, result.ha_param, normals[:4])
+    rate = np.inf if result.alternative_is_exact_limit else result.c_a_norm
+    lr, pvalue, cutoffs = i1_calibration(d.y.to_numpy(), dmat, 4, rate, normals[:4])
     assert result.pvalue == pvalue
     np.testing.assert_allclose(result.lr, lr, rtol=1e-11)
     np.testing.assert_allclose(result.cvalue, cutoffs, rtol=1e-11)
 
 
 def test_nn_tolerance_preserves_ties_and_distinguishes_resolved_neighbors():
-    matrix = np.array([[0, 0], [1, 0], [0, 1], [-1, 0]], dtype=float)
-    theta = 0.381
-    rotation = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
-    options = dict(coords_euclidean=["a", "b"], nthreads=1, transformation="nn")
-    origin = np.array([520_000, 4_510_000])
+    # V09(a): (0, 1, 17/8) with y=(0, 1, 4) shifted by 10^15 preserves exact distances & unique NN.
+    base_1d = pd.DataFrame({"s": [0.0, 1.0, 17.0 / 8.0], "y": [0.0, 1.0, 4.0]})
+    shifted_1d = base_1d.assign(s=base_1d["s"] + 1e15)
+    opts_1d = {"coords_euclidean": ["s"], "transformation": "nn", "nthreads": 1}
+    assert spurtransform("y", base_1d, **opts_1d)["h_y"].iloc[0] == -1.0
+    assert spurtransform("y", shifted_1d, **opts_1d)["h_y"].iloc[0] == -1.0
 
-    def transformed(points):
-        data = pd.DataFrame(points @ rotation + origin, columns=["a", "b"])
-        return spurtransform("y", data.assign(y=[1, -1, 2, -2]), **options).h_y.iloc[0]
-
-    assert transformed(matrix) == pytest.approx(4 / 3)
-    matrix[2:] *= 1.000001
-    assert transformed(matrix) == 2
+    # V09(b): 0.1-degree and 0.01-degree longitude grids preserve two-sided ties under 1e-11 rule.
+    for step in (0.1, 0.01):
+        geo = pd.DataFrame(
+            {"lon": -120.0 + step * np.arange(4), "lat": np.zeros(4), "y": np.arange(4, dtype=float)}
+        )
+        tr = spurtransform("y", geo, lon="lon", lat="lat", transformation="nn", nthreads=1)
+        assert tr["h_y"].iloc[1] == 0.0
+    near_geo = pd.DataFrame(
+        {"lon": [-120.0, -120.0 - 0.1, -120.0 + 0.100001], "lat": np.zeros(3), "y": [10.0, 2.0, 99.0]}
+    )
+    assert spurtransform("y", near_geo, lon="lon", lat="lat", transformation="nn", nthreads=1)["h_y"].iloc[0] == 8.0
 
 
 def test_spur_booleans_nullable_formulas_self_col_and_summaries():
@@ -159,7 +177,7 @@ def test_spur_booleans_nullable_formulas_self_col_and_summaries():
     )
     d.loc[2, "y"] = pd.NA
     d.loc[5, "x"] = pd.NA
-    opts = dict(coords_euclidean=["a", "b"], nthreads=1)
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
 
     with pytest.raises((TypeError, ValueError)):
         spurhalflife("y", d, level=True, q=4, nrep=50, **opts)
@@ -180,14 +198,18 @@ def test_spur_booleans_nullable_formulas_self_col_and_summaries():
         s_res = spur("y ~ x", d, q=4, nrep=80, **opts)
     assert any("unattainable" in str(w.message) for w in caught)
     assert any("few spatial contrasts" in str(w.message) for w in caught)
-    assert t_res.cvalue_mat.shape == (len(t_res.null_grid), 3) and len(t_res.null_grid) >= 75
+    assert t_res.cvalue_mat.shape == (len(t_res.null_grid), 3)
+    assert len(t_res.null_grid) == len(t_res.mesh_rates_norm) + 1 == len(t_res.mesh_is_exact_limit) <= 514
+    assert not any(t_res.mesh_is_exact_limit[:-1])
+    assert t_res.mesh_is_exact_limit[-1]
     assert "P-value:" in t_res.summary() and repr(t_res).startswith("TestResult(")
     assert (
-        "half-life confidence set" in hl_res.summary()
+        "half-life" in hl_res.summary()
         and repr(hl_res).startswith("HalfLifeResult(")
     )
     assert "SPUR diagnostic p-values" in s_res.summary()
     assert s_res.transformed.table.index.tolist() == ["x"]
+    assert s_res.whitening_rank > 0 and s_res.n_excluded == 2
 
 
 def test_spur_rejects_zero_draws_reports_25_draw_power_and_is_row_permutation_invariant():
@@ -199,7 +221,7 @@ def test_spur_rejects_zero_draws_reports_25_draw_power_and_is_row_permutation_in
             "y": np.sin(np.linspace(0.2, 2.7, 24)),
         }
     )
-    opts = dict(coords_euclidean=["s"], q=4, nthreads=1)
+    opts = {"coords_euclidean": ["s"], "q": 4, "nthreads": 1}
     zeros = np.zeros((4, 25))
     valid = np.random.default_rng(11).standard_normal((4, 25))
     for fn in (spurtest_i0, spurtest_i1):
@@ -237,7 +259,7 @@ def test_spur_explicit_draws_are_scale_invariant():
     d["y"] = 0.5 + 1.2 * d["x"] + rng.normal(scale=0.5, size=24)
     draws = rng.standard_normal((4, 100))
     tuning = rng.standard_normal((4, 100))
-    opts = dict(coords_euclidean=["a", "b"], q=4, nthreads=1)
+    opts = {"coords_euclidean": ["a", "b"], "q": 4, "nthreads": 1}
 
     for fn, target in (
         (spurtest_i0, "y"),
@@ -259,3 +281,45 @@ def test_spur_explicit_draws_are_scale_invariant():
     for factor in (1e170, 1e-170):
         hl_scaled = spurhalflife("y", d, draws=draws * factor, **opts)
         np.testing.assert_allclose(hl_scaled.components, hl_base.components, rtol=1e-12, atol=1e-12)
+
+
+def test_v09_v10_core_rng_seed_domain_unequal_tuning_point_null_and_metadata():
+    rng = np.random.default_rng(701)
+    d = pd.DataFrame(
+        {
+            "lon": -120.0 + 0.5 * rng.uniform(size=36),
+            "lat": 35.0 + 0.5 * rng.uniform(size=36),
+            "x": rng.normal(size=36),
+        }
+    )
+    d["y"] = 0.5 + 1.3 * d["x"] + rng.normal(scale=0.4, size=36)
+    opts = {"lon": "lon", "lat": "lat", "q": 4, "nthreads": 1}
+
+    # Seed=None rejected; uint32 boundary 2^32 - 1 accepted; caller NumPy RNG untouched.
+    with pytest.raises(ValueError, match="seed=None"):
+        spurtest_i0("y", d, seed=None, nrep=50, **opts)
+    state_before = np.random.get_state()[1].copy()
+    r1 = spurtest_i0("y", d, seed=2**32 - 1, nrep=60, nrep_tune=25, **opts)
+    r2 = spurtest_i0("y", d, seed=2**32 - 1, nrep=60, nrep_tune=25, **opts)
+    np.testing.assert_array_equal(state_before, np.random.get_state()[1])
+    assert r1.pvalue == r2.pvalue and r1.simulation.tuning_draws == 25
+    assert r1.draw_provenance["b_tuning"] == 25 and r1.draw_provenance["seed"] == 2**32 - 1
+    with pytest.raises(ValueError):
+        spurtest_i0("y", d, seed=2**32, nrep=50, **opts)
+
+    # Point-null matches full confidence-set trace and supports infinity.
+    hl = spurhalflife("y", d, nrep=120, seed=42, **opts)
+    pt = spurhalflife_point("y", d, hl.trace[1]["h_phys"], nrep=120, seed=42, **opts)
+    assert pt.exceedance_count == hl.trace[1]["exceedance_count"]
+    assert pt.pvalue == hl.trace[1]["pvalue"]
+    pt_inf = spurhalflife_point("y", d, np.inf, nrep=120, seed=42, **opts)
+    assert pt_inf.t0 == 1.0 and pt_inf.accepted == hl.exact_inf_accepted
+
+    # Standalone transform metadata and single-sample combined coordinate NA exclusion.
+    tr_lbm = spurtransform("y", d, transformation="lbmgls", lon="lon", lat="lat", nthreads=1)
+    assert tr_lbm.attrs["spatial_spur"]["whitening_rank"] >= 2
+    d_miss = d.copy()
+    d_miss.loc[3, "lon"] = np.nan
+    pipe = spur("y ~ x", d_miss, nrep=60, nrep_tune=25, seed=42, **opts)
+    assert pipe.n_obs == 35 and pipe.n_excluded == 1
+    assert pipe.levels.n_obs == 35 and pipe.transformed.n_obs == 35
