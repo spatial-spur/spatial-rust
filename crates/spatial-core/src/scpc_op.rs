@@ -242,57 +242,46 @@ struct ScpcCommon<'a> {
     proj_u: Option<&'a [f64]>,
     proj_v: Option<&'a [f64]>,
     proj_rank: usize,
+    raw_ols: Option<(&'a [f64], usize, &'a [f64])>,
     cv_tolerance: f64,
     nthreads: Option<usize>,
 }
 
+macro_rules! scpc_common_from {
+    ($r:expr) => {
+        Self {
+            coords: $r.coords,
+            n: $r.n,
+            d: $r.d,
+            metric: $r.metric,
+            avc: $r.avc,
+            uncond: $r.uncond,
+            cvs: $r.cvs,
+            coef: $r.coef,
+            wj: $r.wj,
+            cluster_id: $r.cluster_id,
+            fe_id: $r.fe_id,
+            xj: $r.xj,
+            xjs: $r.xjs,
+            proj_u: $r.proj_u,
+            proj_v: $r.proj_v,
+            proj_rank: $r.proj_rank,
+            raw_ols: None,
+            cv_tolerance: $r.cv_tolerance,
+            nthreads: $r.nthreads,
+        }
+    };
+}
+
 impl<'a> From<&'a ExactScpcRequest<'a>> for ScpcCommon<'a> {
     fn from(r: &'a ExactScpcRequest<'a>) -> Self {
-        Self {
-            coords: r.coords,
-            n: r.n,
-            d: r.d,
-            metric: r.metric,
-            avc: r.avc,
-            uncond: r.uncond,
-            cvs: r.cvs,
-            coef: r.coef,
-            wj: r.wj,
-            cluster_id: r.cluster_id,
-            fe_id: r.fe_id,
-            xj: r.xj,
-            xjs: r.xjs,
-            proj_u: r.proj_u,
-            proj_v: r.proj_v,
-            proj_rank: r.proj_rank,
-            cv_tolerance: r.cv_tolerance,
-            nthreads: r.nthreads,
-        }
+        scpc_common_from!(r)
     }
 }
 
 impl<'a> From<&'a ApproxScpcRequest<'a>> for ScpcCommon<'a> {
     fn from(r: &'a ApproxScpcRequest<'a>) -> Self {
-        Self {
-            coords: r.coords,
-            n: r.n,
-            d: r.d,
-            metric: r.metric,
-            avc: r.avc,
-            uncond: r.uncond,
-            cvs: r.cvs,
-            coef: r.coef,
-            wj: r.wj,
-            cluster_id: r.cluster_id,
-            fe_id: r.fe_id,
-            xj: r.xj,
-            xjs: r.xjs,
-            proj_u: r.proj_u,
-            proj_v: r.proj_v,
-            proj_rank: r.proj_rank,
-            cv_tolerance: r.cv_tolerance,
-            nthreads: r.nthreads,
-        }
+        scpc_common_from!(r)
     }
 }
 
@@ -339,6 +328,7 @@ fn build_conditional_basis(
         proj_u,
         proj_v,
         proj_rank,
+        raw_ols: None,
         cv_tolerance: 0.001,
         nthreads: None,
     };
@@ -487,18 +477,178 @@ fn conditional_basis(
     Ok(wx)
 }
 
+#[derive(Clone, Copy)]
+struct Dd(f64, f64);
+
+impl Dd {
+    const ZERO: Self = Self(0.0, 0.0);
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        let s = self.0 + o.0;
+        let v = s - self.0;
+        let e = (self.0 - (s - v)) + (o.0 - v) + self.1 + o.1;
+        let z = s + e;
+        Self(z, e - (z - s))
+    }
+    #[inline]
+    fn neg(self) -> Self {
+        Self(-self.0, -self.1)
+    }
+    #[inline]
+    fn mul(self, o: Self) -> Self {
+        let p = self.0 * o.0;
+        let e = self.0.mul_add(o.0, -p) + self.0 * o.1 + self.1 * o.0;
+        let z = p + e;
+        Self(z, e - (z - p))
+    }
+    #[inline]
+    fn div(self, o: Self) -> Self {
+        let q1 = self.0 / o.0;
+        let r = self.add(o.neg().mul(Self(q1, 0.0)));
+        Self(q1, 0.0).add(Self(r.0 / o.0, 0.0))
+    }
+}
+
+fn dd_orth_col(
+    q_dd: &[Dd],
+    p: usize,
+    col_limit: usize,
+    v: &mut [Dd],
+    mut r_col: Option<&mut [Dd]>,
+) {
+    for prev in 0..col_limit {
+        let mut dot = Dd::ZERO;
+        for i in 0..v.len() {
+            dot = dot.add(q_dd[i * p + prev].mul(v[i]));
+        }
+        if let Some(ref mut r) = r_col {
+            r[prev * p] = dot;
+        }
+        for i in 0..v.len() {
+            v[i] = v[i].add(q_dd[i * p + prev].mul(dot).neg());
+        }
+    }
+}
+
+fn dd_exact_colocation_zero(
+    wfin: &[f64],
+    common: &ScpcCommon<'_>,
+    locations: &Locations,
+    col_j: usize,
+    x_raw: &[f64],
+    p: usize,
+    bread: &[f64],
+) -> Option<bool> {
+    let xjs = common.xjs?;
+    let k_use = common.coef.len();
+    let n = locations.ids.len();
+    let d_loc = locations.distinct_count();
+    let q = wfin.len().checked_div(n)?.checked_sub(1)?;
+    if x_raw.len() != n * p || bread.len() != k_use * p {
+        return None;
+    }
+    // Group-average B_q to remove binary64 eigensolver noise among co-located rows.
+    let width = q + 1;
+    let mut b_grp = vec![0.0_f64; d_loc * q];
+    let mut g_cnt = vec![0usize; d_loc];
+    for (i, &g) in locations.ids.iter().enumerate() {
+        g_cnt[g] += 1;
+        for c in 0..q {
+            b_grp[g * q + c] += wfin[i * width + 1 + c];
+        }
+    }
+    for g in 0..d_loc {
+        for c in 0..q {
+            b_grp[g * q + c] /= g_cnt[g] as f64;
+        }
+    }
+    // Modified Gram-Schmidt QR of X in double-double precision.
+    let mut q_dd = vec![Dd::ZERO; n * p];
+    let mut r_dd = vec![Dd::ZERO; p * p];
+    for col in 0..p {
+        let mut v: Vec<Dd> = (0..n).map(|i| Dd(x_raw[i * p + col], 0.0)).collect();
+        dd_orth_col(&q_dd, p, col, &mut v, Some(&mut r_dd[col..]));
+        let ss = v.iter().fold(Dd::ZERO, |a, &x| a.add(x.mul(x)));
+        let norm_hi = (ss.0 + ss.1).sqrt();
+        if !norm_hi.is_finite() || norm_hi == 0.0 {
+            return None;
+        }
+        let n0 = Dd(norm_hi, 0.0);
+        let norm = n0.add(ss.add(Dd(-n0.mul(n0).0, -n0.mul(n0).1)).div(n0.add(n0)));
+        r_dd[col * p + col] = norm;
+        for i in 0..n {
+            q_dd[i * p + col] = v[i].div(norm);
+        }
+    }
+    // Recover exact OLS direction X (X^T X)^{-1} e_c from bread_j.
+    let b_row = &bread[col_j * p..(col_j + 1) * p];
+    let xtxb: Vec<f64> = (0..p)
+        .map(|k| {
+            (0..n)
+                .map(|i| {
+                    x_raw[i * p + k] * (0..p).map(|m| x_raw[i * p + m] * b_row[m]).sum::<f64>()
+                })
+                .sum()
+        })
+        .collect();
+    let best_c = (0..p).max_by(|&a, &b| xtxb[a].abs().total_cmp(&xtxb[b].abs()))?;
+    if !xtxb
+        .iter()
+        .enumerate()
+        .all(|(k, &v)| (v - f64::from(k == best_c)).abs() < 1e-6)
+    {
+        return None;
+    }
+    let mut z = vec![Dd::ZERO; p];
+    for i in 0..p {
+        let mut s = if i == best_c { Dd(1.0, 0.0) } else { Dd::ZERO };
+        for k in 0..i {
+            s = s.add(r_dd[k * p + i].mul(z[k]).neg());
+        }
+        z[i] = s.div(r_dd[i * p + i]);
+    }
+    for i in (0..p).rev() {
+        for k in (i + 1)..p {
+            z[i] = z[i].add(r_dd[i * p + k].mul(z[k]).neg());
+        }
+        z[i] = z[i].div(r_dd[i * p + i]);
+    }
+    let xj_dd: Vec<Dd> = (0..n)
+        .map(|i| (0..p).fold(Dd::ZERO, |a, k| a.add(Dd(x_raw[i * p + k], 0.0).mul(z[k]))))
+        .collect();
+
+    let mut grp_sums = vec![Dd::ZERO; d_loc * q];
+    let mut raw_sq = 0.0_f64;
+    for c in 0..q {
+        let mut v: Vec<Dd> = (0..n)
+            .map(|i| xj_dd[i].mul(Dd(b_grp[locations.ids[i] * q + c], 0.0)))
+            .collect();
+        dd_orth_col(&q_dd, p, p, &mut v, None);
+        for (i, &g) in locations.ids.iter().enumerate() {
+            let wx = v[i].mul(Dd(xjs[i * k_use + col_j], 0.0));
+            let val = wx.0 + wx.1;
+            raw_sq += val * val;
+            grp_sums[g * q + c] = grp_sums[g * q + c].add(wx);
+        }
+    }
+    Some(scaled_norm(grp_sums.iter().map(|d| (d.0 + d.1).abs())) <= 1e-26 * raw_sq.sqrt())
+}
+
 /// Detect algebraic co-location group cancellation in conditional weights before root finding
 /// or covariance projection (`spec/0.6.0/scpc.md` §5, `verification.md` V02).
+#[allow(clippy::too_many_arguments)]
 fn check_colocation_group_degeneracy(
     wx: &[f64],
-    n: usize,
-    width: usize,
+    wfin: &[f64],
+    common: &ScpcCommon<'_>,
+    col_j: usize,
     locations: &Locations,
-    coef_idx: usize,
+    width: usize,
 ) -> Result<(), CoreError> {
     if width <= 1 {
         return Ok(());
     }
+    let n = common.n;
     let d_loc = locations.distinct_count();
     let mut group_sums = vec![0.0_f64; d_loc * width];
     for (i, &g) in locations.ids.iter().enumerate() {
@@ -514,8 +664,22 @@ fn check_colocation_group_degeneracy(
     if num_group_norm > 0.0
         && den_group_frob <= 64.0 * f64::EPSILON * (n as f64).sqrt() * den_raw_frob
     {
-        return Err(CoreError::calibration("SCPC conditional benchmark has zero denominator variance and positive numerator variance").with_message(format!(
-            "Coefficient {coef_idx}: conditional denominator weights sum to zero within every co-location group (positive numerator variance, zero denominator variance across all decays)."
+        let algebraically_zero = match common.raw_ols {
+            Some((x_raw, p, bread)) => {
+                dd_exact_colocation_zero(wfin, common, locations, col_j, x_raw, p, bread)
+            }
+            None => Some(den_group_frob == 0.0),
+        };
+        if algebraically_zero == Some(true) {
+            return Err(CoreError::calibration("SCPC conditional benchmark has zero denominator variance and positive numerator variance").with_message(format!(
+                "Coefficient {col_j}: conditional denominator weights sum to zero within every co-location group (positive numerator variance, zero denominator variance across all decays)."
+            )));
+        }
+        return Err(CoreError::numerical_accuracy(
+            "conditional denominator variance at co-location limit is too small to resolve in binary64",
+        ).with_message(format!(
+            "Coefficient {col_j}: co-location group denominator sums are nonzero or unresolved within binary64 tolerance (ratio {:.3e}).",
+            den_group_frob / den_raw_frob.max(f64::MIN_POSITIVE)
         )));
     }
     Ok(())
@@ -951,7 +1115,7 @@ fn project_conditional_weights(
     let width = q + 1;
     let project_col = |j, host: Option<&Residualize<'_>>| {
         let wx = conditional_basis(wfin, q, common, &xj, xjs, j, host)?;
-        check_colocation_group_degeneracy(&wx, common.n, width, geom.locations(), j)?;
+        check_colocation_group_degeneracy(&wx, wfin, common, j, geom.locations(), width)?;
         Ok(normalize_covariance_basis(wx))
     };
     if residualize.is_some() {
@@ -1159,31 +1323,35 @@ fn run_scpc_with_projection(
     finish_scpc_pipeline(phase1, &common, residualize)
 }
 
-/// Run the full exact SCPC inference pipeline in one call.
 #[cfg(test)]
 pub fn run_exact_scpc(req: &ExactScpcRequest<'_>) -> Result<ScpcOutput, CoreError> {
-    run_exact_scpc_with_projection(req, None)
+    run_scpc_with_projection(req.into(), ScpcMode::Exact, None)
 }
 
-pub fn run_exact_scpc_with_projection(
+pub(crate) fn run_exact_scpc_prepared(
     req: &ExactScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
+    raw_ols: Option<(&[f64], usize, &[f64])>,
 ) -> Result<ScpcOutput, CoreError> {
-    run_scpc_with_projection(req.into(), ScpcMode::Exact, residualize)
+    let mut common: ScpcCommon<'_> = req.into();
+    common.raw_ols = raw_ols;
+    run_scpc_with_projection(common, ScpcMode::Exact, residualize)
 }
 
-/// Run the full approximate (Nyström) SCPC inference pipeline in one call.
 #[cfg(test)]
 pub fn run_approx_scpc(req: &ApproxScpcRequest<'_>) -> Result<ScpcOutput, CoreError> {
-    run_approx_scpc_with_projection(req, None)
+    run_approx_scpc_prepared(req, None, None)
 }
 
-pub fn run_approx_scpc_with_projection(
+pub(crate) fn run_approx_scpc_prepared(
     req: &ApproxScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
+    raw_ols: Option<(&[f64], usize, &[f64])>,
 ) -> Result<ScpcOutput, CoreError> {
+    let mut common: ScpcCommon<'_> = req.into();
+    common.raw_ols = raw_ols;
     run_scpc_with_projection(
-        req.into(),
+        common,
         ScpcMode::Nystrom {
             seed: req.seed,
             landmarks: req.landmarks,

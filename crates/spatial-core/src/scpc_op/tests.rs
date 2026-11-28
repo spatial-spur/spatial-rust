@@ -2102,32 +2102,29 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
     assert_eq!(crate::calibration::calibrate_geometry_calls(), 1);
 
     crate::calibration::reset_calibrate_geometry_calls();
-    let out_nystrom = run_approx_scpc_with_projection(
-        &ApproxScpcRequest {
-            coords: &coords,
-            n,
-            d: 1,
-            metric: Metric::Euclidean,
-            avc: 0.002,
-            uncond: true,
-            cvs: false,
-            coef: &[0.0],
-            wj: &wj,
-            cluster_id: None,
-            fe_id: None,
-            xj: None,
-            xjs: None,
-            proj_u: None,
-            proj_v: None,
-            proj_rank: 0,
-            landmarks: 60,
-            samples: 2,
-            seed: 1,
-            cv_tolerance: 0.001,
-            nthreads: Some(1),
-        },
-        None,
-    )
+    let out_nystrom = run_approx_scpc(&ApproxScpcRequest {
+        coords: &coords,
+        n,
+        d: 1,
+        metric: Metric::Euclidean,
+        avc: 0.002,
+        uncond: true,
+        cvs: false,
+        coef: &[0.0],
+        wj: &wj,
+        cluster_id: None,
+        fe_id: None,
+        xj: None,
+        xjs: None,
+        proj_u: None,
+        proj_v: None,
+        proj_rank: 0,
+        landmarks: 60,
+        samples: 2,
+        seed: 1,
+        cv_tolerance: 0.001,
+        nthreads: Some(1),
+    })
     .unwrap();
     assert!(
         out_nystrom.basis_metadata.q_requested > INITIAL_PREFIX_LIMIT,

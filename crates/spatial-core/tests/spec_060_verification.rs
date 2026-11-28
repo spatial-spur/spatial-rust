@@ -518,6 +518,15 @@ fn v02_four_site_conditional_degeneracy_fails_upfront_with_calibration_failed() 
     let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::CalibrationFailed);
 
+    // Perturbing x_0 by 2^-45 gives provably nonzero group sums (~2.84e-16): must NOT report CalibrationFailed.
+    let mut x_pert = x;
+    x_pert[1] = 1.0 + 2.0_f64.powi(-45);
+    let res_pert = scpc_exact_ols(&coords, 1, &x_pert, &y, 0.5, false);
+    if let Err(ref e) = res_pert {
+        assert_ne!(e.kind(), ErrorKind::CalibrationFailed, "got {e:?}");
+        assert_eq!(e.kind(), ErrorKind::NumericalAccuracy);
+    }
+
     // Blocker #1 regression: 7 Euclidean sites with 1e-17 separation must keep all 7 distinct sites in Nystrom.
     let coords7 = [0.0, 1e-17, 0.2, 0.4, 0.6, 0.8, 1.0];
     let x7: Vec<f64> = coords7.iter().flat_map(|&s| [1.0, s]).collect();

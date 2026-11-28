@@ -1,8 +1,8 @@
 //! Regression-side preparation for exact and Nyström SCPC. All matrices are row-major.
 
 use crate::scpc_op::{
-    run_approx_scpc_with_projection, run_exact_scpc_with_projection, ApproxScpcRequest,
-    ExactScpcRequest, Residualize,
+    run_approx_scpc_prepared, run_exact_scpc_prepared, ApproxScpcRequest, ExactScpcRequest,
+    Residualize,
 };
 use crate::{checked_len, linalg, nystrom::normalize_coords, CoreError, Metric, ScpcOutput};
 
@@ -767,6 +767,12 @@ pub fn run_fitted_scpc(
     if within_design {
         prep.fixed_effects = None;
     }
+    let raw_ols = (prep.instruments.is_none()
+        && fe_id.is_none()
+        && residualize.is_none()
+        && prep.cluster_ids.is_none())
+    .then(|| prep.design.map(|x| (x, prep.design_cols, prep.bread)))
+    .flatten();
     let inputs = prepare_scpc_inputs(prep)?;
     let ScpcGeometry::Nystrom {
         seed,
@@ -774,7 +780,7 @@ pub fn run_fitted_scpc(
         samples,
     } = options.geometry
     else {
-        return run_exact_scpc_with_projection(
+        return run_exact_scpc_prepared(
             &ExactScpcRequest {
                 coords,
                 n,
@@ -796,9 +802,20 @@ pub fn run_fitted_scpc(
                 nthreads: options.nthreads,
             },
             residualize,
+            raw_ols,
         );
     };
     let (coords, perm) = normalize_coords(coords, n, d, metric)?;
+    let raw_ols_perm = raw_ols.map(|(x, p, bread)| {
+        let xp: Vec<f64> = perm
+            .iter()
+            .flat_map(|&old| x[old * p..(old + 1) * p].iter().copied())
+            .collect();
+        (xp, p, bread)
+    });
+    let raw_ols_ref = raw_ols_perm
+        .as_ref()
+        .map(|(xp, p, bread)| (xp.as_slice(), *p, *bread));
     let wj: Vec<_> = perm
         .iter()
         .flat_map(|&old| inputs.wj[old * k..(old + 1) * k].iter().copied())
@@ -811,7 +828,7 @@ pub fn run_fitted_scpc(
     let cluster_ids = prep.cluster_ids.map_or(inverse.clone(), |ids| {
         ids.iter().map(|&g| inverse[g]).collect()
     });
-    let mut out = run_approx_scpc_with_projection(
+    let mut out = run_approx_scpc_prepared(
         &ApproxScpcRequest {
             coords: &coords,
             n,
@@ -836,6 +853,7 @@ pub fn run_fitted_scpc(
             samples,
         },
         residualize,
+        raw_ols_ref,
     )?;
     let width = out.q + 1;
     out.wfin = inverse
