@@ -20,7 +20,9 @@ def main():
     args = parser.parse_args()
     if git("status", "--porcelain"):
         parser.error("commit the source tree before recording release artifacts")
-    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    version = tomllib.loads((ROOT / "crates" / "spatial-py" / "Cargo.toml").read_text())[
+        "package"
+    ]["version"]
     spec = (ROOT / "spec" / "VERSION").read_text().strip()
     manifest = {
         "source_revision": git("rev-parse", "HEAD"),

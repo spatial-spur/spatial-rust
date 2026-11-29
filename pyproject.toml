@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "spatial-spur"
-version = "0.6.0"
+dynamic = ["version"]
 description = "Spatial correlation-robust inference and spatial unit root diagnostics"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,13 +17,11 @@ authors = [
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
-  "Programming Language :: Python :: 3.14",
   "Programming Language :: Rust",
   "Topic :: Scientific/Engineering :: Mathematics",
 ]
@@ -46,6 +44,20 @@ python-source = "python"
 python-packages = ["spatial_spur"]
 locked = true
 sdist-generator = "git"
+exclude = [
+  "crates/spatial-stata/c/**",
+  "crates/spatial-stata/Makefile",
+  "crates/spatial-stata/build_windows.ps1",
+  "r/**",
+  "stata/**",
+  "spec/**",
+  "fixtures/**",
+  "scripts/**",
+  ".agents/**",
+  ".github/**",
+  "MILESTONE_1_HANDOFF.md",
+  "AGENTS.md",
+]
 
 [tool.ruff]
 line-length = 100

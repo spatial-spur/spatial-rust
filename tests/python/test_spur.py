@@ -366,3 +366,23 @@ def test_v09_v10_core_rng_seed_domain_unequal_tuning_point_null_and_metadata():
     assert not hl_ov_phys.exact_inf["accepted"]
     assert "endpoint_resolution_limit" in hl_ov_phys.advisories
     assert any("endpoint" in str(w.message).lower() for w in ov_warn)
+
+
+def test_python_api_packaging_hygiene():
+    import spatial_spur
+
+    assert spatial_spur.__version__ == spatial_spur.build_info()["package_version"]
+    rng = np.random.default_rng(7)
+    df = pd.DataFrame(
+        {
+            "x": np.arange(6.0),
+            "y": np.arange(6.0) + rng.normal(scale=0.1, size=6),
+            "lon": rng.uniform(-1.0, 1.0, size=6),
+            "lat": rng.uniform(-1.0, 1.0, size=6),
+        }
+    )
+    with pytest.raises(ValueError, match="sequence of column names"):
+        spatial_spur.standardize(df, "xy")
+    res = spur("y ~ x", df, lon="lon", lat="lat", q=2, nrep=19, nrep_tune=19, seed=1, nthreads=1)
+    assert str(res) == res.summary()
+    assert "PipelineResult(" in repr(res)

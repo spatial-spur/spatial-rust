@@ -1,7 +1,5 @@
 """Spatial correlation-robust inference and spatial unit root diagnostics."""
 
-from importlib.metadata import PackageNotFoundError, version
-
 from ._native import TiedEigenspaceError, build_info
 from .scpc import SCPCResult, scpc
 from .spur import (
@@ -23,10 +21,7 @@ from .spur import (
     standardize,
 )
 
-try:
-    __version__ = version("spatial-spur")
-except PackageNotFoundError:
-    __version__ = build_info().get("package_version", "0.6.0")
+__version__ = build_info()["package_version"]
 
 __all__ = [
     "HalfLifePointResult",

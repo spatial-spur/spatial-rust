@@ -259,6 +259,15 @@ class PipelineResult:
             f"Levels\n{self.levels.summary()}\n\nTransformed\n{self.transformed.summary()}"
         )
 
+    def __str__(self) -> str:
+        return self.summary()
+
+    def __repr__(self) -> str:
+        return (
+            f"PipelineResult(n_obs={self.n_obs}, n_excluded={self.n_excluded}, "
+            f"whitening_rank={self.whitening_rank}, tests={list(self.tests)})"
+        )
+
 
 def _draw_blocks(q, nrep, nrep_tune, seed, draws, tuning_draws, *, tune, rng_id=None):
     q = integer(q, "q", 2)
@@ -1017,6 +1026,8 @@ def load_chetty_data() -> pd.DataFrame:
 def standardize(data: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
     """Center and scale columns using their sample standard deviations."""
     _require_dataframe(data)
+    if isinstance(columns, str):
+        raise ValueError("columns must be a sequence of column names")
     cols = list(columns)
     missing = [col for col in cols if col not in data]
     if missing:

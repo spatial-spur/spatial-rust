@@ -32,7 +32,7 @@ The Stata link script supports macOS and Linux. The Windows linker is
 `crates/spatial-stata/build_windows.ps1`. Use the Stata bundle tested for
 your runtime and architecture. CI builds Python ABI3 wheels for CPython 3.11
 and later on macOS, manylinux x86-64, and Windows x86-64. The runtime validation
-in this branch uses Apple Silicon. See [release validation](docs/releasing.md).
+in this branch uses Apple Silicon. See [release validation](https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md).
 
 ## Fit once and supply the locations
 
@@ -90,7 +90,7 @@ The full geometry and Nyström approximation are explicit choices. Approximate
 results include the seed and landmark settings. An exact run has no
 approximation seed.
 
-The [current methods and support matrix](spec/0.6.0/README.md) describe the
+The [current methods and support matrix](https://github.com/spatial-spur/spatial-rust/blob/main/spec/0.6.0/README.md) describe the
 statistical scope, model requirements, geometry, and randomization. The
-[release instructions](docs/releasing.md) cover clean installations and
+[release instructions](https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md) cover clean installations and
 cross-language verification.
