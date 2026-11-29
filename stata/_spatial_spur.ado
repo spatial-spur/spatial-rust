@@ -46,6 +46,7 @@ program _spatial_spur, rclass
         syntax , VARS(string) SAMPLE(varname) COMMAND(string)
         plugin call _spatial_spur_plugin `vars' if `sample', `command'
         if "`native_cal_status'" != "" return local cal_status "`native_cal_status'"
+        if "`native_cal_criterion'" != "" return local cal_criterion "`native_cal_criterion'"
         if "`native_tune_status'" != "" return local tune_status "`native_tune_status'"
         if "`native_dist_units'" != "" return local dist_units "`native_dist_units'"
         if "`native_rate_units'" != "" return local rate_units "`native_rate_units'"

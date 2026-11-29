@@ -33,6 +33,21 @@ fn load_bench_200_spur() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     (y, x_in, coords)
 }
 
+#[test]
+fn brownian_basis_counts_multiple_retained_tied_blocks() {
+    let n = 12;
+    let coords: Vec<_> = (0..n)
+        .flat_map(|i| {
+            let theta = std::f64::consts::TAU * i as f64 / n as f64;
+            [theta.cos(), theta.sin()]
+        })
+        .collect();
+    let geom = SpurGeometry::from_coords(&coords, n, 2, Metric::Euclidean).unwrap();
+    let (_, meta, tied) = select_leading_basis(&geom.sigma_lbm_dm().unwrap(), &geom, 4).unwrap();
+    assert!(tied);
+    assert_eq!(meta.retained_tie_count, 2);
+}
+
 // Build an explicit transformation matrix as an independent reference for
 // the streamed NN/ISO operations, including their parallel path.
 fn dense_neighbor_reference(req: &SpurTransformRequest<'_>) -> Vec<f64> {
@@ -2009,10 +2024,11 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
         crate::basis::dense_eigenpairs(&mut geom_big.sigma_lbm_dm().unwrap(), n_big, n_big)
             .unwrap();
     let (r_pipe, _, _) = select_leading_subspace(
-        &decomp.values[..q_big],
-        &decomp.vectors[..q_big * n_big],
-        decomp.values.get(q_big).copied(),
+        &decomp.values,
+        &decomp.vectors,
+        None,
         &geom_big,
+        q_big,
     )
     .unwrap();
     let (r_ind, _, _) =
@@ -2045,6 +2061,8 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
         nthreads: Some(1),
     })
     .unwrap();
+    assert_eq!(pipe.i0.basis_metadata.total_positive_rank, Some(n_big - 1));
+    assert_eq!(pipe.i1.basis_metadata.positive_rank_lower_bound, n_big - 1);
     let i0_ind = run_spur_i0(&SpurRequest {
         coords: &coords_big,
         n: n_big,

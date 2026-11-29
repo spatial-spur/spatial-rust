@@ -124,7 +124,8 @@ It takes the immediately preceding unweighted {cmd:regress}, one-way {cmd:areg} 
 {synopt:{cmd:e(c_end)}, {cmd:e(cmax)}}single-mesh upper scale endpoint ({cmd:e(cmax)} compatibility alias){p_end}
 {synopt:{cmd:e(cv)}}reported 95% critical value (last printed coefficient){p_end}
 {synopt:{cmd:e(q)}}number of SCPC low-frequency principal components selected{p_end}
-{synopt:{cmd:e(tied)}}1 if boundary eigenvalues were tied, 0 otherwise{p_end}
+{synopt:{cmd:e(tied)}}1 if any retained eigenvalue block is tied, 0 otherwise{p_end}
+{synopt:{cmd:e(retained_tie_count)}}number of complete retained tied eigenvalue blocks{p_end}
 {synopt:{cmd:e(n_obs)}}number of regression observations{p_end}
 {synopt:{cmd:e(n_sites)}}number of spatial sites{p_end}
 {synopt:{cmd:e(distance_scale)}}internal distance normalization scale{p_end}
@@ -133,6 +134,7 @@ It takes the immediately preceding unweighted {cmd:regress}, one-way {cmd:areg} 
 {synopt:{cmd:e(d_min_norm)}}minimum normalized positive pairwise distance{p_end}
 {synopt:{cmd:e(advisory_flags)}}core advisory bitmask{p_end}
 {synopt:{cmd:e(avc)}}requested average correlation{p_end}
+{synopt:{cmd:e(calibration_residual)}}achieved minus requested average correlation{p_end}
 {synopt:{cmd:e(cv_tolerance)}}critical-value solver tolerance{p_end}
 {synopt:{cmd:e(seed)}, {cmd:e(landmarks)}, {cmd:e(landmark_samples)}}Nyström settings (stored when {cmd:method(nystrom)} is used){p_end}
 
@@ -144,6 +146,7 @@ It takes the immediately preceding unweighted {cmd:regress}, one-way {cmd:areg} 
 {synopt:{cmd:e(profile_id)}, {cmd:e(rng_id)}}0.6.0 numerical profile and RNG identifier{p_end}
 {synopt:{cmd:e(provider)}}linear algebra provider reported by the Rust core{p_end}
 {synopt:{cmd:e(calibration_status)}}decay calibration status label{p_end}
+{synopt:{cmd:e(calibration_criterion)}}stopping criterion of the decay solver{p_end}
 {synopt:{cmd:e(distance_units)}, {cmd:e(rate_units)}}canonical distance and decay-rate units{p_end}
 {synopt:{cmd:e(spatial_cluster)}}clustering variable name if clustered{p_end}
 {synopt:{cmd:e(coordinate_units)}}coordinate distance units{p_end}
@@ -151,6 +154,7 @@ It takes the immediately preceding unweighted {cmd:regress}, one-way {cmd:areg} 
 {p2col 5 22 26 2: Matrices}{p_end}
 {synopt:{cmd:e(scpcstats)}}table with columns {cmd:coef se t p ci_lower ci_upper}{p_end}
 {synopt:{cmd:e(critical_95)}}95% critical values per reported coefficient{p_end}
+{synopt:{cmd:e(calibration_bracket_norm)}}final bracket for the normalized decay rate{p_end}
 {synopt:{cmd:e(scpccvs)}}critical values ({cmd:cv32 cv10 cv05 cv01}) when {opt cvs} is specified{p_end}
 {synopt:{cmd:e(W)}, {cmd:e(site_rows)}}site projection weights and row indices when {opt weights} is specified{p_end}
 {p2colreset}{...}

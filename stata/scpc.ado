@@ -223,10 +223,10 @@ program scpc, eclass sortpreserve
     quietly summarize `depvar_mat' if `esample', meanonly
     local y_scale = cond(missing(r(min)) | missing(r(max)), 0, max(abs(r(min)), abs(r(max))))
     local y_scale_arg = trim(string(`y_scale', "%21.16g"))
-    tempname table cuts crit meta w site_rows
+    tempname table cuts crit meta w site_rows cal_bracket
     matrix `table' = J(`report',6,.)
     matrix `crit' = J(`report',1,.)
-    matrix `meta' = J(1,13,.)
+    matrix `meta' = J(1,17,.)
     local cuts_arg _
     if `cv' {
         matrix `cuts' = J(`report',4,.)
@@ -238,6 +238,7 @@ program scpc, eclass sortpreserve
     _spatial_spur invoke, vars("`coords' `residual' `groups' `regressors' `excluded'") sample(`esample') ///
         command(`"fitted_scpc `d' `p' `report' `has_cons' `endog_count' `nz' `cl' `ll' `avc_arg' `un' `cv' "`nthreads'" `method' `seed_arg' `landmarks' `samples' `tolerance_arg' `subset' `table' `cuts_arg' `crit' `meta' "`weights_path'" `y_scale_arg'"')
     local native_cal_status "`r(cal_status)'"
+    local native_cal_criterion "`r(cal_criterion)'"
     local native_dist_units "`r(dist_units)'"
     local native_rate_units "`r(rate_units)'"
 
@@ -331,6 +332,10 @@ program scpc, eclass sortpreserve
     ereturn scalar colocation_fraction = `meta'[1,10]
     ereturn scalar d_min_norm = `meta'[1,11]
     ereturn scalar advisory_flags = `meta'[1,13]
+    ereturn scalar calibration_residual = `meta'[1,14]
+    matrix `cal_bracket' = (`meta'[1,15], `meta'[1,16])
+    ereturn matrix calibration_bracket_norm = `cal_bracket'
+    ereturn scalar retained_tie_count = `meta'[1,17]
     ereturn scalar avc = `avc'
     ereturn scalar cv_tolerance = `tolerance'
     ereturn scalar nthreads_requested = `nthreads'
@@ -348,6 +353,7 @@ program scpc, eclass sortpreserve
     ereturn local rng_id "`rng_id'"
     ereturn local provider "`provider'"
     ereturn local calibration_status "`native_cal_status'"
+    ereturn local calibration_criterion "`native_cal_criterion'"
     ereturn local distance_units "`native_dist_units'"
     ereturn local rate_units "`native_rate_units'"
     ereturn local spatial_cluster "`cluster'"

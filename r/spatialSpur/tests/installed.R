@@ -22,6 +22,9 @@ stopifnot(identical(one$scpcstats, two$scpcstats), one$n_obs == sum(!is.na(d$y))
           identical(one$observations, rownames(d)[!is.na(d$y)]),
           max(abs(one$critical_95 - one$scpccvs[, "5%"])) < 1e-12,
           identical(one$execution$spec_version, spatial_build_info()$spec_version))
+cal <- one$mesh_summary$calibration
+stopifnot(abs(cal$residual) < 1e-12, nzchar(cal$criterion),
+          cal$bracket_norm[1] <= one$c0_norm, one$c0_norm <= cal$bracket_norm[2])
 
 with_alias <- transform(d, alias = 2 * x)
 for (uncond in c(FALSE, TRUE)) {

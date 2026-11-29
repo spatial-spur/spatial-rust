@@ -157,10 +157,11 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
         write_matrix(cutoffs, k, 4, cvs)?;
     }
     write_matrix(effective, k, 1, &output.critical_95)?;
+    let calibration = output.mesh_summary.calibration.ok_or("SCPC decay calibration is missing")?;
     write_matrix(
         meta,
         1,
-        13,
+        17,
         &[
             output.c0,
             output.cmax,
@@ -175,9 +176,14 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
             output.d_min_norm,
             f64::from(output.calibration_status as u32),
             f64::from(output.advisory_flags.0),
+            calibration.residual,
+            calibration.bracket[0],
+            calibration.bracket[1],
+            output.basis_metadata.retained_tie_count as f64,
         ],
     )?;
     save_macro("_native_cal_status", output.calibration_status.as_str())?;
+    save_macro("_native_cal_criterion", calibration.criterion.as_str())?;
     save_macro("_native_dist_units", output.distance_units.as_str())?;
     save_macro("_native_rate_units", output.rate_units.as_str())?;
     if weights_file != "_" {

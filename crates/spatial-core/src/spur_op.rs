@@ -745,7 +745,7 @@ fn select_leading_basis(
 ) -> Result<(Vec<f64>, BasisMetadata, bool), CoreError> {
     let n = geom.n;
     let eigen = basis::symmetric_eigenpairs_with_op_size(sigdm, n, q, n)?;
-    select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom)
+    select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)
 }
 
 fn select_leading_subspace(
@@ -753,20 +753,20 @@ fn select_leading_subspace(
     vectors: &[f64],
     next: Option<f64>,
     geom: &SpurGeometry<'_>,
+    q: usize,
 ) -> Result<(Vec<f64>, BasisMetadata, bool), CoreError> {
     let n = geom.n;
-    let q = values.len();
     let lead = values[0];
     let pos_thresh = positive_eigen_threshold(lead, n);
-    let rank_in_prefix = values.iter().take_while(|&&v| v > pos_thresh).count();
-    if rank_in_prefix < q {
+    let observed_rank = values.partition_point(|&v| v > pos_thresh);
+    if observed_rank < q {
         return Err(CoreError::invalid_input("insufficient positive rank").with_message(format!(
-            "SPUR covariance basis has insufficient positive rank for requested q={q} (positive rank {rank_in_prefix}, lambda_max={lead:.3e}, tau_floor={:.3e}). {}",
+            "SPUR covariance basis has insufficient positive rank for requested q={q} (positive rank {observed_rank}, lambda_max={lead:.3e}, tau_floor={:.3e}). {}",
             basis::tau_floor(n),
             geom.site_summary()
         )));
     }
-    let blocks = basis::positive_blocks(values, next, n);
+    let blocks = basis::positive_blocks(&values[..q], values.get(q).copied().or(next), n);
     if blocks.cutoff_tied {
         return Err(
             CoreError::tied("requested q splits a tied eigenspace").with_message(format!(
@@ -784,19 +784,15 @@ fn select_leading_subspace(
             r[i * q + col_idx] = val;
         }
     }
-    let (lb, total_pos, all_pos) = if blocks.more_positive {
-        (q + 1, None, Some(false))
-    } else {
-        (q, Some(q), Some(true))
-    };
+    let more_positive = next.is_some_and(|v| v > pos_thresh);
     let meta = BasisMetadata {
         kind: BasisKind::Exact,
         q_requested: q,
         q_effective: q,
-        positive_rank_lower_bound: lb,
-        total_positive_rank: total_pos,
-        all_positive_directions_used: all_pos,
-        retained_tie_count: usize::from(blocks.tied),
+        positive_rank_lower_bound: observed_rank + usize::from(more_positive),
+        total_positive_rank: (!more_positive).then_some(observed_rank),
+        all_positive_directions_used: Some(!more_positive && q == observed_rank),
+        retained_tie_count: basis::retained_tie_count(&blocks.ends, q),
     };
     Ok((r, meta, blocks.tied))
 }
@@ -1748,10 +1744,11 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
         let decomposition = basis::dense_eigenpairs(&mut sigdm_lbm, req.n, req.n)?;
         drop(sigdm_lbm);
         let (basis_r, meta, tied) = select_leading_subspace(
-            &decomposition.values[..req.q],
-            &decomposition.vectors[..req.q * req.n],
-            decomposition.values.get(req.q).copied(),
+            &decomposition.values,
+            &decomposition.vectors,
+            None,
             &geom,
+            req.q,
         )?;
         let (mr, om_bm) = lbm_mr_and_omega(&geom, &basis_r, req.q)?;
         let (transformed_vars, whitening_rank) = apply_lbmgls_eigen_with_rank(

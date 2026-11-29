@@ -36,6 +36,12 @@ in this branch uses Apple Silicon. See [release validation](https://github.com/s
 
 ## Fit once and supply the locations
 
+SCPC exposes the decay solver's achieved average correlation, residual, stopping
+criterion, and final normalized-rate bracket in `mesh_summary["calibration"]`
+in Python and `mesh_summary$calibration` in R. Stata stores the residual,
+criterion, and bracket in `e(calibration_residual)`, `e(calibration_criterion)`,
+and `e(calibration_bracket_norm)`.
+
 ### Python
 
 ```python

@@ -237,6 +237,17 @@ unsafe fn build_r_draw_provenance(prov: &DrawProvenance) -> Result<SEXP, String>
 unsafe fn build_r_mesh_summary(s: &DecayMeshSummary) -> Result<SEXP, String> {
     let mut b = RListBuilder::new();
     b.str("calibration_status", s.calibration_status.as_str())?;
+    if let Some(cal) = s.calibration {
+        let mut diagnostics = RListBuilder::new();
+        diagnostics.real("achieved_avc", cal.achieved_avc);
+        diagnostics.real("residual", cal.residual);
+        diagnostics.real_vec("bracket_norm", &cal.bracket)?;
+        diagnostics.usize("iterations", cal.iterations)?;
+        diagnostics.str("criterion", cal.criterion.as_str())?;
+        b.push("calibration", diagnostics.finish()?);
+    } else {
+        b.items.push(("calibration", r_nil()));
+    }
     b.real("target_correlation", s.target_correlation);
     b.real("colocation_fraction", s.colocation_fraction);
     b.real("d_min_norm", s.d_min_norm);

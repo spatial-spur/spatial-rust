@@ -142,6 +142,7 @@ pub struct BasisMetadata {
     pub positive_rank_lower_bound: usize,
     pub total_positive_rank: Option<usize>,
     pub all_positive_directions_used: Option<bool>,
+    /// Number of complete retained eigenvalue blocks with more than one direction.
     pub retained_tie_count: usize,
 }
 
@@ -158,6 +159,7 @@ pub struct DrawProvenance {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecayMeshSummary {
     pub calibration_status: CalibrationStatus,
+    pub calibration: Option<crate::calibration::DecayCalibration>,
     pub target_correlation: f64,
     pub colocation_fraction: f64,
     pub d_min_norm: f64,

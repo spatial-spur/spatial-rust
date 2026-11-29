@@ -147,6 +147,10 @@ quietly areg y x, absorb(g)
 capture quietly scpc
 assert _rc == 198
 quietly scpc, uncond nthreads(1)
+assert abs(e(calibration_residual)) < 1e-12
+assert "`e(calibration_criterion)'" != ""
+matrix cal_bracket = e(calibration_bracket_norm)
+assert inrange(e(c0)*e(diameter), cal_bracket[1,1] - 1e-12, cal_bracket[1,2] + 1e-12)
 matrix slopes = e(scpcstats)
 quietly regress y x i.g
 quietly scpc, uncond k(1) nthreads(1)

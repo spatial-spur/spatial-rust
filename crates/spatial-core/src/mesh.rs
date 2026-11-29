@@ -1,6 +1,6 @@
 //! Shared 0.6.0 single-solve log-rate covariance mesh for SCPC and SPUR I(0).
 
-use crate::calibration::{avg_correlation_grid_geometry, calibrate_geometry, DecayCalibration};
+use crate::calibration::{avg_correlation_grid_geometry, calibrate_geometry};
 use crate::contract::{CalibrationStatus, DecayMeshSummary};
 use crate::distance::UnitDiameterGeometry;
 use crate::CoreError;
@@ -12,7 +12,6 @@ pub const MESH_MAX_STEPS: usize = 512;
 #[derive(Clone, Debug)]
 pub struct DecayMesh {
     pub summary: DecayMeshSummary,
-    pub calibration: Option<DecayCalibration>,
     /// Finite normalized decay rates in increasing order `[c0, ..., c_end]` (empty only for exact-limit-only).
     pub rates_norm: Vec<f64>,
     /// Corresponding physical rates `rates_norm / diameter` (`1/m` for geographic, `1/input_units` for Euclidean).
@@ -112,6 +111,7 @@ impl DecayMesh {
 
         let summary = DecayMeshSummary {
             calibration_status: CalibrationStatus::FiniteGrid,
+            calibration: Some(cal),
             target_correlation: target_rho,
             colocation_fraction: geom.colocation_fraction,
             d_min_norm: geom.d_min_norm,
@@ -128,7 +128,6 @@ impl DecayMesh {
 
         Ok(Self {
             summary,
-            calibration: Some(cal),
             rates_norm,
             rates_phys,
             achieved_avc,
@@ -139,6 +138,7 @@ impl DecayMesh {
     pub(crate) fn exact_limit_only(geom: &UnitDiameterGeometry<'_>, target_rho: f64) -> Self {
         let summary = DecayMeshSummary {
             calibration_status: CalibrationStatus::ExactLimitOnly,
+            calibration: None,
             target_correlation: target_rho,
             colocation_fraction: geom.colocation_fraction,
             d_min_norm: geom.d_min_norm,
@@ -154,7 +154,6 @@ impl DecayMesh {
         };
         Self {
             summary,
-            calibration: None,
             rates_norm: Vec::new(),
             rates_phys: Vec::new(),
             achieved_avc: vec![geom.colocation_fraction],

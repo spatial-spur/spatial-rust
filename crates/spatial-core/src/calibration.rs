@@ -31,13 +31,24 @@ pub enum CalibrationCriterion {
     BracketWidth,
 }
 
-#[derive(Clone, Copy, Debug)]
+impl CalibrationCriterion {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClosedFormEquidistant => "closed_form_equidistant",
+            Self::ResidualTolerance => "residual_tolerance",
+            Self::BracketWidth => "bracket_width",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecayCalibration {
     pub c_norm: f64,
     pub c_phys: f64,
     pub target_avc: f64,
     pub achieved_avc: f64,
     pub residual: f64,
+    /// Final numerical bracket in normalized decay-rate units.
     pub bracket: [f64; 2],
     pub colocation_fraction: f64,
     pub d_min_norm: f64,
