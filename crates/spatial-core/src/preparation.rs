@@ -897,44 +897,6 @@ pub fn run_fitted_scpc(
     Ok(out)
 }
 
-/// Compatibility boundary for the original Stata SPI and fixtures.
-#[allow(clippy::too_many_arguments)]
-pub fn run_model_scpc(
-    prep: ScpcPreparation<'_>,
-    coords: &[f64],
-    d: usize,
-    metric: Metric,
-    avc: f64,
-    cvs: bool,
-    nthreads: Option<usize>,
-    seed: Option<u32>,
-) -> Result<ScpcOutput, CoreError> {
-    let inference = if prep.design.is_none() {
-        ScpcInference::Unconditional
-    } else if prep.instruments.is_some() {
-        ScpcInference::ConditionalTwoStageLeastSquares
-    } else {
-        ScpcInference::ConditionalOls
-    };
-    let geometry = seed.map_or(ScpcGeometry::Exact, ScpcGeometry::nystrom);
-    run_fitted_scpc(
-        prep,
-        coords,
-        d,
-        metric,
-        ScpcOptions {
-            inference,
-            geometry,
-            avc,
-            cvs,
-            cv_tolerance: 0.001,
-            nthreads,
-        },
-        false,
-        None,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,17 +993,8 @@ mod tests {
             fixed_effects: None,
         };
         let fit = |prep| {
-            run_model_scpc(
-                prep,
-                &coords,
-                1,
-                Metric::Euclidean,
-                0.3,
-                true,
-                Some(1),
-                None,
-            )
-            .unwrap()
+            let opts = ScpcOptions { inference: ScpcInference::ConditionalOls, geometry: ScpcGeometry::Exact, avc: 0.3, cvs: true, cv_tolerance: 0.001, nthreads: Some(1) };
+            run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, opts, false, None).unwrap()
         };
         let unclustered = fit(prep);
         let clustered = fit(ScpcPreparation {
@@ -1147,8 +1100,8 @@ mod tests {
             fixed_effects: None,
         };
         for bad in [Some(0), Some(crate::threads::MAX_THREADS + 1)] {
-            let err = run_model_scpc(prep, &coords, 1, Metric::Euclidean, 0.05, false, bad, None)
-                .unwrap_err();
+            let opts = ScpcOptions { inference: ScpcInference::Unconditional, geometry: ScpcGeometry::Exact, avc: 0.05, cvs: false, cv_tolerance: 0.001, nthreads: bad };
+            let err = run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, opts, false, None).unwrap_err();
             assert!(err.message().contains("between 1 and 1024"), "got: {err:?}");
         }
     }

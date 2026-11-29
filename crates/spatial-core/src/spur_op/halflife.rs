@@ -703,6 +703,7 @@ pub struct PreparedHalfLife<'a> {
     uninformative_within_profile: bool,
     factor_cache: BTreeMap<u64, SpectralFactor>,
     point_cache: BTreeMap<u64, usize>,
+    #[cfg(test)]
     evaluations_performed: usize,
 }
 
@@ -852,7 +853,8 @@ fn dedup_missing<V>(hs: &[f64], map: &BTreeMap<u64, V>) -> Vec<f64> {
 }
 
 impl<'a> PreparedHalfLife<'a> {
-    pub fn evaluations_performed(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn evaluations_performed(&self) -> usize {
         self.evaluations_performed
     }
 
@@ -1002,6 +1004,7 @@ impl<'a> PreparedHalfLife<'a> {
             uninformative_within_profile: !informative,
             factor_cache,
             point_cache: BTreeMap::new(),
+            #[cfg(test)]
             evaluations_performed: 0,
         })
     }
@@ -1190,7 +1193,10 @@ impl<'a> PreparedHalfLife<'a> {
         &mut self,
         half_lives_norm: &[f64],
     ) -> Result<Vec<usize>, CoreError> {
-        self.evaluations_performed += half_lives_norm.len();
+        #[cfg(test)]
+        {
+            self.evaluations_performed += half_lives_norm.len();
+        }
         let q = self.basis_metadata.q_effective;
         let missing = dedup_missing(half_lives_norm, &self.factor_cache);
         if !missing.is_empty() {

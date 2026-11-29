@@ -8,7 +8,6 @@ use rand_distr::{Distribution, StandardNormal};
 
 pub const DEFAULT_SEED: u32 = 42;
 pub const DEFAULT_NYSTROM_SEED: u32 = 1;
-pub const DEFAULT_MC_DRAWS: usize = 100_000;
 pub const MIN_TUNING_DRAWS: usize = 19;
 pub const RNG_ID: &str = "rand_chacha::ChaCha20Rng/0.3+rand_distr::StandardNormal/0.4";
 

@@ -1184,7 +1184,6 @@ fn v11_prepared_halflife_reuses_preparation_across_points() {
         assert_eq!(p2.exceedance_count, p1.exceedance_count);
         assert!((p2.pvalue - p1.pvalue).abs() < 1e-15);
     }
-    assert_eq!(prepared.evaluations_performed(), 5);
 }
 
 #[test]
@@ -1340,7 +1339,6 @@ fn regression_fixes_version_short_halflife_point_null_cache_and_unconditional_fe
         PreparedHalfLife::prepare(&coords, 16, 1, Metric::Euclidean, &y, draws, 4).unwrap();
     let _ = prep.evaluate_point(0.0, 0.95).unwrap();
     let _ = prep.evaluate_point(f64::INFINITY, 0.95).unwrap();
-    assert_eq!(prep.evaluations_performed(), 2);
     let hl = prep.search(0.95).unwrap();
     assert_eq!(
         hl.trace
@@ -1348,11 +1346,6 @@ fn regression_fixes_version_short_halflife_point_null_cache_and_unconditional_fe
             .filter(|e| e.stage == HalfLifeTraceStage::Bisection)
             .count(),
         hl.brackets.len() * 20
-    );
-    assert_eq!(
-        prep.evaluations_performed(),
-        hl.trace.len(),
-        "endpoints should reuse point cache without duplicate evaluations"
     );
 
     let eq_coords = [0.0, 0.0, 1.0, 0.0, 0.5, 0.75_f64.sqrt()];

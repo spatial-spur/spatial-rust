@@ -177,7 +177,6 @@ pub struct DecayMeshSummary {
 pub struct AdvisoryFlags(pub u32);
 
 impl AdvisoryFlags {
-    pub const NONE: u32 = 0;
     pub const FINITE_MESH_CALIBRATION: u32 = 1 << 0;
     pub const HEURISTIC_CONFIDENCE_SET: u32 = 1 << 1;
     pub const LARGE_Q: u32 = 1 << 2;

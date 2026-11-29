@@ -2346,3 +2346,15 @@ fn v08_release_gate_060_vs_050_vs_oracle() {
         assert!(c060.len() == c_orac.len() && omit6 == 0 && gap6 == 0);
     }
 }
+
+#[test]
+fn prepared_halflife_counts_unique_evaluations() {
+    let coords: Vec<f64> = (0..16).map(|i| i as f64 / 15.0).collect();
+    let y: Vec<f64> = (0..16).map(|i| (i as f64 * 0.4).sin()).collect();
+    let draws = HalfLifeDraws::Seeded { seed: 42, b: 39 };
+    let mut prep = PreparedHalfLife::prepare(&coords, 16, 1, Metric::Euclidean, &y, draws, 4).unwrap();
+    let _ = (prep.evaluate_point(0.0, 0.95).unwrap(), prep.evaluate_point(0.0, 0.95).unwrap(), prep.evaluate_point(f64::INFINITY, 0.95).unwrap());
+    assert_eq!(prep.evaluations_performed(), 2);
+    let hl = prep.search(0.95).unwrap();
+    assert_eq!(prep.evaluations_performed(), hl.trace.len());
+}

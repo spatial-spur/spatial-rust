@@ -22,10 +22,6 @@ pub enum Metric {
 }
 
 impl Metric {
-    pub fn is_geographic(self) -> bool {
-        !matches!(self, Self::Euclidean)
-    }
-
     pub fn is_lon_first(self) -> bool {
         matches!(self, Self::GreatCircleLonLat)
     }
