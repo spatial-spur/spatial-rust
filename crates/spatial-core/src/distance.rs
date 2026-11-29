@@ -335,60 +335,83 @@ impl<'a> UnitDiameterGeometry<'a> {
             )));
         }
 
-        let (diameter, min_pos_phys, pair_cache) = if allow_pair_cache && n <= PAIR_CACHE_MAX_N {
-            let mut cache = crate::zeroed(&[n * (n - 1) / 2], "normalized pair distances")?;
-            let build_row = |i: usize| -> Result<(f64, f64, Vec<f64>), CoreError> {
-                let mut max_d = 0.0_f64;
-                let mut min_pos_d = f64::INFINITY;
-                let mut row = vec![0.0_f64; i];
-                let loc_i = locations.ids[i];
-                for (j, slot) in row.iter_mut().enumerate() {
-                    let loc_j = locations.ids[j];
-                    if loc_i != loc_j {
-                        let d = distances.pair(i, j);
-                        if !d.is_finite() || d < 0.0 {
-                            return Err(CoreError::numerical_accuracy(
-                                "pairwise distance exceeded floating-point range",
-                            ));
-                        }
-                        if d == 0.0 {
-                            return Err(CoreError::numerical_accuracy(
-                                "distinct canonical coordinates collapsed to zero working distance",
-                            ));
-                        }
-                        max_d = max_d.max(d);
-                        min_pos_d = min_pos_d.min(d);
-                        *slot = d;
-                    }
-                }
-                Ok((max_d, min_pos_d, row))
-            };
-            let rows: Vec<(f64, f64, Vec<f64>)> = if use_parallel() && n >= 64 {
-                (1..n)
-                    .into_par_iter()
-                    .map(build_row)
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                (1..n).map(build_row).collect::<Result<Vec<_>, _>>()?
-            };
+        let scan_row = |i: usize, mut out: Option<&mut [f64]>| -> Result<(f64, f64), CoreError> {
             let mut max_d = 0.0_f64;
             let mut min_pos_d = f64::INFINITY;
-            let mut offset = 0;
-            for (i, (mx, mn, row)) in rows.into_iter().enumerate() {
-                max_d = max_d.max(mx);
-                min_pos_d = min_pos_d.min(mn);
-                let len = i + 1;
-                cache[offset..offset + len].copy_from_slice(&row);
-                offset += len;
+            let loc_i = locations.ids[i];
+            for j in 0..i {
+                if loc_i != locations.ids[j] {
+                    let d = distances.pair(i, j);
+                    if !d.is_finite() || d < 0.0 {
+                        return Err(CoreError::numerical_accuracy(
+                            "pairwise distance exceeded floating-point range",
+                        ));
+                    }
+                    if d == 0.0 {
+                        return Err(CoreError::numerical_accuracy(
+                            "distinct canonical coordinates collapsed to zero working distance",
+                        ));
+                    }
+                    max_d = max_d.max(d);
+                    min_pos_d = min_pos_d.min(d);
+                    if let Some(ref mut row) = out {
+                        row[j] = d;
+                    }
+                }
             }
-            if !max_d.is_finite() || max_d <= 0.0 {
-                return Err(CoreError::numerical_accuracy(
-                    "sample diameter is zero or non-finite",
-                ));
+            Ok((max_d, min_pos_d))
+        };
+
+        let (mut pair_cache, row_bounds) = if allow_pair_cache && n <= PAIR_CACHE_MAX_N {
+            let mut cache = crate::zeroed(&[n * (n - 1) / 2], "normalized pair distances")?;
+            let mut rest = cache.as_mut_slice();
+            let mut slices = Vec::with_capacity(n - 1);
+            for i in 1..n {
+                let (row, tail) = rest.split_at_mut(i);
+                slices.push(row);
+                rest = tail;
             }
-            for val in &mut cache {
+            let bounds: Vec<(f64, f64)> = if use_parallel() && n >= 64 {
+                slices
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(idx, row)| scan_row(idx + 1, Some(row)))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                slices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, row)| scan_row(idx + 1, Some(row)))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            (Some(cache), bounds)
+        } else {
+            let bounds: Vec<(f64, f64)> = if use_parallel() && n >= 64 {
+                (1..n)
+                    .into_par_iter()
+                    .map(|i| scan_row(i, None))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                (1..n)
+                    .map(|i| scan_row(i, None))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            (None, bounds)
+        };
+        let (diameter, min_pos_phys) = row_bounds
+            .into_iter()
+            .fold((0.0_f64, f64::INFINITY), |acc, (mx, mn)| {
+                (acc.0.max(mx), acc.1.min(mn))
+            });
+        if !diameter.is_finite() || diameter <= 0.0 {
+            return Err(CoreError::numerical_accuracy(
+                "sample diameter is zero or non-finite",
+            ));
+        }
+        if let Some(ref mut cache) = pair_cache {
+            for val in cache.iter_mut() {
                 if *val > 0.0 {
-                    *val /= max_d;
+                    *val /= diameter;
                     if !val.is_finite() || *val <= 0.0 {
                         return Err(CoreError::numerical_accuracy(
                             "distinct canonical coordinates collapsed to zero normalized distance",
@@ -396,52 +419,7 @@ impl<'a> UnitDiameterGeometry<'a> {
                     }
                 }
             }
-            (max_d, min_pos_d, Some(cache))
-        } else {
-            let scan_row = |i: usize| -> Result<(f64, f64), CoreError> {
-                let mut max_d = 0.0_f64;
-                let mut min_pos_d = f64::INFINITY;
-                let loc_i = locations.ids[i];
-                for j in 0..i {
-                    let loc_j = locations.ids[j];
-                    if loc_i != loc_j {
-                        let d = distances.pair(i, j);
-                        if !d.is_finite() || d < 0.0 {
-                            return Err(CoreError::numerical_accuracy(
-                                "pairwise distance exceeded floating-point range",
-                            ));
-                        }
-                        if d == 0.0 {
-                            return Err(CoreError::numerical_accuracy(
-                                "distinct canonical coordinates collapsed to zero working distance",
-                            ));
-                        }
-                        max_d = max_d.max(d);
-                        min_pos_d = min_pos_d.min(d);
-                    }
-                }
-                Ok((max_d, min_pos_d))
-            };
-            let row_bounds: Vec<(f64, f64)> = if use_parallel() && n >= 64 {
-                (1..n)
-                    .into_par_iter()
-                    .map(scan_row)
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                (1..n).map(scan_row).collect::<Result<Vec<_>, _>>()?
-            };
-            let (max_d, min_pos_d) = row_bounds
-                .into_iter()
-                .fold((0.0_f64, f64::INFINITY), |acc, (mx, mn)| {
-                    (acc.0.max(mx), acc.1.min(mn))
-                });
-            if !max_d.is_finite() || max_d <= 0.0 {
-                return Err(CoreError::numerical_accuracy(
-                    "sample diameter is zero or non-finite",
-                ));
-            }
-            (max_d, min_pos_d, None)
-        };
+        }
 
         let d_min_norm = min_pos_phys / diameter;
         if !d_min_norm.is_finite() || d_min_norm <= 0.0 {

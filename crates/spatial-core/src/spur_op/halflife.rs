@@ -254,6 +254,7 @@ struct HalfLifeScratch {
     col_sq: Vec<f64>,
     xc_obs: Vec<f64>,
     log_ha: Vec<f64>,
+    det_ratios: Vec<f64>,
 }
 
 impl HalfLifeScratch {
@@ -267,6 +268,7 @@ impl HalfLifeScratch {
             col_sq: vec![0.0; packed_pairs.map_or(0, |_| max_tile)],
             xc_obs: vec![0.0; q],
             log_ha: vec![0.0; n_alternatives],
+            det_ratios: vec![0.0; n_alternatives],
         }
     }
 }
@@ -900,10 +902,7 @@ impl<'a> PreparedHalfLife<'a> {
         let om_inf_f = factor_omega_spectral(&om_inf, q)?;
 
         let om_ha = half_life_covariances_from_h(&geom, &mr, q, &half_lives)?;
-        let ha_factors: Vec<SpectralFactor> = om_ha
-            .iter()
-            .map(|om| factor_omega_spectral(om, q))
-            .collect::<Result<_, _>>()?;
+        let ha_factors = factor_omegas(&om_ha, q)?;
 
         let mut factor_cache = BTreeMap::new();
         let cheap_informative = shape_frob_distance(&om_zero_f.shape, &om_inf_f.shape)
@@ -940,21 +939,18 @@ impl<'a> PreparedHalfLife<'a> {
 
         let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
         let q_f = q as f64;
-        let ha_x_log: Vec<f64> = ha_factors
-            .iter()
-            .zip(&log_weights)
-            .map(|(ha, log_w)| {
-                let mut xc = vec![0.0_f64; q];
-                linalg::multiply(&ha.sym_inv_sqrt, &p_vec, &mut xc, q, q, 1, false);
-                let qnorm: f64 = xc.iter().map(|&v| v * v).sum();
-                if !qnorm.is_finite() || qnorm <= 0.0 {
-                    return Err(CoreError::degenerate(
-                        "projected SPUR vector has zero quadratic form",
-                    ));
-                }
-                Ok(log_w + ha.log_inv_sqrt_det - 0.5 * q_f * qnorm.ln())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut xc = vec![0.0_f64; q];
+        let mut ha_x_log = Vec::with_capacity(ha_factors.len());
+        for (ha, log_w) in ha_factors.iter().zip(&log_weights) {
+            linalg::multiply(&ha.sym_inv_sqrt, &p_vec, &mut xc, q, q, 1, false);
+            let qnorm: f64 = xc.iter().map(|&v| v * v).sum();
+            if !qnorm.is_finite() || qnorm <= 0.0 {
+                return Err(CoreError::degenerate(
+                    "projected SPUR vector has zero quadratic form",
+                ));
+            }
+            ha_x_log.push(log_w + ha.log_inv_sqrt_det - 0.5 * q_f * qnorm.ln());
+        }
 
         let p_pairs = q * (q + 1) / 2;
         let n_alternatives = weights.len();
@@ -1029,6 +1025,7 @@ impl<'a> PreparedHalfLife<'a> {
             col_sq,
             xc_obs,
             log_ha,
+            det_ratios,
         } = scratch;
 
         linalg::multiply(&ho.sym_inv_sqrt, &self.p_vec, xc_obs, q, q, 1, false);
@@ -1042,12 +1039,13 @@ impl<'a> PreparedHalfLife<'a> {
         let log_obs_sum = log_sum_exp(&self.ha_x_log) - log_ho_obs;
         let obs_sum = log_obs_sum.exp();
 
-        let det_ratios: Vec<f64> = self
-            .weights
-            .iter()
+        for ((dst, &weight), ha) in det_ratios
+            .iter_mut()
+            .zip(&self.weights)
             .zip(&self.ha_factors)
-            .map(|(&weight, ha)| weight * (ha.log_inv_sqrt_det - ho.log_inv_sqrt_det).exp())
-            .collect();
+        {
+            *dst = weight * (ha.log_inv_sqrt_det - ho.log_inv_sqrt_det).exp();
+        }
         let use_fast_pow = self.packed
             && q <= 60
             && obs_sum.is_finite()

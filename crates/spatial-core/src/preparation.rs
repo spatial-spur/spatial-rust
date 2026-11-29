@@ -164,15 +164,21 @@ pub(crate) fn within(
         }
         count[g] += 1;
     }
+    let mut largest = vec![0.0_f64; groups];
+    let mut scale = vec![0.0_f64; groups];
+    let mut anchor = vec![0.0_f64; groups];
+    let mut mean = vec![0.0_f64; groups];
+    let mut correction = vec![0.0_f64; groups];
+    let mut amplitude = vec![0.0_f64; groups];
     for col in 0..cols {
-        let mut largest = vec![0.0_f64; groups];
-        let mut scale = vec![0.0_f64; groups];
+        largest.fill(0.0);
+        scale.fill(0.0);
         for (i, &g) in ids.iter().enumerate() {
             let x = a[i * cols + col];
             largest[g] = largest[g].max(x.abs());
             scale[g] = scale[g].max((x - a[first[g] * cols + col]).abs());
         }
-        let mut anchor = vec![0.0; groups];
+        anchor.fill(0.0);
         for g in 0..groups {
             if scale[g] < largest[g] {
                 anchor[g] = a[first[g] * cols + col];
@@ -183,8 +189,8 @@ pub(crate) fn within(
                 scale[g] = 1.0;
             }
         }
-        let mut mean = vec![0.0; groups];
-        let mut correction = vec![0.0; groups];
+        mean.fill(0.0);
+        correction.fill(0.0);
         for (i, &g) in ids.iter().enumerate() {
             let x = &mut a[i * cols + col];
             *x = (*x - anchor[g]) / scale[g];
@@ -198,7 +204,7 @@ pub(crate) fn within(
                 mean[g] /= count[g] as f64;
             }
         }
-        let mut amplitude = vec![0.0_f64; groups];
+        amplitude.fill(0.0);
         for (i, &g) in ids.iter().enumerate() {
             let x = &mut a[i * cols + col];
             *x -= mean[g];
@@ -689,8 +695,8 @@ pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInput
         if svd.s[p - 1] <= RANK_TOL * svd.s[0] {
             return Err(deficient);
         }
-        out.proj_u = Some(svd.u.clone());
-        out.proj_v = Some(svd.u);
+        out.proj_u = Some(svd.u);
+        out.proj_v = None;
     }
     for value in &mut xj {
         *value *= n;
@@ -823,7 +829,7 @@ pub fn run_fitted_scpc(
                 xj: inputs.xj.as_deref(),
                 xjs: inputs.xjs.as_deref(),
                 proj_u: inputs.proj_u.as_deref(),
-                proj_v: inputs.proj_v.as_deref(),
+                proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
                 proj_rank: inputs.proj_rank,
                 cv_tolerance: options.cv_tolerance,
                 nthreads: options.nthreads,
@@ -852,9 +858,10 @@ pub fn run_fitted_scpc(
         inverse[old] = i;
     }
     // Keep observation-indexed arrays in fitted order even when sites are reordered.
-    let cluster_ids = prep.cluster_ids.map_or(inverse.clone(), |ids| {
-        ids.iter().map(|&g| inverse[g]).collect()
-    });
+    let cluster_ids = prep.cluster_ids.map_or_else(
+        || inverse.clone(),
+        |ids| ids.iter().map(|&g| inverse[g]).collect(),
+    );
     let mut out = run_approx_scpc_prepared(
         &ApproxScpcRequest {
             coords: &coords,
@@ -871,7 +878,7 @@ pub fn run_fitted_scpc(
             xj: inputs.xj.as_deref(),
             xjs: inputs.xjs.as_deref(),
             proj_u: inputs.proj_u.as_deref(),
-            proj_v: inputs.proj_v.as_deref(),
+            proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
             proj_rank: inputs.proj_rank,
             cv_tolerance: options.cv_tolerance,
             nthreads: options.nthreads,
