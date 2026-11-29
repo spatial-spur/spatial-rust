@@ -152,7 +152,26 @@ pub(crate) fn within(
     ids: &[usize],
     screen: bool,
 ) -> Result<(), CoreError> {
+    demean(a, cols, ids, screen, None)
+}
+
+/// Center each column and return its scale separately for a later linear transform.
+pub(crate) fn center_scaled(a: &mut [f64], cols: usize) -> Result<Vec<f64>, CoreError> {
+    let mut scales = vec![0.0; cols];
+    let ids = vec![0; a.len() / cols];
+    demean(a, cols, &ids, false, Some(&mut scales))?;
+    Ok(scales)
+}
+
+fn demean(
+    a: &mut [f64],
+    cols: usize,
+    ids: &[usize],
+    screen: bool,
+    mut column_scales: Option<&mut [f64]>,
+) -> Result<(), CoreError> {
     let groups = ids.iter().copied().max().unwrap_or(0) + 1;
+    debug_assert!(column_scales.is_none() || (groups == 1 && !screen));
     let mut first = vec![usize::MAX; groups];
     let mut count = vec![0usize; groups];
     for (i, &g) in ids.iter().enumerate() {
@@ -206,6 +225,10 @@ pub(crate) fn within(
             let x = &mut a[i * cols + col];
             *x -= mean[g];
             amplitude[g] = amplitude[g].max(x.abs());
+        }
+        if let Some(scales) = column_scales.as_deref_mut() {
+            scales[col] = scale[0];
+            continue;
         }
         for (i, &g) in ids.iter().enumerate() {
             let x = &mut a[i * cols + col];
