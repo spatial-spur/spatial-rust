@@ -66,7 +66,7 @@ fn fast_exp_block8(x: [f64; 8]) -> [f64; 8] {
 }
 
 pub(crate) fn exp_scaled(input: &[f64], scale: f64, output: &mut [f64]) {
-    debug_assert_eq!(input.len(), output.len());
+    assert_eq!(input.len(), output.len());
     if scale == 0.0 {
         output.fill(1.0);
         return;
@@ -135,7 +135,12 @@ pub(crate) fn multiply(
     n: usize,
     transpose_a: bool,
 ) {
-    debug_assert!(a.len() >= m * k && b.len() >= k * n && c.len() >= m * n);
+    assert!(
+        m.checked_mul(k).is_some_and(|mk| a.len() >= mk)
+            && k.checked_mul(n).is_some_and(|kn| b.len() >= kn)
+            && m.checked_mul(n).is_some_and(|mn| c.len() >= mn),
+        "matrix multiply buffer length mismatch"
+    );
     if m == 0 || n == 0 {
         return;
     }

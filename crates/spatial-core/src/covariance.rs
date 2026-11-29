@@ -1,4 +1,4 @@
-use crate::threads::is_serial;
+use crate::threads::use_parallel;
 use crate::{checked_len, linalg, CoreError};
 use rayon::prelude::*;
 
@@ -193,7 +193,7 @@ pub(crate) fn project_kernels(
         grid.evaluate(&tiles, kernels, &mut result);
     } else {
         let stride = tiles.len().div_ceil(max_shards);
-        let shards: Vec<Vec<f64>> = if is_serial() {
+        let shards: Vec<Vec<f64>> = if !use_parallel() {
             tiles
                 .chunks(stride)
                 .map(|chunk| {

@@ -4,7 +4,7 @@ use super::center_columns;
 use crate::basis::{self, eigen_gap_tolerance};
 use crate::distance::{Distances, UnitDiameterGeometry};
 use crate::neighbors::NeighborIndex;
-use crate::threads::{is_serial, run_with_threads};
+use crate::threads::{run_with_threads, use_parallel};
 use crate::{checked_len, linalg, CoreError, Metric};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -93,7 +93,7 @@ fn transform_by_neighbors(
             Ok(())
         };
 
-    if is_serial() || req.n < 64 {
+    if !use_parallel() || req.n < 64 {
         let mut neighbors = Vec::new();
         for entry in values
             .chunks_exact_mut(width)

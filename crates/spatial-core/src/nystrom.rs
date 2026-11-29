@@ -76,6 +76,7 @@ pub fn landmark_basis(
     metric: Metric,
     request: &LandmarkRequest,
 ) -> Result<LandmarkBasis, CoreError> {
+    crate::threads::check_native_process()?;
     let geom = UnitDiameterGeometry::new(coords, n, width, metric, false)?;
     let cal = crate::calibration::calibrate_geometry(&geom, request.avc)?;
     let l = request.landmarks.min(n);
@@ -137,7 +138,7 @@ pub(crate) fn landmark_basis_prepared(
     let pairs = checked_len(&[m, m - 1])? / 2;
     let samples = subsets.len();
     let mut sub_distances = vec![0.0; checked_len(&[samples, pairs])?];
-    if crate::threads::is_serial() || samples == 1 {
+    if !crate::threads::use_parallel() || samples == 1 {
         for (block, subset) in sub_distances.chunks_exact_mut(pairs).zip(subsets) {
             let mut k = 0;
             for j in 0..m - 1 {
@@ -204,7 +205,7 @@ pub(crate) fn landmark_basis_prepared(
             Ok((projected, retained, local.more_positive))
         };
 
-    let projected: Vec<(Vec<f64>, usize, bool)> = if crate::threads::is_serial() || samples == 1 {
+    let projected: Vec<(Vec<f64>, usize, bool)> = if !crate::threads::use_parallel() || samples == 1 {
         sub_distances
             .chunks_exact(pairs)
             .zip(subsets)

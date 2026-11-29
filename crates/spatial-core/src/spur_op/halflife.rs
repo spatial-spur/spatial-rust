@@ -11,7 +11,7 @@ use crate::contract::{
 use crate::covariance::Kernel;
 use crate::distance::Metric;
 use crate::rng::{draw_standard_normal_matrix, validate_and_normalize_draws, RngStream};
-use crate::threads::{is_serial, run_with_threads};
+use crate::threads::{check_native_process, run_with_threads, use_parallel};
 use crate::{linalg, CoreError};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -829,7 +829,7 @@ fn validate_halflife_eligibility<'a>(
 }
 
 fn factor_omegas(oms: &[Vec<f64>], q: usize) -> Result<Vec<SpectralFactor>, CoreError> {
-    if is_serial() {
+    if !use_parallel() {
         oms.iter().map(|om| factor_omega_spectral(om, q)).collect()
     } else {
         oms.par_iter()
@@ -868,6 +868,7 @@ impl<'a> PreparedHalfLife<'a> {
         draws_spec: HalfLifeDraws<'a>,
         q: usize,
     ) -> Result<Self, CoreError> {
+        check_native_process()?;
         let v = validate_halflife_eligibility(coords, n, d, metric, y, draws_spec, q)?;
         let q_eff = v.basis_metadata.q_effective;
         let draws = v.validated_draws.into_prepared(q_eff)?;
@@ -1214,7 +1215,7 @@ impl<'a> PreparedHalfLife<'a> {
         let eval_one = |scratch: &mut HalfLifeScratch, h: &f64| {
             self.eval_null_factor(scratch, &self.factor_cache[&canonical_h_bits(*h)])
         };
-        if is_serial() {
+        if !use_parallel() {
             let mut scratch = make_scratch();
             half_lives_norm
                 .iter()
@@ -1269,6 +1270,7 @@ impl<'a> PreparedHalfLife<'a> {
         h0_norm: f64,
         level: f64,
     ) -> Result<SpurHalfLifePointOutput, CoreError> {
+        check_native_process()?;
         if h0_norm.is_nan() || h0_norm < 0.0 {
             return Err(CoreError::invalid_input(
                 "point-null half-life h0 must be in [0, +infinity]",
@@ -1329,6 +1331,7 @@ impl<'a> PreparedHalfLife<'a> {
     }
 
     pub fn search(&mut self, level: f64) -> Result<SpurHalfLifeOutput, CoreError> {
+        check_native_process()?;
         if !level.is_finite() || level <= 0.0 || level >= 1.0 {
             return Err(CoreError::invalid_input(
                 "confidence level must lie strictly in (0, 1)",

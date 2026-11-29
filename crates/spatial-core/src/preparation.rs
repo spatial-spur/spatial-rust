@@ -245,8 +245,22 @@ pub(crate) struct ThinSvd {
     vt: Vec<f64>,
 }
 
-#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
 pub(crate) fn thin_svd(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    want_right: bool,
+) -> Result<ThinSvd, CoreError> {
+    if rows == 0 || cols == 0 || a.len() != checked_len(&[rows, cols])? {
+        return Err(CoreError::invalid_input(
+            "SCPC model SVD dimensions do not match",
+        ));
+    }
+    thin_svd_backend(a, rows, cols, want_right)
+}
+
+#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
+fn thin_svd_backend(
     a: &[f64],
     rows: usize,
     cols: usize,
@@ -273,13 +287,22 @@ pub(crate) fn thin_svd(
     }
     // LAPACK sees the row-major matrix as A'. Its column-major VT and U are
     // already the required row-major U and V' of A, respectively.
-    let m = cols as i32;
-    let n = rows as i32;
+    let m = i32::try_from(cols)
+        .map_err(|_| CoreError::invalid_input("matrix column count exceeds LAPACK i32 range"))?;
+    let n = i32::try_from(rows)
+        .map_err(|_| CoreError::invalid_input("matrix row count exceeds LAPACK i32 range"))?;
     let rank = rows.min(cols);
-    let mut data = a.to_vec();
-    let mut s = vec![0.0; rank];
-    let mut u = vec![0.0; rows * rank];
-    let mut vt = vec![0.0; if want_right { cols * rank } else { 1 }];
+    let rank_i32 = i32::try_from(rank)
+        .map_err(|_| CoreError::invalid_input("matrix rank exceeds LAPACK i32 range"))?;
+    let mut data = crate::zeroed(&[a.len()], "SVD input buffer")?;
+    data.copy_from_slice(a);
+    let mut s = crate::zeroed(&[rank], "SVD singular values")?;
+    let mut u = crate::zeroed(&[rows, rank], "SVD left singular vectors")?;
+    let mut vt = if want_right {
+        crate::zeroed(&[cols, rank], "SVD right singular vectors")?
+    } else {
+        vec![0.0; 1]
+    };
     let job = if want_right { b'S' } else { b'N' };
     let ldu = if want_right { m } else { 1 };
     let mut decompose = |work: &mut [f64], lwork: i32| -> Result<(), CoreError> {
@@ -298,7 +321,7 @@ pub(crate) fn thin_svd(
                 vt.as_mut_ptr(),
                 &ldu,
                 u.as_mut_ptr(),
-                &(rank as i32),
+                &rank_i32,
                 work.as_mut_ptr(),
                 &lwork,
                 &mut info,
@@ -311,13 +334,16 @@ pub(crate) fn thin_svd(
     };
     let mut query = [0.0];
     decompose(&mut query, -1)?;
-    if !(1.0..=i32::MAX as f64).contains(&query[0]) {
+    if !query[0].is_finite() || !(1.0..=i32::MAX as f64).contains(&query[0]) {
         return Err(CoreError::invalid_input(
             "SCPC model SVD workspace is too large",
         ));
     }
-    let lwork = query[0].ceil() as i32;
-    decompose(&mut vec![0.0; lwork as usize], lwork)?;
+    let lwork_usize = query[0].ceil() as usize;
+    let lwork = i32::try_from(lwork_usize)
+        .map_err(|_| CoreError::invalid_input("SCPC model SVD workspace is too large"))?;
+    let mut work = crate::zeroed(&[lwork_usize], "SVD workspace")?;
+    decompose(&mut work, lwork)?;
     if !want_right {
         vt.clear();
     }
@@ -325,7 +351,7 @@ pub(crate) fn thin_svd(
 }
 
 #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
-pub(crate) fn thin_svd(
+fn thin_svd_backend(
     a: &[f64],
     rows: usize,
     cols: usize,
@@ -333,9 +359,9 @@ pub(crate) fn thin_svd(
 ) -> Result<ThinSvd, CoreError> {
     use faer::linalg::svd::{svd, svd_scratch, ComputeSvdVectors};
     let rank = rows.min(cols);
-    let mut u = vec![0.0; rows * rank];
+    let mut u = crate::zeroed(&[rows, rank], "SVD left singular vectors")?;
     let mut vt = if want_right {
-        vec![0.0; cols * rank]
+        crate::zeroed(&[cols, rank], "SVD right singular vectors")?
     } else {
         Vec::new()
     };
@@ -391,6 +417,7 @@ pub fn regression_scores(
     columns: usize,
     instruments: Option<(&[f64], usize)>,
 ) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
+    crate::threads::check_native_process()?;
     let n = residuals.len();
     if columns == 0 || columns > n || n > i32::MAX as usize {
         return Err(CoreError::invalid_input(
@@ -1136,5 +1163,12 @@ mod tests {
         let (scores, bread) = regression_scores(&x_huge, &resid, 2, Some((&z_huge, 2))).unwrap();
         assert!(scores.iter().all(|v| v.is_finite()));
         assert!(bread.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn thin_svd_validates_dimensions() {
+        assert!(thin_svd(&[], 0, 2, false).is_err());
+        assert!(thin_svd(&[], 2, 0, false).is_err());
+        assert!(thin_svd(&[1.0, 2.0, 3.0], 2, 2, false).is_err());
     }
 }

@@ -2,7 +2,7 @@
 //! and separate positive-pair residuals.
 
 use crate::distance::UnitDiameterGeometry;
-use crate::threads::is_serial;
+use crate::threads::{check_native_process, use_parallel};
 use crate::{linalg, CoreError};
 use rayon::prelude::*;
 
@@ -48,10 +48,11 @@ pub struct DecayCalibration {
 
 /// Evaluate average pairwise correlation `mean(exp(-c * dist))`.
 pub fn avg_correlation(c: f64, distances: &[f64]) -> f64 {
+    let _ = check_native_process();
     if distances.is_empty() {
         return f64::NAN;
     }
-    let chunk_sums: Vec<f64> = if !is_serial() && distances.len() >= 4 * CHUNK_SIZE {
+    let chunk_sums: Vec<f64> = if use_parallel() && distances.len() >= 4 * CHUNK_SIZE {
         distances
             .par_chunks(CHUNK_SIZE)
             .map_init(Vec::new, |scratch, chunk| {
@@ -140,7 +141,7 @@ fn eval_residual_and_slope_from_slice(
     near_one: bool,
 ) -> (f64, f64) {
     let total_pairs = distances.len() as f64;
-    let chunk_pairs: Vec<(f64, f64)> = if !is_serial() && distances.len() >= 4 * CHUNK_SIZE {
+    let chunk_pairs: Vec<(f64, f64)> = if use_parallel() && distances.len() >= 4 * CHUNK_SIZE {
         distances
             .par_chunks(CHUNK_SIZE)
             .map_init(
@@ -380,6 +381,7 @@ pub(crate) fn solve_decay_analytic(
 /// Solve for exponential decay parameter `c` matching `target_avc` over a pre-extracted
 /// slice of pairwise distances (physical or normalized).
 pub fn solve_c0_from_avc(distances: &[f64], target_avc: f64) -> Result<f64, CoreError> {
+    check_native_process()?;
     if distances.is_empty() {
         return Err(CoreError::invalid_input(
             "at least two locations are required",
@@ -470,7 +472,7 @@ pub(crate) fn calibrate_geometry(
                     }
                     (mass, slope)
                 };
-                let sums: Vec<(f64, f64)> = if !is_serial() && n >= 64 {
+                let sums: Vec<(f64, f64)> = if use_parallel() && n >= 64 {
                     (1..n).into_par_iter().map(eval_row).collect()
                 } else {
                     (1..n).map(eval_row).collect()
@@ -527,11 +529,12 @@ pub(crate) fn avg_correlation_geometry(geom: &UnitDiameterGeometry<'_>, c_norm: 
             })
             .sum()
     };
-    let mass: f64 = if !is_serial() && n >= 64 {
-        (1..n).into_par_iter().map(eval_row).sum()
+    let row_sums: Vec<f64> = if use_parallel() && n >= 64 {
+        (1..n).into_par_iter().map(eval_row).collect()
     } else {
-        (1..n).map(eval_row).sum()
+        (1..n).map(eval_row).collect()
     };
+    let mass: f64 = row_sums.into_iter().sum();
     mass / total_pairs
 }
 
@@ -598,5 +601,23 @@ mod tests {
         let cal = calibrate_geometry(&geom, 0.03).unwrap();
         assert!((cal.c_phys * geom.diameter - cal.c_norm).abs() < 1e-15);
         assert!(cal.residual.abs() <= 1e-12);
+    }
+
+    #[test]
+    fn avg_correlation_geometry_is_thread_count_invariant() {
+        let n = 80;
+        let coords: Vec<f64> = (0..n)
+            .flat_map(|i| [(i as f64 * 0.37).sin(), (i as f64 * 0.73).cos()])
+            .collect();
+        let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, false).unwrap();
+        let serial = crate::threads::run_with_threads(Some(1), || {
+            avg_correlation_geometry(&geom, 3.25)
+        })
+        .unwrap();
+        let parallel = crate::threads::run_with_threads(Some(4), || {
+            avg_correlation_geometry(&geom, 3.25)
+        })
+        .unwrap();
+        assert_eq!(serial.to_bits(), parallel.to_bits());
     }
 }

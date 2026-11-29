@@ -63,6 +63,17 @@ pub fn is_serial() -> bool {
     SERIAL_MODE.with(Cell::get) || is_forked_after_pool_init()
 }
 
+/// Record this process as owning Rayon's global thread pool when running in
+/// parallel and return `true` if parallel Rayon dispatch is allowed.
+pub(crate) fn use_parallel() -> bool {
+    if is_serial() {
+        return false;
+    }
+    let pid = std::process::id();
+    let _ = POOL_OWNER_PID.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire);
+    POOL_OWNER_PID.load(Ordering::Acquire) == pid
+}
+
 /// Returns `true` when this process is a forked child of a parent process that
 /// already initialized a multi-thread Rayon pool.
 pub fn is_forked_after_pool_init() -> bool {
@@ -205,6 +216,7 @@ mod tests {
         assert!(pid >= 0, "fork() failed");
         if pid == 0 {
             let ok = is_forked_after_pool_init()
+                && !use_parallel()
                 && [None, Some(1), Some(2)].into_iter().all(|nthreads| {
                     let out = run_with_threads(nthreads, is_serial);
                     if inherited_accelerate_state() {

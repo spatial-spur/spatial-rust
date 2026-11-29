@@ -11,7 +11,7 @@ use crate::mesh::DecayMesh;
 use crate::rng::{
     draw_standard_normal_matrix, validate_and_normalize_draws, RngStream, MIN_TUNING_DRAWS,
 };
-use crate::threads::{is_serial, run_with_threads};
+use crate::threads::{run_with_threads, use_parallel};
 use crate::{checked_len, linalg, CoreError};
 use rayon::prelude::*;
 
@@ -1298,7 +1298,7 @@ fn run_spur_i0_from_basis(
             let mut lr_ho = eval_sim_lr_ratio(&null_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
             Ok(summarize_sim_lr(&lr, &mut lr_ho, draws.b_inf))
         };
-        let grid_results: Vec<_> = if is_serial() {
+        let grid_results: Vec<_> = if !use_parallel() {
             om_grid
                 .iter()
                 .map(eval_grid_point)

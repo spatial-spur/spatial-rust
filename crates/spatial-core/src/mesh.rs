@@ -3,7 +3,7 @@
 use crate::calibration::{avg_correlation_geometry, calibrate_geometry, DecayCalibration};
 use crate::contract::{CalibrationStatus, DecayMeshSummary};
 use crate::distance::UnitDiameterGeometry;
-use crate::threads::is_serial;
+use crate::threads::use_parallel;
 use crate::CoreError;
 use rayon::prelude::*;
 
@@ -105,7 +105,7 @@ impl DecayMesh {
             .collect::<Result<Vec<_>, _>>()?;
 
         let achieved_avc = if compute_achieved_avc {
-            let mut vals: Vec<f64> = if !is_serial() && rates_norm.len() >= 4 {
+            let mut vals: Vec<f64> = if use_parallel() && rates_norm.len() >= 4 {
                 rates_norm
                     .par_iter()
                     .map(|&c| avg_correlation_geometry(geom, c))

@@ -1,7 +1,7 @@
 //! Geographic and Euclidean distances and 0.6.0 unit-diameter geometry.
 
 use crate::contract::{DistanceUnits, RateUnits};
-use crate::threads::is_serial;
+use crate::threads::use_parallel;
 use crate::{checked_len, CoreError, EARTH_RADIUS_M};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -363,7 +363,7 @@ impl<'a> UnitDiameterGeometry<'a> {
                 }
                 Ok((max_d, min_pos_d, row))
             };
-            let rows: Vec<(f64, f64, Vec<f64>)> = if !is_serial() && n >= 64 {
+            let rows: Vec<(f64, f64, Vec<f64>)> = if use_parallel() && n >= 64 {
                 (1..n)
                     .into_par_iter()
                     .map(build_row)
@@ -422,7 +422,7 @@ impl<'a> UnitDiameterGeometry<'a> {
                 }
                 Ok((max_d, min_pos_d))
             };
-            let row_bounds: Vec<(f64, f64)> = if !is_serial() && n >= 64 {
+            let row_bounds: Vec<(f64, f64)> = if use_parallel() && n >= 64 {
                 (1..n)
                     .into_par_iter()
                     .map(scan_row)
@@ -535,7 +535,7 @@ impl<'a> UnitDiameterGeometry<'a> {
                 *val = -0.5 * self.dist_norm(i, j);
             }
         };
-        if is_serial() || self.n < 64 {
+        if !use_parallel() || self.n < 64 {
             mat.chunks_exact_mut(self.n).enumerate().for_each(fill_row);
         } else {
             mat.par_chunks_exact_mut(self.n)
@@ -571,7 +571,7 @@ pub fn distance_matrix(
     if n == 0 {
         return Ok(matrix);
     }
-    if is_serial() || n < 64 {
+    if !crate::threads::use_parallel() || n < 64 {
         for (i, row) in matrix.chunks_exact_mut(n).enumerate() {
             for (j, value) in row[..i].iter_mut().enumerate() {
                 *value = distances.pair(i, j);

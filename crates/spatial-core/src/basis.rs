@@ -131,6 +131,7 @@ pub(crate) fn scpc_basis_with_op_size(
     q: usize,
     m_op: usize,
 ) -> Result<ScpcBasis, CoreError> {
+    crate::threads::check_native_process()?;
     if q == 0 || q >= n || n > i32::MAX as usize / 26 || distances.len() != checked_len(&[n, n])? {
         return Err(CoreError::invalid_input(
             "SCPC basis dimensions do not match",
@@ -269,7 +270,7 @@ fn contrast_covariance(distances: &[f64], n: usize, scale: f64) -> Vec<f64> {
         fill_centered_kernel_slice(&distances[start..start + m], scale, row);
         *result = projection(row.iter().sum::<f64>() + last_row[i], last_row[i]);
     };
-    let parallel = !crate::threads::is_serial() && m >= 256;
+    let parallel = crate::threads::use_parallel() && m >= 256;
     if parallel {
         covariance
             .par_chunks_exact_mut(m)
@@ -370,12 +371,70 @@ fn has_tied_values(values: &[f64], m_op: usize) -> bool {
     values.windows(2).any(|pair| pair[0] - pair[1] <= tolerance)
 }
 
-#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
 pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
-    let mut values = vec![0.0; n];
+    if q > n || a.len() < checked_len(&[n, n])? {
+        return Err(CoreError::invalid_input(
+            "symmetric eigenproblem dimensions do not match",
+        ));
+    }
+    if n == 0 || q == 0 {
+        return Ok(Eigenpairs {
+            values: Vec::new(),
+            vectors: Vec::new(),
+        });
+    }
+    if n == 1 {
+        return Ok(Eigenpairs {
+            values: vec![a[0]],
+            vectors: vec![1.0],
+        });
+    }
+    dense_eigenpairs_backend(a, n, q)
+}
+
+#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
+fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
     let n_i32 = i32::try_from(n)
         .map_err(|_| CoreError::invalid_input("matrix dimension exceeds LAPACK i32 range"))?;
+    let q_i32 = i32::try_from(q)
+        .map_err(|_| CoreError::invalid_input("matrix dimension exceeds LAPACK i32 range"))?;
+    let mut values = crate::zeroed(&[n], "eigenvalues")?;
     let mut status = 0;
+    let alloc_ints = |len: usize, msg: &'static str| -> Result<Vec<i32>, CoreError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| CoreError::resource_limit(msg))?;
+        buf.resize(len, 0);
+        Ok(buf)
+    };
+    let checked_workspaces =
+        |work_q: f64, iwork_q: i32, min_work: Option<usize>, min_iwork: Option<usize>| {
+            if iwork_q < 1 {
+                return Err(CoreError::internal(
+                    "SCPC basis eigensolver workspace query failed",
+                ));
+            }
+            if !work_q.is_finite() || !(1.0..=i32::MAX as f64).contains(&work_q) {
+                return Err(CoreError::invalid_input(
+                    "eigensolver workspace exceeds LAPACK i32 limit",
+                ));
+            }
+            let min_w = min_work.ok_or(CoreError::invalid_input(
+                "eigensolver workspace exceeds LAPACK i32 limit",
+            ))?;
+            let min_iw = min_iwork.ok_or(CoreError::invalid_input(
+                "eigensolver integer workspace exceeds LAPACK i32 limit",
+            ))?;
+            let lwork = (work_q.ceil() as usize).max(min_w);
+            let liwork = (iwork_q as usize).max(min_iw);
+            let lwork_i32 = i32::try_from(lwork).map_err(|_| {
+                CoreError::invalid_input("eigensolver workspace exceeds LAPACK i32 limit")
+            })?;
+            let liwork_i32 = i32::try_from(liwork).map_err(|_| {
+                CoreError::invalid_input("eigensolver integer workspace exceeds LAPACK i32 limit")
+            })?;
+            Ok((lwork, liwork, lwork_i32, liwork_i32))
+        };
 
     if q == n {
         let mut work_query = 0.0_f64;
@@ -401,16 +460,15 @@ pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eige
                 "SCPC basis eigensolver workspace query failed",
             ));
         }
-        let lwork = (work_query as usize).max(1 + 6 * n + 2 * n * n);
-        let liwork = (iwork_query as usize).max(3 + 5 * n);
-        let lwork_i32 = i32::try_from(lwork).map_err(|_| {
-            CoreError::invalid_input("eigensolver workspace exceeds LAPACK i32 limit")
-        })?;
-        let liwork_i32 = i32::try_from(liwork).map_err(|_| {
-            CoreError::invalid_input("eigensolver integer workspace exceeds LAPACK i32 limit")
-        })?;
-        let mut work = vec![0.0; lwork];
-        let mut iwork = vec![0; liwork];
+        let min_work = n
+            .checked_mul(n)
+            .and_then(|nn| nn.checked_mul(2))
+            .and_then(|w| n.checked_mul(6).and_then(|s| s.checked_add(1)?.checked_add(w)));
+        let min_iwork = n.checked_mul(5).and_then(|s| s.checked_add(3));
+        let (lwork, liwork, lwork_i32, liwork_i32) =
+            checked_workspaces(work_query, iwork_query, min_work, min_iwork)?;
+        let mut work = crate::zeroed(&[lwork], "eigensolver workspace")?;
+        let mut iwork = alloc_ints(liwork, "eigensolver integer workspace allocation failed")?;
         unsafe {
             dsyevd_(
                 b"V".as_ptr(),
@@ -432,16 +490,19 @@ pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eige
             ));
         }
         values.reverse();
-        let mut vectors = vec![0.0; n * n];
+        let mut vectors = crate::zeroed(&[n, n], "eigenvectors")?;
         for j in 0..n {
             vectors[(n - 1 - j) * n..(n - j) * n].copy_from_slice(&a[j * n..(j + 1) * n]);
         }
         return Ok(Eigenpairs { values, vectors });
     }
 
-    let mut vectors = vec![0.0; n * q];
-    let mut support = vec![0; 2 * q];
-    let lower = n_i32 - q as i32 + 1;
+    let mut vectors = crate::zeroed(&[q, n], "eigenvectors")?;
+    let support_len = q
+        .checked_mul(2)
+        .ok_or(CoreError::invalid_input("matrix dimension exceeds LAPACK i32 range"))?;
+    let mut support = alloc_ints(support_len, "eigensolver support allocation failed")?;
+    let lower = n_i32 - q_i32 + 1;
     let mut found = 0;
     let mut work_query = 0.0_f64;
     let mut iwork_query = 0_i32;
@@ -476,15 +537,10 @@ pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eige
             "SCPC basis eigensolver workspace query failed",
         ));
     }
-    let lwork = (work_query as usize).max(26 * n);
-    let liwork = (iwork_query as usize).max(10 * n);
-    let lwork_i32 = i32::try_from(lwork)
-        .map_err(|_| CoreError::invalid_input("eigensolver workspace exceeds LAPACK i32 limit"))?;
-    let liwork_i32 = i32::try_from(liwork).map_err(|_| {
-        CoreError::invalid_input("eigensolver integer workspace exceeds LAPACK i32 limit")
-    })?;
-    let mut work = vec![0.0; lwork];
-    let mut iwork = vec![0; liwork];
+    let (lwork, liwork, lwork_i32, liwork_i32) =
+        checked_workspaces(work_query, iwork_query, n.checked_mul(26), n.checked_mul(10))?;
+    let mut work = crate::zeroed(&[lwork], "eigensolver workspace")?;
+    let mut iwork = alloc_ints(liwork, "eigensolver integer workspace allocation failed")?;
     unsafe {
         dsyevr_(
             b"V".as_ptr(),
@@ -525,25 +581,7 @@ pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eige
 }
 
 #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
-pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
-    if q > n || a.len() < checked_len(&[n, n])? {
-        return Err(CoreError::invalid_input(
-            "symmetric eigenproblem dimensions do not match",
-        ));
-    }
-    if n == 0 || q == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Vec::new(),
-        });
-    }
-    if n == 1 {
-        return Ok(Eigenpairs {
-            values: vec![a[0]],
-            vectors: vec![1.0],
-        });
-    }
-
+fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
     let par = linalg::faer_par();
     let a_view = faer::MatRef::from_row_major_slice(&a[..n * n], n, n);
     let mut u = faer::Mat::<f64>::zeros(n, n);
@@ -585,22 +623,32 @@ pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eige
 
 fn multiply_vector(a: &[f64], x: &[f64], y: &mut [f64]) {
     let n = x.len();
+    assert!(
+        n.checked_mul(n).is_some_and(|nn| a.len() >= nn) && y.len() == n,
+        "matrix-vector multiply dimension mismatch"
+    );
     #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-    unsafe {
-        cblas_dgemv(
-            101,
-            111,
-            n as i32,
-            n as i32,
-            1.0,
-            a.as_ptr(),
-            n as i32,
-            x.as_ptr(),
-            1,
-            0.0,
-            y.as_mut_ptr(),
-            1,
-        );
+    {
+        if n == 0 {
+            return;
+        }
+        let n_i32 = i32::try_from(n).expect("vector length exceeds CBLAS i32 range");
+        unsafe {
+            cblas_dgemv(
+                101,
+                111,
+                n_i32,
+                n_i32,
+                1.0,
+                a.as_ptr(),
+                n_i32,
+                x.as_ptr(),
+                1,
+                0.0,
+                y.as_mut_ptr(),
+                1,
+            );
+        }
     }
     #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
     linalg::multiply(a, x, y, n, n, 1, false);
@@ -613,8 +661,19 @@ fn orthogonalize(
     coefficients: &mut [f64],
     correction: &mut [f64],
 ) -> f64 {
-    let n = work.len() as i32;
-    let count = (vectors.len() / work.len()) as i32;
+    assert!(!work.is_empty(), "work vector must be non-empty");
+    assert_eq!(
+        vectors.len() % work.len(),
+        0,
+        "basis vectors length must be a multiple of work length"
+    );
+    let count_usize = vectors.len() / work.len();
+    assert!(
+        coefficients.len() >= count_usize && correction.len() >= count_usize,
+        "orthogonalize buffer length mismatch"
+    );
+    let n = i32::try_from(work.len()).expect("vector length exceeds CBLAS i32 range");
+    let count = i32::try_from(count_usize).expect("basis vector count exceeds CBLAS i32 range");
     if count > 0 {
         for projection in [&mut *coefficients, &mut *correction] {
             unsafe {
@@ -665,6 +724,17 @@ fn orthogonalize(
     coefficients: &mut [f64],
     _correction: &mut [f64],
 ) -> f64 {
+    assert!(!work.is_empty(), "work vector must be non-empty");
+    assert_eq!(
+        vectors.len() % work.len(),
+        0,
+        "basis vectors length must be a multiple of work length"
+    );
+    let count = vectors.len() / work.len();
+    assert!(
+        coefficients.len() >= count,
+        "orthogonalize coefficient buffer length mismatch"
+    );
     coefficients.fill(0.0);
     for _ in 0..2 {
         for (vector, coefficient) in vectors.chunks_exact(work.len()).zip(&mut *coefficients) {
@@ -937,5 +1007,21 @@ mod tests {
         assert!(zero_tied.ends.is_empty());
         assert!(zero_tied.cutoff_tied);
         assert!(zero_tied.more_positive);
+    }
+
+    #[test]
+    fn dense_eigenpairs_validates_dimensions_and_base_cases() {
+        let mut empty = [];
+        let zero = dense_eigenpairs(&mut empty, 0, 0).unwrap();
+        assert!(zero.values.is_empty() && zero.vectors.is_empty());
+
+        let mut single = [3.5];
+        let one = dense_eigenpairs(&mut single, 1, 1).unwrap();
+        assert_eq!(one.values, vec![3.5]);
+        assert_eq!(one.vectors, vec![1.0]);
+
+        let mut small = [1.0, 0.0, 0.0, 1.0];
+        assert!(dense_eigenpairs(&mut small, 2, 3).is_err());
+        assert!(dense_eigenpairs(&mut small[..3], 2, 1).is_err());
     }
 }
