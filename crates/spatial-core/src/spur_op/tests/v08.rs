@@ -156,6 +156,20 @@ fn v08_release_gate_060_vs_050_vs_oracle() {
             "  brackets(t): 0.6.0={current_brackets:?} 0.5.0={:?} dense={:?}",
             legacy.brackets, dense.brackets,
         );
+        for (unit, scale) in [("h_norm", 1.0), ("h_phys", current.max_dist)] {
+            let map_brackets = |brackets: &[[f64; 2]]| -> Vec<_> {
+                brackets
+                    .iter()
+                    .map(|bracket| bracket.map(|t| t / (1.0 - t) * scale))
+                    .collect()
+            };
+            println!(
+                "  brackets({unit}): 0.6.0={:?} 0.5.0={:?} dense={:?}",
+                map_brackets(&current_brackets),
+                map_brackets(&legacy.brackets),
+                map_brackets(&dense.brackets),
+            );
+        }
         assert_eq!(current_components.len(), dense.components.len(), "{name}");
         assert_eq!((omit, gaps), (0, 0), "{name}");
     }

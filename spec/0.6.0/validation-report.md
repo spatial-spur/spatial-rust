@@ -71,21 +71,31 @@ Each schedule found one component in every fixture. The columns for omissions an
 
 | Geometry | 0.6.0 evals (s) | Omitted / gaps | 0.5.0 evals (s) | Omitted / gaps | Dense evals (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Ordinary | 276 (2.51) | 0/0 | 566 (4.85) | 0/0 | 1041 (13.41) |
-| Clustered | 285 (3.55) | 0/0 | 668 (8.03) | 0/0 | 1067 (12.01) |
-| Close pair | 332 (7.07) | 0/0 | 2094 (30.31) | 0/0 | 1208 (19.11) |
-| Borderline Matérn/exp | 276 (2.69) | 0/0 | 617 (5.42) | 0/0 | 1041 (9.15) |
-| Chetty | 287 (3.01) | 0/0 | 2106 (19.25) | 0/0 | 1074 (11.50) |
+| Ordinary | 276 (2.64) | 0/0 | 566 (5.62) | 0/0 | 1041 (9.66) |
+| Clustered | 285 (3.83) | 0/0 | 668 (8.10) | 0/0 | 1067 (16.58) |
+| Close pair | 332 (5.47) | 0/0 | 2094 (28.94) | 0/0 | 1208 (17.70) |
+| Borderline Matérn/exp | 276 (3.21) | 0/0 | 617 (7.33) | 0/0 | 1041 (10.74) |
+| Chetty | 287 (3.22) | 0/0 | 2106 (22.51) | 0/0 | 1074 (18.42) |
 
-The transition brackets below use `t=h/(1+h)`. To recover the corresponding normalized half-life, use `h=t/(1-t)`. The ordinary case has an upper crossing. The other four have a lower crossing. The test prints unrounded brackets and detected components.
+For the ordinary fixture, the component runs from exact zero to the upper bracket bound. For the other fixtures it runs from the lower bracket bound to exact infinity. The table gives compactified bounds `t`, normalized half-lives `h_norm = t/(1-t)`, and physical half-lives `h_phys = diameter * h_norm`, in coordinate units for the synthetic fixtures and meters for Chetty. The test prints unrounded brackets and component bounds.
 
-| Geometry | 0.6.0 bracket | 0.5.0 bracket | Dense bracket |
-| --- | --- | --- | --- |
-| Ordinary | [0.15214815425, 0.15214816485] | [0.15214812756, 0.15214815736] | [0.15214815497, 0.15214815515] |
-| Clustered | [0.11564710705, 0.11564711532] | [0.11564710736, 0.11564713717] | [0.11564710964, 0.11564710976] |
-| Close pair | [0.08295682223, 0.08295682847] | [0.08295682073, 0.08295685053] | [0.08295682427, 0.08295682440] |
-| Borderline Matérn/exp | [0.07073563236, 0.07073563772] | [0.07073563337, 0.07073566318] | [0.07073563534, 0.07073563545] |
-| Chetty | [0.03770728162, 0.03770728472] | [0.03770726919, 0.03770729899] | [0.03770728234, 0.03770728241] |
+| Geometry | Schedule | Compactified `t` | Normalized `h` | Physical `h` |
+| --- | --- | --- | --- | --- |
+| Ordinary | 0.6.0 | [0.15214815425, 0.15214816485] | [0.17945134520, 0.17945135995] | [0.23052065788, 0.23052067682] |
+| Ordinary | 0.5.0 | [0.15214812756, 0.15214815736] | [0.17945130807, 0.17945134952] | [0.23052061017, 0.23052066343] |
+| Ordinary | Dense | [0.15214815497, 0.15214815515] | [0.17945134621, 0.17945134645] | [0.23052065917, 0.23052065948] |
+| Clustered | 0.6.0 | [0.11564710705, 0.11564711532] | [0.13077031576, 0.13077032633] | [0.11590213680, 0.11590214617] |
+| Clustered | 0.5.0 | [0.11564710736, 0.11564713717] | [0.13077031615, 0.13077035426] | [0.11590213715, 0.11590217093] |
+| Clustered | Dense | [0.11564710964, 0.11564710976] | [0.13077031907, 0.13077031922] | [0.11590213974, 0.11590213987] |
+| Close pair | 0.6.0 | [0.08295682223, 0.08295682847] | [0.09046119555, 0.09046120297] | [0.11620517131, 0.11620518084] |
+| Close pair | 0.5.0 | [0.08295682073, 0.08295685053] | [0.09046119376, 0.09046122920] | [0.11620516901, 0.11620521453] |
+| Close pair | Dense | [0.08295682427, 0.08295682440] | [0.09046119797, 0.09046119813] | [0.11620517442, 0.11620517462] |
+| Borderline Matérn/exp | 0.6.0 | [0.07073563236, 0.07073563772] | [0.07612003088, 0.07612003708] | [0.09778271417, 0.09778272214] |
+| Borderline Matérn/exp | 0.5.0 | [0.07073563337, 0.07073566318] | [0.07612003205, 0.07612006657] | [0.09778271568, 0.09778276001] |
+| Borderline Matérn/exp | Dense | [0.07073563534, 0.07073563545] | [0.07612003433, 0.07612003446] | [0.09778271860, 0.09778271877] |
+| Chetty | 0.6.0 | [0.03770728162, 0.03770728472] | [0.03918483524, 0.03918483859] | [330986.705164, 330986.733443] |
+| Chetty | 0.5.0 | [0.03770726919, 0.03770729899] | [0.03918482182, 0.03918485400] | [330986.591786, 330986.863635] |
+| Chetty | Dense | [0.03770728234, 0.03770728241] | [0.03918483602, 0.03918483609] | [330986.711759, 330986.712332] |
 
 ---
 
@@ -151,13 +161,19 @@ Stata's `~1e-7` relative differences on `coef`, `se`, `c_end`, and half-life end
 
 ## 7. Automated Verification Summary
 
-- **Rust workspace & core checks:**
-  - `cargo fmt --all -- --check`
-  - `cargo clippy --workspace --exclude spatial-r --all-targets --release -- -D warnings`
-  - `cargo test --workspace --release --exclude spatial-r` (`spatial-core`, `spec_060_verification`, `spatial-stata`)
-  - `cargo test -p spatial-core --release --features portable`
-  - `cargo test -p spatial-r --release`
-- **Host integration suites:**
-  - Python: `pytest tests/python` — `32 passed`; reproducible V04 gate driver `python -m scripts.validate_v04_scpc` (passed); V08 gate via `cargo test -p spatial-core --release v08_release_gate -- --ignored` (passed)
-  - R: `Rscript r/spatialSpur/tests/installed.R` + `gctorture(TRUE)` `spurhalflife` smoke test + CRAN source archive (`3.49 MB`) — passed
-  - Stata: `stata-se -b do tests/stata/installed.do` — `Stata installed integration checks passed`
+| Check | Observed result |
+| --- | --- |
+| `cargo fmt --all -- --check` and release Clippy with warnings denied | Both passed |
+| `cargo test --workspace --release --exclude spatial-r` | 129 passed, 0 failed, 3 ignored |
+| `cargo test -p spatial-core --release --features portable` | 114 passed, 0 failed, 3 ignored |
+| `cargo test -p spatial-r --release` | 5 passed, 0 failed, 0 ignored |
+| `pytest tests/python` with current dependencies | 34 passed, 0 failed, 0 skipped |
+| `pytest tests/python` with Statsmodels 0.14.4 and SciPy 1.15.3 | 28 passed, 0 failed, 6 skipped because PyFixest was absent |
+| R installed integration and calibration under `gctorture(TRUE)` | 1 installed integration script and 1 smoke check passed |
+| Stata installed integration | 1 installed integration script passed |
+| Cross-host Chetty parity with shared draws | 52 fits per host passed across Python, R, and Stata |
+| V04 SCPC grid and prefix gate | 15 fixture/correlation combinations and 2 Chetty fits passed |
+| V08 half-life release gate | 1 gate passed across 5 fixtures |
+| V11 release benchmarks | 2 passed, 0 failed |
+
+The default Rust suites leave the V08 release gate and both V11 benchmarks for explicit runs. The installed R and Stata scripts stop on assertion failure and report success for the whole script.
