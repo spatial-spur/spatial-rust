@@ -102,8 +102,9 @@ jobs:
         run: |
           wheel=$(find "$GITHUB_WORKSPACE/dist" -name '*.whl' -print -quit)
           python -m venv "$RUNNER_TEMP/floor-venv"
+          # Statsmodels 0.14.4 cannot import with SciPy 1.16 or newer.
           "$RUNNER_TEMP/floor-venv/bin/python" -m pip install \
-            "$wheel[test]" "statsmodels==0.14.4" "pandas>=2.2,<3" "numpy<2.3"
+            "$wheel[test]" "statsmodels==0.14.4" "pandas>=2.2,<3" "numpy<2.3" "scipy<1.16"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/floor-venv/bin/python" -m pytest -q "$GITHUB_WORKSPACE/tests/python"
       - uses: actions/setup-python@v6
