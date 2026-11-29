@@ -59,7 +59,7 @@ program spurtest, rclass sortpreserve
     _spatial_spur loadmat, matrix(`meshmat') file("`meshfile'")
     capture confirm matrix `meshmat'
     if !_rc {
-        matrix colnames `meshmat' = c_norm c_phys target_rho exceedance_count p exact_limit
+        matrix colnames `meshmat' = c_norm c_phys achieved_avc exceedance_count p exact_limit cv01 cv05 cv10
         return matrix mesh = `meshmat'
     }
     _spatial_spur loadmat, matrix(`tunemat') file("`tunefile'")

@@ -58,12 +58,12 @@ program spur, rclass sortpreserve
     local use_tune = cond(`"`tunefile'"' == "", "_", `"`tunefile'"')
     local seed_arg = trim(string(`seed', "%15.0f"))
     local ll = "`latlong'" != ""
-    tempname diagnostics cuts info prior
+    tempname diagnostics cuts info prior rank
     matrix `diagnostics' = J(4,3,.)
     matrix `cuts' = J(4,3,.)
     matrix `info' = J(4,8,.)
     _spatial_spur invoke, vars("`coords' `varlist' `source'") sample(`touse') ///
-        command(`"spur_pipeline `d' `p' 1 `ll' `q' `nrep' "`nrep_tune'" `seed_arg' "`nthreads'" "`use_file'" "`use_tune'" `diagnostics' `cuts' `info'"')
+        command(`"spur_pipeline `d' `p' 1 `ll' `q' `nrep' "`nrep_tune'" `seed_arg' "`nthreads'" "`use_file'" "`use_tune'" `diagnostics' `cuts' `info' `rank'"')
 
     _estimates hold `prior', restore nullok
     local scpc_opts avc(`avc') `latlong' `uncond' `cvs' backend(`"`backend'"') nthreads(`nthreads')
@@ -131,7 +131,7 @@ program spur, rclass sortpreserve
     return scalar n_obs = `n'
     return scalar n_excluded = `n_excluded'
     return scalar n_sites = `n'
-    return scalar whitening_rank = scalar(_native_pipe_rank)
+    return scalar whitening_rank = scalar(`rank')
     return scalar levels_q = `levels_q'
     return scalar transformed_q = `transformed_q'
     if `"`drawfile'"' == "" return scalar seed = `seed'

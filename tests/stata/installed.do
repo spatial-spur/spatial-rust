@@ -57,10 +57,17 @@ assert "`r(distance_units)'" == "input_units"
 assert "`r(status)'" != ""
 assert `"`c(rngstate)'"' == `"`state'"'
 
+scalar _native_tr_rank = 4123
+scalar _native_tr_iso_cnt = 5123
+scalar _native_pipe_rank = 6123
 spurtransform y, prefix(h_) replace transformation(nn) nthreads(1)
+assert r(isolated_count) == 0
+assert scalar(_native_tr_rank) == 4123 & scalar(_native_tr_iso_cnt) == 5123
 assert h_yy == 7
 assert !missing(h_y)
 spur y x, q(4) nrep(200) replace avc(.999) nthreads(1)
+assert r(whitening_rank) > 1
+assert scalar(_native_pipe_rank) == 6123
 assert !missing(h_x)
 quietly datasignature
 local before = r(datasignature)
@@ -218,13 +225,42 @@ assert mreldif(comp_raw, comp_scaled) < 1e-12
 
 mata: mata clear
 mata: _sp_fd = 12345
+mata: __000000 = 123; __000001 = 198
+mata: st_local("mata_globals", invtokens(direxternal("*")'))
 spurtest i0 y, q(4) nrep(200) backend(rust) nthreads(1)
 matrix m_i0 = r(mesh)
 matrix t_i0 = r(tuning_evaluations)
-assert rowsof(m_i0) >= 2 & colsof(m_i0) == 6
+matrix cv_i0 = r(cv)
+assert rowsof(m_i0) >= 2 & colsof(m_i0) == 9
+local mesh_columns : colnames m_i0
+assert "`mesh_columns'" == "c_norm c_phys achieved_avc exceedance_count p exact_limit cv01 cv05 cv10"
 assert rowsof(t_i0) >= 2 & colsof(t_i0) == 2
 assert inrange(r(worst_mesh_index), 1, rowsof(m_i0))
 assert m_i0[r(worst_mesh_index), 4] == r(exceedance_count)
+mata: assert(max(abs(colmax(st_matrix("m_i0")[,7..9])' - st_matrix("cv_i0"))) < 1e-12)
+mata: assert(invtokens(direxternal("*")') == st_local("mata_globals"))
+
+preserve
+clear
+set obs 3
+gen double s_1 = cond(_n == 1, 0, cond(_n == 2, 1, 0.5))
+gen double s_2 = cond(_n == 3, sqrt(3) / 2, 0)
+gen double y = _n
+quietly spurtest i0 y, q(2) nrep(99) nthreads(1)
+assert r(p) == 1 & missing(r(exceedance_count))
+mata: assert(length(st_matrix("r(mesh)")) == 0)
+restore
+
+tempfile truncated_mesh
+tempname bad_file bad_matrix
+file open `bad_file' using "`truncated_mesh'", write binary
+file write `bad_file' %8z (1) %8z (2)
+file close `bad_file'
+capture _spatial_spur loadmat, matrix(`bad_matrix') file("`truncated_mesh'")
+assert _rc != 0
+mata: assert(invtokens(direxternal("*")') == st_local("mata_globals"))
+mata: assert(__000000 == 123 & __000001 == 198)
+mata: rmexternal("__000000"); rmexternal("__000001")
 
 preserve
 clear

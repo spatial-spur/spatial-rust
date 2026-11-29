@@ -40,6 +40,7 @@ program spurtransform, rclass sortpreserve
     local d 0
     local ll = "`latlong'" != ""
     local cluster = "`clustvar'" != ""
+    tempname rank isolated_count
     if `cluster' {
         tempvar group
         quietly egen long `group' = group(`clustvar')
@@ -71,7 +72,7 @@ program spurtransform, rclass sortpreserve
         local n_kept = r(N)
         local variables : word count `varlist'
         _spatial_spur invoke, vars("`coords' `groups' `varlist' `source'") sample(`touse') ///
-            command(`"spur_transform `d' `transformation' `ll' "`radius'" `cluster' `variables' "`nthreads'""')
+            command(`"spur_transform `d' `transformation' `ll' "`radius'" `cluster' `variables' "`nthreads'" `rank' `isolated_count'"')
     }
     else {
         marksample selected, novarlist
@@ -102,13 +103,13 @@ program spurtransform, rclass sortpreserve
             }
             local result : word `i' of `source'
             _spatial_spur invoke, vars("`coords' `groups' `v' `result'") sample(`touse') ///
-                command(`"spur_transform `d' `transformation' `ll' "`radius'" `cluster' 1 "`nthreads'""')
+                command(`"spur_transform `d' `transformation' `ll' "`radius'" `cluster' 1 "`nthreads'" `rank' `isolated_count'"')
         }
     }
     local native_dist_units "`r(dist_units)'"
     _spatial_spur commit, outputs("`outputs'") source("`source'") `replace'
-    if !missing(scalar(_native_tr_rank)) return scalar whitening_rank = scalar(_native_tr_rank)
-    return scalar isolated_count = scalar(_native_tr_iso_cnt)
+    if !missing(scalar(`rank')) return scalar whitening_rank = scalar(`rank')
+    return scalar isolated_count = scalar(`isolated_count')
     if !missing(`n_kept') {
         return scalar n_obs = `n_kept'
         return scalar n_excluded = _N - `n_kept'
