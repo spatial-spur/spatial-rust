@@ -538,6 +538,79 @@ pub(crate) fn avg_correlation_geometry(geom: &UnitDiameterGeometry<'_>, c_norm: 
     mass / total_pairs
 }
 
+pub(crate) fn avg_correlation_grid_geometry(
+    geom: &UnitDiameterGeometry<'_>,
+    rates: &[f64],
+) -> Result<Vec<f64>, CoreError> {
+    if rates.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(cache) = geom.pair_cache() {
+        let average = |&rate| avg_correlation(rate, cache);
+        return Ok(if use_parallel() && rates.len() >= 4 {
+            rates.par_iter().map(average).collect()
+        } else {
+            rates.iter().map(average).collect()
+        });
+    }
+
+    // Stream lower-triangular tiles across the whole rate grid. The fixed row
+    // groups and ordered reduction make the result independent of thread count.
+    const ROWS_PER_TILE: usize = 64;
+    let n = geom.n();
+    let n_tiles = (n - 1).div_ceil(ROWS_PER_TILE);
+    let mut partials = crate::zeroed(&[n_tiles, rates.len()], "correlation grid tile sums")?;
+    let accumulate_tile = |(tile, sums): (usize, &mut [f64])| -> Result<(), CoreError> {
+        let mut distances = crate::zeroed(&[CHUNK_SIZE], "correlation grid distances")?;
+        let mut exp = crate::zeroed(&[CHUNK_SIZE], "correlation grid exponentials")?;
+        let mut accumulate = |distances: &[f64]| {
+            let exp = &mut exp[..distances.len()];
+            for (&rate, sum) in rates.iter().zip(sums.iter_mut()) {
+                linalg::exp_scaled(distances, -rate, exp);
+                *sum += exp.iter().sum::<f64>();
+            }
+        };
+        let start = 1 + tile * ROWS_PER_TILE;
+        let mut len = 0;
+        for i in start..n.min(start + ROWS_PER_TILE) {
+            for j in 0..i {
+                distances[len] = geom.dist_norm(i, j);
+                len += 1;
+                if len == CHUNK_SIZE {
+                    accumulate(&distances);
+                    len = 0;
+                }
+            }
+        }
+        if len > 0 {
+            accumulate(&distances[..len]);
+        }
+        Ok(())
+    };
+    if use_parallel() && n_tiles > 1 {
+        partials
+            .par_chunks_exact_mut(rates.len())
+            .enumerate()
+            .try_for_each(accumulate_tile)?;
+    } else {
+        partials
+            .chunks_exact_mut(rates.len())
+            .enumerate()
+            .try_for_each(accumulate_tile)?;
+    }
+    let mut averages = crate::zeroed(&[rates.len()], "correlation grid averages")?;
+    for sums in partials.chunks_exact(rates.len()) {
+        for (average, &sum) in averages.iter_mut().zip(sums) {
+            *average += sum;
+        }
+    }
+    let total_pairs = (n as f64) * ((n - 1) as f64) * 0.5;
+    for value in &mut averages {
+        *value /= total_pairs;
+    }
+    Ok(averages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
