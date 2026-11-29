@@ -20,63 +20,41 @@ const EXTRA_CV_LEVELS: [f64; 3] = [0.32, 0.10, 0.01];
 const SCALE_REL_TOL: f64 = 1e-12;
 const INITIAL_PREFIX_LIMIT: usize = 20;
 
-/// Complete input bundle for one exact SCPC inference call.
-///
-/// All two-dimensional arrays are contiguous and row-major.
-pub struct ExactScpcRequest<'a> {
-    pub coords: &'a [f64],
-    pub n: usize,
-    pub d: usize,
-    pub metric: Metric,
-    pub avc: f64,
-    pub uncond: bool,
-    pub cvs: bool,
-    /// Estimated regression coefficients (`k_use`).
-    pub coef: &'a [f64],
-    /// Coefficient influence contributions, scaled by the site count (`n x k_use`).
-    pub wj: &'a [f64],
-    /// Cluster membership indices in `0..n` for `m_obs` observations when clustered,
-    /// or `None` when spatial sites equal observations (`m_obs == n`).
-    pub cluster_id: Option<&'a [usize]>,
-    /// Optional 1-way absorbed fixed-effect membership indices in `0..n_fe` for `m_obs`
-    /// observations when `uncond == false`, or `None` when not demeaning by a 1-way FE.
-    pub fe_id: Option<&'a [usize]>,
-    /// Conditional regressor direction (`m_obs x k_use`): required when `uncond == false`.
-    pub xj: Option<&'a [f64]>,
-    /// Conditional scaling direction (`m_obs x k_use`): required when `uncond == false`.
-    pub xjs: Option<&'a [f64]>,
-    pub proj_u: Option<&'a [f64]>,
-    pub proj_v: Option<&'a [f64]>,
-    pub proj_rank: usize,
-    /// Critical value solver tolerance in ordinary t-units (default `0.001`).
-    pub cv_tolerance: f64,
-    /// Optional thread budget (`Some(1)` runs sequentially on caller thread).
-    pub nthreads: Option<usize>,
+/// Selection between exact dense eigendecomposition and landmark Nyström approximation.
+#[derive(Clone, Copy)]
+pub(crate) enum ScpcMode {
+    Exact,
+    Nystrom {
+        seed: u32,
+        landmarks: usize,
+        samples: usize,
+    },
 }
 
-/// Complete input bundle for one approximate (Nyström) SCPC inference call.
-pub struct ApproxScpcRequest<'a> {
-    pub coords: &'a [f64],
-    pub n: usize,
-    pub d: usize,
-    pub metric: Metric,
-    pub avc: f64,
-    pub uncond: bool,
-    pub cvs: bool,
-    pub coef: &'a [f64],
-    pub wj: &'a [f64],
-    pub cluster_id: Option<&'a [usize]>,
-    pub fe_id: Option<&'a [usize]>,
-    pub xj: Option<&'a [f64]>,
-    pub xjs: Option<&'a [f64]>,
-    pub proj_u: Option<&'a [f64]>,
-    pub proj_v: Option<&'a [f64]>,
-    pub proj_rank: usize,
-    pub cv_tolerance: f64,
-    pub nthreads: Option<usize>,
-    pub seed: u32,
-    pub landmarks: usize,
-    pub samples: usize,
+/// Complete internal input bundle for exact or Nyström SCPC inference.
+///
+/// All two-dimensional arrays are contiguous and row-major.
+pub(crate) struct ScpcRequest<'a> {
+    pub(crate) coords: &'a [f64],
+    pub(crate) n: usize,
+    pub(crate) d: usize,
+    pub(crate) metric: Metric,
+    pub(crate) avc: f64,
+    pub(crate) uncond: bool,
+    pub(crate) cvs: bool,
+    pub(crate) coef: &'a [f64],
+    pub(crate) wj: &'a [f64],
+    pub(crate) cluster_id: Option<&'a [usize]>,
+    pub(crate) fe_id: Option<&'a [usize]>,
+    pub(crate) xj: Option<&'a [f64]>,
+    pub(crate) xjs: Option<&'a [f64]>,
+    pub(crate) proj_u: Option<&'a [f64]>,
+    pub(crate) proj_v: Option<&'a [f64]>,
+    pub(crate) proj_rank: usize,
+    pub(crate) raw_ols: Option<(&'a [f64], usize, &'a [f64])>,
+    pub(crate) cv_tolerance: f64,
+    pub(crate) nthreads: Option<usize>,
+    pub(crate) mode: ScpcMode,
 }
 
 /// Output of exact and approximate SCPC inference.
@@ -225,76 +203,6 @@ fn normalize_covariance_basis(mut weights: Vec<f64>) -> Vec<f64> {
 #[allow(clippy::too_many_arguments)]
 pub type Residualize<'a> = dyn Fn(&mut [f64], usize) -> Result<(), CoreError> + 'a;
 
-struct ScpcCommon<'a> {
-    coords: &'a [f64],
-    n: usize,
-    d: usize,
-    metric: Metric,
-    avc: f64,
-    uncond: bool,
-    cvs: bool,
-    coef: &'a [f64],
-    wj: &'a [f64],
-    cluster_id: Option<&'a [usize]>,
-    fe_id: Option<&'a [usize]>,
-    xj: Option<&'a [f64]>,
-    xjs: Option<&'a [f64]>,
-    proj_u: Option<&'a [f64]>,
-    proj_v: Option<&'a [f64]>,
-    proj_rank: usize,
-    raw_ols: Option<(&'a [f64], usize, &'a [f64])>,
-    cv_tolerance: f64,
-    nthreads: Option<usize>,
-}
-
-macro_rules! scpc_common_from {
-    ($r:expr) => {
-        Self {
-            coords: $r.coords,
-            n: $r.n,
-            d: $r.d,
-            metric: $r.metric,
-            avc: $r.avc,
-            uncond: $r.uncond,
-            cvs: $r.cvs,
-            coef: $r.coef,
-            wj: $r.wj,
-            cluster_id: $r.cluster_id,
-            fe_id: $r.fe_id,
-            xj: $r.xj,
-            xjs: $r.xjs,
-            proj_u: $r.proj_u,
-            proj_v: $r.proj_v,
-            proj_rank: $r.proj_rank,
-            raw_ols: None,
-            cv_tolerance: $r.cv_tolerance,
-            nthreads: $r.nthreads,
-        }
-    };
-}
-
-impl<'a> From<&'a ExactScpcRequest<'a>> for ScpcCommon<'a> {
-    fn from(r: &'a ExactScpcRequest<'a>) -> Self {
-        scpc_common_from!(r)
-    }
-}
-
-impl<'a> From<&'a ApproxScpcRequest<'a>> for ScpcCommon<'a> {
-    fn from(r: &'a ApproxScpcRequest<'a>) -> Self {
-        scpc_common_from!(r)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ScpcMode {
-    Exact,
-    Nystrom {
-        seed: u32,
-        landmarks: usize,
-        samples: usize,
-    },
-}
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_conditional_basis(
@@ -311,7 +219,7 @@ fn build_conditional_basis(
     proj_v: Option<&[f64]>,
     proj_rank: usize,
 ) -> Result<Vec<f64>, CoreError> {
-    let common = ScpcCommon {
+    let common = ScpcRequest {
         coords: &[],
         n,
         d: 1,
@@ -331,6 +239,7 @@ fn build_conditional_basis(
         raw_ols: None,
         cv_tolerance: 0.001,
         nthreads: None,
+        mode: ScpcMode::Exact,
     };
     conditional_basis(wfin, q, &common, xj, xjs, col_j, None)
 }
@@ -339,7 +248,7 @@ fn build_conditional_basis(
 fn conditional_basis(
     wfin: &[f64],
     q: usize,
-    common: &ScpcCommon<'_>,
+    common: &ScpcRequest<'_>,
     xj: &[f64],
     xjs: &[f64],
     col_j: usize,
@@ -532,7 +441,7 @@ fn dd_orth_col(
 
 fn dd_exact_colocation_zero(
     wfin: &[f64],
-    common: &ScpcCommon<'_>,
+    common: &ScpcRequest<'_>,
     locations: &Locations,
     col_j: usize,
     x_raw: &[f64],
@@ -640,7 +549,7 @@ fn dd_exact_colocation_zero(
 fn check_colocation_group_degeneracy(
     wx: &[f64],
     wfin: &[f64],
-    common: &ScpcCommon<'_>,
+    common: &ScpcRequest<'_>,
     col_j: usize,
     locations: &Locations,
     width: usize,
@@ -685,7 +594,7 @@ fn check_colocation_group_degeneracy(
     Ok(())
 }
 
-fn validate_common_inputs(common: &ScpcCommon<'_>) -> Result<f64, CoreError> {
+fn validate_common_inputs(common: &ScpcRequest<'_>) -> Result<f64, CoreError> {
     let (n, d, avc, coef, wj, cv_tolerance) = (
         common.n,
         common.d,
@@ -1106,7 +1015,7 @@ fn project_conditional_weights(
     geom: &UnitDiameterGeometry<'_>,
     wfin: &[f64],
     q: usize,
-    common: &ScpcCommon<'_>,
+    common: &ScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<Vec<Vec<f64>>, CoreError> {
     let k_use = common.coef.len();
@@ -1127,7 +1036,7 @@ fn project_conditional_weights(
 
 fn finish_scpc_pipeline(
     phase1: ScpcPhaseOne<'_>,
-    common: &ScpcCommon<'_>,
+    common: &ScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<ScpcOutput, CoreError> {
     let k_use = common.coef.len();
@@ -1186,16 +1095,15 @@ fn finish_scpc_pipeline(
     })?
 }
 
-fn run_scpc_with_projection(
-    common: ScpcCommon<'_>,
-    mode: ScpcMode,
+pub(crate) fn run_scpc_prepared(
+    common: ScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<ScpcOutput, CoreError> {
     validate_common_inputs(&common)?;
     let n = common.n;
     if let ScpcMode::Nystrom {
         landmarks, samples, ..
-    } = mode
+    } = common.mode
     {
         if landmarks < 2 || samples == 0 {
             return Err(CoreError::invalid_input(
@@ -1203,7 +1111,7 @@ fn run_scpc_with_projection(
             ));
         }
     }
-    let (exact, q_limit, subsets_opt) = match mode {
+    let (exact, q_limit, subsets_opt) = match common.mode {
         ScpcMode::Exact => (true, n - 1, None),
         ScpcMode::Nystrom {
             seed,
@@ -1321,44 +1229,6 @@ fn run_scpc_with_projection(
     )??;
 
     finish_scpc_pipeline(phase1, &common, residualize)
-}
-
-#[cfg(test)]
-pub fn run_exact_scpc(req: &ExactScpcRequest<'_>) -> Result<ScpcOutput, CoreError> {
-    run_scpc_with_projection(req.into(), ScpcMode::Exact, None)
-}
-
-pub(crate) fn run_exact_scpc_prepared(
-    req: &ExactScpcRequest<'_>,
-    residualize: Option<&Residualize<'_>>,
-    raw_ols: Option<(&[f64], usize, &[f64])>,
-) -> Result<ScpcOutput, CoreError> {
-    let mut common: ScpcCommon<'_> = req.into();
-    common.raw_ols = raw_ols;
-    run_scpc_with_projection(common, ScpcMode::Exact, residualize)
-}
-
-#[cfg(test)]
-pub fn run_approx_scpc(req: &ApproxScpcRequest<'_>) -> Result<ScpcOutput, CoreError> {
-    run_approx_scpc_prepared(req, None, None)
-}
-
-pub(crate) fn run_approx_scpc_prepared(
-    req: &ApproxScpcRequest<'_>,
-    residualize: Option<&Residualize<'_>>,
-    raw_ols: Option<(&[f64], usize, &[f64])>,
-) -> Result<ScpcOutput, CoreError> {
-    let mut common: ScpcCommon<'_> = req.into();
-    common.raw_ols = raw_ols;
-    run_scpc_with_projection(
-        common,
-        ScpcMode::Nystrom {
-            seed: req.seed,
-            landmarks: req.landmarks,
-            samples: req.samples,
-        },
-        residualize,
-    )
 }
 
 #[cfg(test)]

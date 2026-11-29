@@ -1,9 +1,6 @@
 //! Regression-side preparation for exact and Nyström SCPC. All matrices are row-major.
 
-use crate::scpc_op::{
-    run_approx_scpc_prepared, run_exact_scpc_prepared, ApproxScpcRequest, ExactScpcRequest,
-    Residualize,
-};
+use crate::scpc_op::{run_scpc_prepared, Residualize, ScpcMode, ScpcRequest};
 use crate::{checked_len, linalg, nystrom::normalize_coords, CoreError, Metric, ScpcOutput};
 
 const RANK_TOL: f64 = 1e-10;
@@ -813,8 +810,8 @@ pub fn run_fitted_scpc(
         samples,
     } = options.geometry
     else {
-        return run_exact_scpc_prepared(
-            &ExactScpcRequest {
+        return run_scpc_prepared(
+            ScpcRequest {
                 coords,
                 n,
                 d,
@@ -831,11 +828,12 @@ pub fn run_fitted_scpc(
                 proj_u: inputs.proj_u.as_deref(),
                 proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
                 proj_rank: inputs.proj_rank,
+                raw_ols,
                 cv_tolerance: options.cv_tolerance,
                 nthreads: options.nthreads,
+                mode: ScpcMode::Exact,
             },
             residualize,
-            raw_ols,
         );
     };
     let (coords, perm) = normalize_coords(coords, n, d, metric)?;
@@ -862,8 +860,8 @@ pub fn run_fitted_scpc(
         || inverse.clone(),
         |ids| ids.iter().map(|&g| inverse[g]).collect(),
     );
-    let mut out = run_approx_scpc_prepared(
-        &ApproxScpcRequest {
+    let mut out = run_scpc_prepared(
+        ScpcRequest {
             coords: &coords,
             n,
             d,
@@ -880,14 +878,16 @@ pub fn run_fitted_scpc(
             proj_u: inputs.proj_u.as_deref(),
             proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
             proj_rank: inputs.proj_rank,
+            raw_ols: raw_ols_ref,
             cv_tolerance: options.cv_tolerance,
             nthreads: options.nthreads,
-            seed,
-            landmarks,
-            samples,
+            mode: ScpcMode::Nystrom {
+                seed,
+                landmarks,
+                samples,
+            },
         },
         residualize,
-        raw_ols_ref,
     )?;
     let width = out.q + 1;
     out.wfin = inverse

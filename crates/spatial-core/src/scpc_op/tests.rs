@@ -4,6 +4,10 @@ use super::*;
 use crate::distance::{distance_matrix, lower_triangle, Distances};
 use crate::ErrorKind;
 
+fn run_scpc(req: ScpcRequest<'_>) -> Result<ScpcOutput, CoreError> {
+    run_scpc_prepared(req, None)
+}
+
 fn ln_gamma_test(z: f64) -> f64 {
     const COEFFS: [f64; 9] = [
         0.9999999999998099,
@@ -372,7 +376,7 @@ fn identity_covariance_probability_matches_student_t_and_near_zero_tail() {
     let coords = [0.0, 1.0];
     let coef = [1e-6];
     let wj = [1.0, -1.0];
-    let out = run_exact_scpc(&ExactScpcRequest {
+    let out = run_scpc(ScpcRequest {
         coords: &coords,
         n: 2,
         d: 1,
@@ -391,6 +395,8 @@ fn identity_covariance_probability_matches_student_t_and_near_zero_tail() {
         proj_rank: 0,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     assert_eq!(out.q, 1);
@@ -419,7 +425,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
     let n = y.len();
     let (coef, wj, xj, xjs, q_mat, proj_rank) = prepare_bench_ols(&y, &x);
 
-    let out_euclid = run_exact_scpc(&ExactScpcRequest {
+    let out_euclid = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 2,
@@ -438,6 +444,8 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         proj_rank,
         cv_tolerance: 0.001,
         nthreads: Some(2),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
 
@@ -479,7 +487,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
     }
 
     // Single-threaded serial execution on caller thread matches multi-threaded exactly
-    let out_one = run_exact_scpc(&ExactScpcRequest {
+    let out_one = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 2,
@@ -498,6 +506,8 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         proj_rank,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     assert_eq!(out_one.q, out_euclid.q);
@@ -509,7 +519,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
     let y_scale = 1e-12;
     let y_scaled: Vec<f64> = y.iter().map(|&v| v * y_scale).collect();
     let (coef_ys, wj_ys, _, _, _, _) = prepare_bench_ols(&y_scaled, &x);
-    let out_ys = run_exact_scpc(&ExactScpcRequest {
+    let out_ys = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 2,
@@ -528,6 +538,8 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         proj_rank,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     assert_eq!(out_ys.q, out_euclid.q);
@@ -548,7 +560,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
     // Coordinate rescaling (`coords * 1e-6`) preserves q, se, t, p and scales c0 by 1e6
     let c_scale = 1e-6;
     let coords_scaled: Vec<f64> = coords.iter().map(|&v| v * c_scale).collect();
-    let out_cs = run_exact_scpc(&ExactScpcRequest {
+    let out_cs = run_scpc(ScpcRequest {
         coords: &coords_scaled,
         n,
         d: 2,
@@ -567,6 +579,8 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         proj_rank,
         cv_tolerance: 0.001,
         nthreads: Some(2),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     assert_eq!(out_cs.q, out_euclid.q);
@@ -577,7 +591,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
 
     // Exact zero wj produces structured DegenerateVariance error
     let wj_zero = vec![0.0; n * 3];
-    let err = run_exact_scpc(&ExactScpcRequest {
+    let err = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 2,
@@ -596,12 +610,14 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         proj_rank: 0,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::DegenerateVariance);
 
     // Latlong conditional (`s_1 = lon, s_2 = lat`)
-    let out_geo = run_exact_scpc(&ExactScpcRequest {
+    let out_geo = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 2,
@@ -620,6 +636,8 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         proj_rank,
         cv_tolerance: 0.001,
         nthreads: Some(2),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     assert_eq!(out_geo.q, 18);
@@ -631,7 +649,7 @@ fn exact_scpc_matches_release_score_statistics_bench_1000() {
     let n = y.len();
     let (coef, wj, xj, xjs, q_mat, proj_rank) = prepare_bench_ols(&y, &x);
 
-    let out = run_exact_scpc(&ExactScpcRequest {
+    let out = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 2,
@@ -650,6 +668,8 @@ fn exact_scpc_matches_release_score_statistics_bench_1000() {
         proj_rank,
         cv_tolerance: 0.001,
         nthreads: Some(4),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
 
@@ -753,7 +773,7 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         })
         .collect();
     let q_int = modified_gram_schmidt(&x_int, m_obs, 2);
-    let out_int = run_exact_scpc(&ExactScpcRequest {
+    let out_int = run_scpc(ScpcRequest {
         coords: &s_sites,
         n: g_sites,
         d: 1,
@@ -772,6 +792,8 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         proj_rank: 2,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     let cv5_int = out_int.scpccvs.as_ref().unwrap()[2];
@@ -816,7 +838,7 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         })
         .collect();
     let q_no = modified_gram_schmidt(&x_obs, m_obs, 1);
-    let out_no = run_exact_scpc(&ExactScpcRequest {
+    let out_no = run_scpc(ScpcRequest {
         coords: &s_sites,
         n: g_sites,
         d: 1,
@@ -835,6 +857,8 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         proj_rank: 1,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     let cv5_no = out_no.scpccvs.as_ref().unwrap()[2];
@@ -848,7 +872,7 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
     let n = y.len();
     let (coef, wj, xj, xjs, q_mat, proj_rank) = prepare_bench_ols(&y, &x);
     let singleton: Vec<usize> = (0..n).collect();
-    let out_none = run_exact_scpc(&ExactScpcRequest {
+    let out_none = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 2,
@@ -867,9 +891,11 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         proj_rank,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
-    let out_sing = run_exact_scpc(&ExactScpcRequest {
+    let out_sing = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 2,
@@ -888,6 +914,8 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         proj_rank,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     for (a, b) in out_none.scpcstats.iter().zip(out_sing.scpcstats.iter()) {
@@ -1004,7 +1032,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
     let q_dm = modified_gram_schmidt(&x_dm, n_obs, 2);
     let q_dum = modified_gram_schmidt(&x_full_dum, n_obs, 2 + n_fe);
 
-    let out_fe_ols = run_exact_scpc(&ExactScpcRequest {
+    let out_fe_ols = run_scpc(ScpcRequest {
         coords: &s_obs,
         n: n_obs,
         d: 2,
@@ -1023,9 +1051,11 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         proj_rank: 2,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
-    let out_dum_ols = run_exact_scpc(&ExactScpcRequest {
+    let out_dum_ols = run_scpc(ScpcRequest {
         coords: &s_obs,
         n: n_obs,
         d: 2,
@@ -1044,6 +1074,8 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         proj_rank: 2 + n_fe,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     assert_eq!(out_fe_ols.q, out_dum_ols.q);
@@ -1115,7 +1147,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         })
         .collect();
 
-    let out_fe_ols_c = run_exact_scpc(&ExactScpcRequest {
+    let out_fe_ols_c = run_scpc(ScpcRequest {
         coords: &s_cl,
         n: g_sites,
         d: 2,
@@ -1134,9 +1166,11 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         proj_rank: 2,
         cv_tolerance: 0.001,
         nthreads: Some(2),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
-    let out_dum_ols_c = run_exact_scpc(&ExactScpcRequest {
+    let out_dum_ols_c = run_scpc(ScpcRequest {
         coords: &s_cl,
         n: g_sites,
         d: 2,
@@ -1155,6 +1189,8 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         proj_rank: 2 + n_fe,
         cv_tolerance: 0.001,
         nthreads: Some(2),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     for (a, b) in out_fe_ols_c
@@ -1259,7 +1295,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         .collect();
 
     // IV denominator weights are Xi_s' M' Xi R where M' = I - V U'.
-    let out_fe_iv_c = run_exact_scpc(&ExactScpcRequest {
+    let out_fe_iv_c = run_scpc(ScpcRequest {
         coords: &s_cl,
         n: g_sites,
         d: 2,
@@ -1278,9 +1314,11 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         proj_rank: 2,
         cv_tolerance: 0.001,
         nthreads: Some(2),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
-    let out_dum_iv_c = run_exact_scpc(&ExactScpcRequest {
+    let out_dum_iv_c = run_scpc(ScpcRequest {
         coords: &s_cl,
         n: g_sites,
         d: 2,
@@ -1299,6 +1337,8 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         proj_rank: 2 + n_fe,
         cv_tolerance: 0.001,
         nthreads: Some(2),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     assert_eq!(out_fe_iv_c.q, out_dum_iv_c.q);
@@ -1343,7 +1383,7 @@ fn nystrom_conditional_results_follow_the_coefficient_across_subsets_and_order()
                 .collect()
         };
         let coef_subset: Vec<f64> = columns.iter().map(|&j| coef[j]).collect();
-        run_approx_scpc(&ApproxScpcRequest {
+        run_scpc(ScpcRequest {
             coords: &coords,
             n,
             d: 2,
@@ -1362,9 +1402,12 @@ fn nystrom_conditional_results_follow_the_coefficient_across_subsets_and_order()
             proj_rank: rank,
             cv_tolerance: 0.001,
             nthreads: Some(1),
-            seed: 1,
-            landmarks: 100,
-            samples: 3,
+            raw_ols: None,
+            mode: ScpcMode::Nystrom {
+                seed: 1,
+                landmarks: 100,
+                samples: 3,
+            },
         })
         .unwrap()
     };
@@ -1409,7 +1452,7 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
         let xjs_p = permute_rows(&xjs, &perm, p);
         let q_p = permute_rows(&q_mat, &perm, proj_rank);
 
-        let out_1 = run_approx_scpc(&ApproxScpcRequest {
+        let out_1 = run_scpc(ScpcRequest {
             coords: &coords_norm,
             n,
             d: 2,
@@ -1428,13 +1471,16 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
             proj_rank,
             cv_tolerance: 0.001,
             nthreads: Some(1),
-            seed: 1,
-            landmarks: 1000,
-            samples: 20,
+            raw_ols: None,
+            mode: ScpcMode::Nystrom {
+                seed: 1,
+                landmarks: 1000,
+                samples: 20,
+            },
         })
         .unwrap();
 
-        let out_4 = run_approx_scpc(&ApproxScpcRequest {
+        let out_4 = run_scpc(ScpcRequest {
             coords: &coords_norm,
             n,
             d: 2,
@@ -1453,9 +1499,12 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
             proj_rank,
             cv_tolerance: 0.001,
             nthreads: Some(4),
-            seed: 1,
-            landmarks: 1000,
-            samples: 20,
+            raw_ols: None,
+            mode: ScpcMode::Nystrom {
+                seed: 1,
+                landmarks: 1000,
+                samples: 20,
+            },
         })
         .unwrap();
 
@@ -1510,7 +1559,7 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
     let (coords_norm, perm) =
         crate::nystrom::normalize_coords(&coords, n, 2, Metric::Euclidean).unwrap();
     let wj_p = permute_rows(&wj, &perm, p);
-    let out_u1 = run_approx_scpc(&ApproxScpcRequest {
+    let out_u1 = run_scpc(ScpcRequest {
         coords: &coords_norm,
         n,
         d: 2,
@@ -1529,12 +1578,15 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
         proj_rank: 0,
         cv_tolerance: 0.001,
         nthreads: Some(1),
-        seed: 1,
-        landmarks: 1000,
-        samples: 20,
+        raw_ols: None,
+        mode: ScpcMode::Nystrom {
+            seed: 1,
+            landmarks: 1000,
+            samples: 20,
+        },
     })
     .unwrap();
-    let out_u4 = run_approx_scpc(&ApproxScpcRequest {
+    let out_u4 = run_scpc(ScpcRequest {
         coords: &coords_norm,
         n,
         d: 2,
@@ -1553,9 +1605,12 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
         proj_rank: 0,
         cv_tolerance: 0.001,
         nthreads: Some(4),
-        seed: 1,
-        landmarks: 1000,
-        samples: 20,
+        raw_ols: None,
+        mode: ScpcMode::Nystrom {
+            seed: 1,
+            landmarks: 1000,
+            samples: 20,
+        },
     })
     .unwrap();
     assert_eq!(out_u1.q, out_u4.q);
@@ -1626,7 +1681,7 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
         }
     }
     let q_mat = modified_gram_schmidt(&x_full, n, 2);
-    let out_ols = run_exact_scpc(&ExactScpcRequest {
+    let out_ols = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 1,
@@ -1645,6 +1700,8 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
         proj_rank: 2,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
 
@@ -1654,7 +1711,7 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
         v_iv[i * 2] = inv[0] + inv[1] * x[i];
         v_iv[i * 2 + 1] = inv[2] + inv[3] * x[i];
     }
-    let out_iv = run_exact_scpc(&ExactScpcRequest {
+    let out_iv = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 1,
@@ -1673,6 +1730,8 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
         proj_rank: 2,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
 
@@ -1948,7 +2007,7 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
             [resid, (i as f64 * 0.3).sin() * resid]
         })
         .collect();
-    let out = run_exact_scpc(&ExactScpcRequest {
+    let out = run_scpc(ScpcRequest {
         coords: &coords_near,
         n: 20,
         d: 2,
@@ -1967,6 +2026,8 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         proj_rank: 0,
         cv_tolerance: 1e-4,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     assert!(
@@ -1996,7 +2057,7 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
                 6.0 * (inv[2 * j] * x6[2 * i] + inv[2 * j + 1] * x6[2 * i + 1]) * resid[i];
         }
     }
-    let out6 = run_exact_scpc(&ExactScpcRequest {
+    let out6 = run_scpc(ScpcRequest {
         coords: &sites,
         n: 6,
         d: 2,
@@ -2015,6 +2076,8 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         proj_rank: 0,
         cv_tolerance: 1e-4,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     let dm = distance_matrix(&sites, 6, 2, Metric::Euclidean).unwrap();
@@ -2072,7 +2135,7 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
         .collect();
 
     crate::calibration::reset_calibrate_geometry_calls();
-    let out_exact = run_exact_scpc(&ExactScpcRequest {
+    let out_exact = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 1,
@@ -2091,6 +2154,8 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
         proj_rank: 0,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Exact,
     })
     .unwrap();
     assert!(
@@ -2102,7 +2167,7 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
     assert_eq!(crate::calibration::calibrate_geometry_calls(), 1);
 
     crate::calibration::reset_calibrate_geometry_calls();
-    let out_nystrom = run_approx_scpc(&ApproxScpcRequest {
+    let out_nystrom = run_scpc(ScpcRequest {
         coords: &coords,
         n,
         d: 1,
@@ -2119,11 +2184,14 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
         proj_u: None,
         proj_v: None,
         proj_rank: 0,
-        landmarks: 60,
-        samples: 2,
-        seed: 1,
         cv_tolerance: 0.001,
         nthreads: Some(1),
+        raw_ols: None,
+        mode: ScpcMode::Nystrom {
+            seed: 1,
+            landmarks: 60,
+            samples: 2,
+        },
     })
     .unwrap();
     assert!(
