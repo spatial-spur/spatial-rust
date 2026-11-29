@@ -1,10 +1,13 @@
 [package]
 name = "spatial-core"
-version = "0.3.0"
+version = "0.6.0"
 edition = "2021"
 rust-version.workspace = true
 description = "Shared numerical core for spatial SCPC and SPUR"
 license = "MIT"
+
+[lints]
+workspace = true
 
 [features]
 portable = ["dep:faer"]

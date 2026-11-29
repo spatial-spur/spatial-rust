@@ -1,4 +1,5 @@
 //! Minimal direct R C-API bindings using only official public `<Rinternals.h>` symbols.
+#![allow(clippy::upper_case_acronyms)]
 
 use std::ffi::{c_char, c_int, c_uint, CStr};
 use std::slice;

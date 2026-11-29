@@ -29,6 +29,11 @@ members = ["crates/spatial-core", "crates/spatial-r"]
 [workspace.package]
 rust-version = "1.85"
 
+[workspace.lints.clippy]
+redundant_clone = "warn"
+needless_collect = "warn"
+or_fun_call = "warn"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

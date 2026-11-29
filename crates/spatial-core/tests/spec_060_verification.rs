@@ -579,7 +579,7 @@ fn v03_v04_unified_110_mesh_and_i0_floor_regimes() {
         (out_scpc.c_end_norm - (36.0 / out_scpc.d_min_norm).max(out_scpc.c0_norm)).abs() < 1e-11
     );
 
-    let mut coords_cap = coords.clone();
+    let mut coords_cap = coords;
     coords_cap[1] = 1e-23;
     let err_cap = scpc_exact_ols(&coords_cap, 1, &x, &y, 0.03, false).unwrap_err();
     assert_eq!(err_cap.kind(), ErrorKind::ResourceLimit);
