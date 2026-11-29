@@ -202,14 +202,30 @@ impl SpurHalfLifeOutput {
             .unzip()
     }
 
-    pub fn resolved_inf(&self, normdist: bool) -> (HalfLifeEndpointState, AdvisoryFlags) {
-        let mut ep = self.exact_inf;
-        ep.bound_is_extreme |= !normdist && self.exact_inf.inf_from_overflow;
+    /// Resolve numeric endpoint bounds and the corresponding advisories in the requested units.
+    pub fn resolved_endpoints(
+        &self,
+        normdist: bool,
+    ) -> (HalfLifeEndpointState, HalfLifeEndpointState, AdvisoryFlags) {
+        let mut zero = self.exact_zero;
+        let mut inf = self.exact_inf;
+        if !normdist {
+            zero.bound_is_extreme |= self
+                .component_details
+                .first()
+                .is_some_and(|c| c.h_lo_phys == 0.0);
+            inf.bound_is_extreme |= inf.inf_from_overflow;
+        }
         let mut flags = self.advisory_flags;
-        if ep.bound_is_extreme && !ep.accepted {
+        if (zero.bound_is_extreme && !zero.accepted) || (inf.bound_is_extreme && !inf.accepted) {
             flags.insert(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT);
         }
-        (ep, flags)
+        (zero, inf, flags)
+    }
+
+    pub fn resolved_inf(&self, normdist: bool) -> (HalfLifeEndpointState, AdvisoryFlags) {
+        let (_, inf, flags) = self.resolved_endpoints(normdist);
+        (inf, flags)
     }
 }
 
@@ -356,6 +372,32 @@ pub(super) fn log_sum_exp(terms: &[f64]) -> f64 {
     max + scaled_sum.ln()
 }
 
+fn half_life_quadrature_preflight(
+    min_distance: f64,
+    diameter: f64,
+) -> Result<(f64, usize), CoreError> {
+    if !min_distance.is_finite() || min_distance <= 0.0 {
+        return Err(CoreError::numerical_accuracy(
+            "invalid minimum normalized distance for half-life quadrature",
+        ));
+    }
+    // Halve in distance units so the diagnostic count is accurate even when
+    // the first half-life panel would underflow in binary64.
+    let mut first_distance = 32.0 / 512.0;
+    let mut panels = 10;
+    while first_distance > min_distance {
+        first_distance *= 0.5;
+        panels += 1;
+    }
+    if panels > HALFLIFE_MAX_PANELS {
+        let min_allowed = 2.0_f64.powi(HALFLIFE_MIN_D_EXPONENT);
+        return Err(CoreError::resource_limit("half-life quadrature exceeds 64-panel cap").with_message(format!(
+            "Half-life quadrature requires d_min_norm >= 2^{HALFLIFE_MIN_D_EXPONENT} (~{min_allowed:.3e}); got d_min_norm={min_distance:.3e} (diameter={diameter:.3e}, required panels={panels}, cap={HALFLIFE_MAX_PANELS})."
+        )));
+    }
+    Ok((first_distance / 32.0, panels))
+}
+
 /// Composite ten-point Gauss--Legendre quadrature for uniform half-life on `[0, 1]`,
 /// enforcing the normative 64-panel cap (`d_min_norm >= 2^-58`) at preflight (`§4`).
 pub(super) fn half_life_mixture_checked(
@@ -386,37 +428,11 @@ pub(super) fn half_life_mixture_checked(
         0.14945134915058075,
         0.06667134430868787,
     ];
-    let min_allowed = 2.0_f64.powi(HALFLIFE_MIN_D_EXPONENT);
-    if !min_distance.is_finite() || min_distance <= 0.0 || min_distance < min_allowed {
-        let mut needed_panels = 10usize;
-        if min_distance.is_finite() && min_distance > 0.0 {
-            let a_est = min_distance / 32.0;
-            let mut r = 2.0_f64.powi(-9);
-            while r > a_est && needed_panels < 2048 {
-                r *= 0.5;
-                needed_panels += 1;
-            }
-        }
-        return Err(CoreError::resource_limit("half-life quadrature exceeds 64-panel cap").with_message(format!(
-            "Half-life quadrature requires d_min_norm >= 2^-58 (~{min_allowed:.3e}); got d_min_norm={min_distance:.3e} (diameter={diameter:.3e}, required panels={needed_panels}, cap={HALFLIFE_MAX_PANELS})."
-        )));
-    }
-    let a = min_distance / 32.0;
-    let mut right = 1.0 / 512.0;
-    while right > a {
-        right *= 0.5;
-    }
-    let mut panels = 0usize;
-    let mut half_lives = Vec::new();
-    let mut masses = Vec::new();
+    let (mut right, panels) = half_life_quadrature_preflight(min_distance, diameter)?;
+    let mut half_lives = Vec::with_capacity(10 * panels);
+    let mut masses = Vec::with_capacity(10 * panels);
     let mut left = 0.0;
-    while right <= 1.0 {
-        panels += 1;
-        if panels > HALFLIFE_MAX_PANELS {
-            return Err(CoreError::resource_limit(
-                "half-life quadrature exceeded 64-panel cap",
-            ));
-        }
+    for _ in 0..panels {
         let half_width = (right - left) * 0.5;
         for j in 0..10 {
             half_lives.push(left + half_width * (1.0 + NODES[j]));
@@ -701,7 +717,8 @@ pub struct PreparedHalfLife<'a> {
     max_tile: usize,
     packed: bool,
     uninformative_within_profile: bool,
-    factor_cache: BTreeMap<u64, SpectralFactor>,
+    // Reuse factors from preparation's shape comparison until their counts are cached.
+    pending_factors: BTreeMap<u64, SpectralFactor>,
     point_cache: BTreeMap<u64, usize>,
     #[cfg(test)]
     evaluations_performed: usize,
@@ -812,12 +829,7 @@ fn validate_halflife_eligibility<'a>(
     };
 
     let geom = SpurGeometry::from_coords(coords, n, d, metric)?;
-    let min_allowed = 2.0_f64.powi(HALFLIFE_MIN_D_EXPONENT);
-    if geom.inner.d_min_norm < min_allowed {
-        return Err(CoreError::resource_limit(
-            "half-life quadrature exceeds 64-panel cap",
-        ));
-    }
+    half_life_quadrature_preflight(geom.inner.d_min_norm, geom.inner.diameter)?;
     let sigdm_bm = geom.sigma_lbm_dm()?;
     let (basis_r, basis_metadata, tied) = select_leading_basis(&sigdm_bm, &geom, q)?;
     let p_vec = prepare_y_projections(y, n, 1, &basis_r, q)?;
@@ -841,7 +853,7 @@ fn factor_omegas(oms: &[Vec<f64>], q: usize) -> Result<Vec<SpectralFactor>, Core
     }
 }
 
-fn dedup_missing<V>(hs: &[f64], map: &BTreeMap<u64, V>) -> Vec<f64> {
+fn dedup_missing(hs: &[f64], map: &BTreeMap<u64, usize>) -> Vec<f64> {
     let mut missing = Vec::new();
     for &h in hs {
         let bits = canonical_h_bits(h);
@@ -860,7 +872,7 @@ impl<'a> PreparedHalfLife<'a> {
 
     #[cfg(test)]
     pub(super) fn cached_factor_count(&self) -> usize {
-        self.factor_cache.len()
+        self.pending_factors.len()
     }
 
     pub fn prepare(
@@ -906,14 +918,12 @@ impl<'a> PreparedHalfLife<'a> {
         let om_ha = half_life_covariances_from_h(&geom, &mr, q, &half_lives)?;
         let ha_factors = factor_omegas(&om_ha, q)?;
 
-        let mut factor_cache = BTreeMap::new();
+        let mut pending_factors = BTreeMap::new();
         let cheap_informative = shape_frob_distance(&om_zero_f.shape, &om_inf_f.shape)
             > SHAPE_FROB_TOL
             || ha_factors
                 .iter()
                 .any(|ha| shape_frob_distance(&om_zero_f.shape, &ha.shape) > SHAPE_FROB_TOL);
-        factor_cache.insert(canonical_h_bits(0.0), om_zero_f);
-        factor_cache.insert(canonical_h_bits(f64::INFINITY), om_inf_f);
         let informative = if cheap_informative {
             true
         } else {
@@ -926,18 +936,23 @@ impl<'a> PreparedHalfLife<'a> {
                 &half_life_covariances_from_h(&geom, &mr, q, &finite_init)?,
                 q,
             )?;
-            let zero_shape = &factor_cache[&canonical_h_bits(0.0)].shape;
             let any_info = grid_factors
                 .iter()
-                .any(|f| shape_frob_distance(zero_shape, &f.shape) > SHAPE_FROB_TOL);
-            factor_cache.extend(
-                finite_init
-                    .into_iter()
-                    .map(canonical_h_bits)
-                    .zip(grid_factors),
-            );
+                .any(|f| shape_frob_distance(&om_zero_f.shape, &f.shape) > SHAPE_FROB_TOL);
+            if any_info {
+                pending_factors.extend(
+                    finite_init
+                        .into_iter()
+                        .map(canonical_h_bits)
+                        .zip(grid_factors),
+                );
+            }
             any_info
         };
+        if informative {
+            pending_factors.insert(canonical_h_bits(0.0), om_zero_f);
+            pending_factors.insert(canonical_h_bits(f64::INFINITY), om_inf_f);
+        }
 
         let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
         let q_f = q as f64;
@@ -1002,7 +1017,7 @@ impl<'a> PreparedHalfLife<'a> {
             max_tile,
             packed,
             uninformative_within_profile: !informative,
-            factor_cache,
+            pending_factors,
             point_cache: BTreeMap::new(),
             #[cfg(test)]
             evaluations_performed: 0,
@@ -1189,25 +1204,24 @@ impl<'a> PreparedHalfLife<'a> {
         Ok(exceed)
     }
 
-    pub(super) fn evaluate_h_batch(
-        &mut self,
-        half_lives_norm: &[f64],
-    ) -> Result<Vec<usize>, CoreError> {
-        #[cfg(test)]
-        {
-            self.evaluations_performed += half_lives_norm.len();
+    fn ensure_cached(&mut self, hs: &[f64]) -> Result<(), CoreError> {
+        let missing = dedup_missing(hs, &self.point_cache);
+        if missing.is_empty() {
+            return Ok(());
         }
+
         let q = self.basis_metadata.q_effective;
-        let missing = dedup_missing(half_lives_norm, &self.factor_cache);
-        if !missing.is_empty() {
-            let oms = half_life_covariances_from_h(&self.geom, &self.mr, q, &missing)?;
-            self.factor_cache.extend(
-                missing
-                    .into_iter()
-                    .map(canonical_h_bits)
-                    .zip(factor_omegas(&oms, q)?),
-            );
-        }
+        let to_project: Vec<_> = missing
+            .iter()
+            .copied()
+            .filter(|&h| !self.pending_factors.contains_key(&canonical_h_bits(h)))
+            .collect();
+        let projected = half_life_covariances_from_h(&self.geom, &self.mr, q, &to_project)?;
+        let covariances: BTreeMap<_, _> = to_project
+            .into_iter()
+            .map(canonical_h_bits)
+            .zip(projected)
+            .collect();
         let make_scratch = || {
             HalfLifeScratch::new(
                 q,
@@ -1217,31 +1231,43 @@ impl<'a> PreparedHalfLife<'a> {
             )
         };
         let eval_one = |scratch: &mut HalfLifeScratch, h: &f64| {
-            self.eval_null_factor(scratch, &self.factor_cache[&canonical_h_bits(*h)])
+            let key = canonical_h_bits(*h);
+            if let Some(factor) = self.pending_factors.get(&key) {
+                self.eval_null_factor(scratch, factor)
+            } else {
+                let factor = factor_omega_spectral(&covariances[&key], q)?;
+                self.eval_null_factor(scratch, &factor)
+            }
         };
-        if !use_parallel() {
+        let counts: Result<Vec<_>, _> = if !use_parallel() {
             let mut scratch = make_scratch();
-            half_lives_norm
-                .iter()
-                .map(|h| eval_one(&mut scratch, h))
-                .collect()
+            missing.iter().map(|h| eval_one(&mut scratch, h)).collect()
         } else {
-            half_lives_norm
+            missing
                 .par_iter()
                 .with_min_len(4)
                 .map_init(make_scratch, eval_one)
                 .collect()
+        };
+        for (h, count) in missing.iter().zip(counts?) {
+            let key = canonical_h_bits(*h);
+            self.point_cache.insert(key, count);
+            self.pending_factors.remove(&key);
         }
-    }
-
-    fn ensure_cached(&mut self, hs: &[f64]) -> Result<(), CoreError> {
-        let missing = dedup_missing(hs, &self.point_cache);
-        if !missing.is_empty() {
-            for (h, cnt) in missing.iter().zip(self.evaluate_h_batch(&missing)?) {
-                self.point_cache.insert(canonical_h_bits(*h), cnt);
-            }
+        #[cfg(test)]
+        {
+            self.evaluations_performed += missing.len();
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn evaluate_h_batch(&mut self, hs: &[f64]) -> Result<Vec<usize>, CoreError> {
+        self.ensure_cached(hs)?;
+        Ok(hs
+            .iter()
+            .map(|&h| self.point_cache[&canonical_h_bits(h)])
+            .collect())
     }
 
     fn bypass_output(
@@ -1268,7 +1294,7 @@ impl<'a> PreparedHalfLife<'a> {
         )
     }
 
-    /// Evaluate exact finite `h0_norm in [0, infinity]` point-null test, reusing prepared factors.
+    /// Evaluate a point-null test at `h0_norm in [0, infinity]`, reusing prepared state.
     pub fn evaluate_point(
         &mut self,
         h0_norm: f64,
@@ -1632,4 +1658,76 @@ pub fn run_spur_halflife_point_in_units(
         }
         Ok(out)
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halflife_reports_physically_underflowed_lower_bound() {
+        let tiny = f64::from_bits(1);
+        let coords = [0.0, tiny, 2.0 * tiny, 3.0 * tiny, 4.0 * tiny];
+        let out = run_spur_halflife(&SpurHalfLifeRequest {
+            coords: &coords,
+            n: coords.len(),
+            d: 1,
+            metric: Metric::Euclidean,
+            y: &[0.0, 1.0, 0.0, 0.0, 1.0],
+            draws: HalfLifeDraws::Seeded { seed: 1, b: 99 },
+            q: 2,
+            level: 0.4,
+            nthreads: Some(1),
+        })
+        .unwrap();
+        assert_eq!(out.component_bounds(false)[0][0], 0.0);
+        assert!(out.component_bounds(true)[0][0] > 0.0);
+        let (zero_norm, _, adv_norm) = out.resolved_endpoints(true);
+        assert!(!zero_norm.accepted && !zero_norm.endpoint_closed && !zero_norm.bound_is_extreme);
+        assert!(!adv_norm.contains(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT));
+        let (zero_phys, _, adv_phys) = out.resolved_endpoints(false);
+        assert!(!zero_phys.accepted && !zero_phys.endpoint_closed && zero_phys.bound_is_extreme);
+        assert!(adv_phys.contains(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT));
+    }
+
+    #[test]
+    fn halflife_preflight_reports_required_quadrature_panels() {
+        let err = run_spur_halflife(&SpurHalfLifeRequest {
+            coords: &[0.0, 2.0_f64.powi(-59), 0.5, 1.0],
+            n: 4,
+            d: 1,
+            metric: Metric::Euclidean,
+            y: &[0.0, 1.0, -0.5, 0.3],
+            draws: HalfLifeDraws::Seeded { seed: 7, b: 99 },
+            q: 2,
+            level: 0.95,
+            nthreads: Some(1),
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResourceLimit);
+        let details = err.to_string();
+        assert!(details.contains("required panels=65"), "{details}");
+        assert!(details.contains("d_min_norm=") && details.contains("diameter="));
+        assert!(details.contains("cap=64"));
+    }
+
+    #[test]
+    fn halflife_retains_only_counts_after_search() {
+        let mut prep = PreparedHalfLife::prepare(
+            &[0.0, 1.0, 2.0, 3.0, 4.0],
+            5,
+            1,
+            Metric::Euclidean,
+            &[0.0, 1.0, 0.0, 0.0, 1.0],
+            HalfLifeDraws::Seeded { seed: 1, b: 99 },
+            2,
+        )
+        .unwrap();
+        let first = prep.search(0.4).unwrap();
+        assert!(!first.trace.is_empty());
+        assert_eq!(prep.evaluations_performed(), first.trace.len());
+        assert_eq!(prep.cached_factor_count(), 0);
+        assert_eq!(prep.search(0.4).unwrap().trace, first.trace);
+        assert_eq!(prep.evaluations_performed(), first.trace.len());
+    }
 }

@@ -451,7 +451,7 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput, normdist: bool) -> Resul
     let n_components = comp_bounds.len();
     let bounds: Vec<f64> = comp_bounds.into_iter().flatten().collect();
     let (hl_grid, pv_mat) = out.initial_grid(normdist);
-    let (exact_inf, advisories) = out.resolved_inf(normdist);
+    let (exact_zero, exact_inf, advisories) = out.resolved_endpoints(normdist);
     b.real("hl_ci_lower", ci_lower);
     b.real("hl_ci_upper", ci_upper);
     b.real("max_dist", out.max_dist);
@@ -473,7 +473,7 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput, normdist: bool) -> Resul
         "draw_provenance",
         build_r_draw_provenance(&out.draw_provenance)?,
     );
-    b.push("exact_zero", build_r_endpoint_state(&out.exact_zero)?);
+    b.push("exact_zero", build_r_endpoint_state(&exact_zero)?);
     b.push("exact_inf", build_r_endpoint_state(&exact_inf)?);
     b.bool("exact_inf_accepted", exact_inf.accepted);
     b.bool("upper_bound_is_inf", exact_inf.bound_is_extreme);

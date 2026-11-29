@@ -796,7 +796,7 @@ fn build_spur_halflife_dict<'py>(
         (c[0], components.last().unwrap()[1])
     });
     let (hl_grid, pv_mat) = out.initial_grid(normdist);
-    let (exact_inf, advisories) = out.resolved_inf(normdist);
+    let (exact_zero, exact_inf, advisories) = out.resolved_endpoints(normdist);
     py_dict!(py;
         "ci_lower" => ci_lower,
         "ci_upper" => ci_upper,
@@ -813,7 +813,7 @@ fn build_spur_halflife_dict<'py>(
         "quadrature_nodes" => out.quadrature_nodes,
         "basis_metadata" => basis_metadata_dict(py, &out.basis_metadata)?,
         "draw_provenance" => draw_provenance_dict(py, &out.draw_provenance)?,
-        "exact_zero" => endpoint_state_dict(py, &out.exact_zero)?,
+        "exact_zero" => endpoint_state_dict(py, &exact_zero)?,
         "exact_inf" => endpoint_state_dict(py, &exact_inf)?,
         "exact_inf_accepted" => exact_inf.accepted,
         "upper_bound_is_inf" => exact_inf.bound_is_extreme,

@@ -1966,7 +1966,7 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
     let (ep_inf, adv_phys) = out.resolved_inf(false);
     assert!(ep_inf.bound_is_extreme && adv_phys.contains(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT));
 
-    // 2. Full initial-grid uninformative check caches endpoint & initial factors when reused.
+    // 2. Full initial-grid uninformative check can discard the screened factors.
     let eq = [0.0, 0.0, 1.0, 0.0, 0.5, 0.75_f64.sqrt()];
     let mut eq_prep = PreparedHalfLife::prepare(
         &eq,
@@ -1978,13 +1978,7 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
         2,
     )
     .unwrap();
-    let expected_cached = 2 + half_life_search_grid_060(1.0)
-        .unwrap()
-        .1
-        .into_iter()
-        .filter(|h| *h > 0.0 && h.is_finite())
-        .count();
-    assert_eq!(eq_prep.cached_factor_count(), expected_cached);
+    assert_eq!(eq_prep.cached_factor_count(), 0);
     let eq_out = eq_prep.search(0.95).unwrap();
     assert_eq!(
         eq_out.status,

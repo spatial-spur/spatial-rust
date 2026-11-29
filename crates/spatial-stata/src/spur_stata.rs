@@ -636,7 +636,7 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
     let (ci_lower, ci_upper) = bounds
         .first()
         .map_or((f64::NAN, f64::NAN), |c| (c[0], bounds.last().unwrap()[1]));
-    let (exact_inf, advisories) = out.resolved_inf(normdist);
+    let (exact_zero, exact_inf, advisories) = out.resolved_endpoints(normdist);
     write_matrix_with_infinity(
         args[11],
         1,
@@ -656,9 +656,9 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
         1,
         9,
         &[
-            f64::from(out.exact_zero.evaluated),
-            f64::from(out.exact_zero.accepted),
-            f64::from(out.exact_zero.bound_is_extreme),
+            f64::from(exact_zero.evaluated),
+            f64::from(exact_zero.accepted),
+            f64::from(exact_zero.bound_is_extreme),
             f64::from(exact_inf.evaluated),
             f64::from(exact_inf.accepted),
             f64::from(exact_inf.bound_is_extreme),
