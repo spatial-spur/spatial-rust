@@ -602,6 +602,62 @@ fn v02_colocation_classification_is_invariant_to_site_order() {
 }
 
 #[test]
+fn v02_colocation_certifies_shifted_and_balanced_moment_groups() {
+    for (x, y, left_size, avc) in [
+        (
+            [5.0, 7.0, 1.0, 3.0].as_slice(),
+            [1.0, 7.0, -5.0, -3.0].as_slice(),
+            2,
+            0.5,
+        ),
+        (
+            [1.0, 4.0, 4.0, -2.0, -2.0, -5.0].as_slice(),
+            [2.0, 3.0, 0.0, 8.0, 1.0, 4.0].as_slice(),
+            3,
+            0.6,
+        ),
+        (
+            [2.0, 4.0, -1.0, -1.0, -2.0, -2.0].as_slice(),
+            [2.0, 3.0, 0.0, 8.0, 1.0, 4.0].as_slice(),
+            2,
+            0.6,
+        ),
+    ] {
+        let n = x.len();
+        let coords: Vec<_> = (0..n).map(|i| f64::from(i < left_size)).collect();
+        let design: Vec<_> = x.iter().flat_map(|&x| [1.0, x]).collect();
+        for geometry in [
+            ScpcGeometry::Exact,
+            ScpcGeometry::Nystrom {
+                seed: 1,
+                landmarks: n,
+                samples: 1,
+            },
+        ] {
+            let err = scpc_ols(
+                &coords,
+                1,
+                Metric::Euclidean,
+                &design,
+                y,
+                avc,
+                geometry,
+                ScpcInference::ConditionalOls,
+                None,
+                false,
+                Some(1),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::CalibrationFailed,
+                "{geometry:?} {x:?}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn v02_small_positive_colocation_variance_has_an_accuracy_error() {
     let coords = [0.0, 0.0, 1.0, 1.0];
     // At x_0 = 0 the centered regressor is (1, 3, -3, -1). The
@@ -609,6 +665,40 @@ fn v02_small_positive_colocation_variance_has_an_accuracy_error() {
     let x = [1.0, 2.0_f64.powi(-85), 1.0, 2.0, 1.0, -4.0, 1.0, -2.0];
     let y = [1.0, 0.0, 0.0, 0.0];
     let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NumericalAccuracy, "{err}");
+}
+
+#[test]
+fn v02_does_not_certify_a_perturbed_score_direction() {
+    let coords = [0.0, 0.0, 1.0, 1.0];
+    let x = [1.0, 1.0, 1.0, 3.0, 1.0, -3.0, 1.0, -1.0];
+    let (coef, mut bread, scores) = ols_scores_and_bread(&x, &[1.0, 7.0, -5.0, -3.0], 4, 2);
+    bread[2] = -2.0_f64.powi(-55);
+    let prep = ScpcPreparation {
+        n_sites: 4,
+        n_obs: 4,
+        n_scores: 2,
+        coefficients: &coef[1..2],
+        bread: &bread[2..4],
+        scores: &scores,
+        design: Some(&x),
+        design_cols: 2,
+        instruments: None,
+        instrument_cols: 0,
+        direction_design: None,
+        cluster_ids: None,
+        fixed_effects: None,
+    };
+    let options = ScpcOptions {
+        inference: ScpcInference::ConditionalOls,
+        geometry: ScpcGeometry::Exact,
+        avc: 0.5,
+        cvs: false,
+        cv_tolerance: 0.001,
+        nthreads: Some(1),
+    };
+    let err =
+        run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, options, false, None).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NumericalAccuracy, "{err}");
 }
 

@@ -409,22 +409,31 @@ fn conditional_basis(
     Ok(wx)
 }
 
-/// Certify reflected OLS groups using the supplied design and score direction.
-fn has_reflected_ols_groups(common: &ScpcRequest<'_>, locations: &Locations, col_j: usize) -> bool {
+/// Return the sum only when the FastTwoSum residual is exactly zero.
+fn exact_sum(a: f64, b: f64) -> Option<f64> {
+    let (larger, smaller) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+    let sum = larger + smaller;
+    (sum - larger == smaller).then_some(sum)
+}
+
+/// Certify cancellation for an OLS slope with an intercept and two location groups.
+fn certify_two_group_ols_zero(
+    common: &ScpcRequest<'_>,
+    locations: &Locations,
+    col_j: usize,
+) -> Option<()> {
     let Some((x, 2, bread)) = common.raw_ols else {
-        return false;
+        return None;
     };
     if locations.distinct_count() != 2 {
-        return false;
+        return None;
     }
-    let Some(constant) =
-        (0..2).find(|&j| x[j] != 0.0 && x.chunks_exact(2).all(|row| row[j] == x[j]))
-    else {
-        return false;
-    };
+    let constant = (0..2).find(|&j| x[j] != 0.0 && x.chunks_exact(2).all(|row| row[j] == x[j]))?;
     let slope = 1 - constant;
-    if bread[2 * col_j + constant] != 0.0 || bread[2 * col_j + slope] == 0.0 {
-        return false;
+    let constant_bread = bread[2 * col_j + constant];
+    let slope_bread = bread[2 * col_j + slope];
+    if slope_bread == 0.0 {
+        return None;
     }
     let mut groups = [Vec::new(), Vec::new()];
     for (i, row) in x.chunks_exact(2).enumerate() {
@@ -432,18 +441,78 @@ fn has_reflected_ols_groups(common: &ScpcRequest<'_>, locations: &Locations, col
         groups[locations.ids[site]].push(row[slope]);
     }
     let [left, right] = &mut groups;
-    let sign = left[0].signum();
-    if left.len() != right.len() || left.iter().any(|&v| sign * v <= 0.0) {
-        return false;
-    }
-
-    // The only centered spatial direction R contrasts the two groups. For
-    // centered, reflected x, diag(x) R is unchanged by exchanging matched
-    // rows and is orthogonal to x. Removing its intercept leaves both group
-    // sums zero, and the score signs are constant within each group.
     left.sort_unstable_by(f64::total_cmp);
     right.sort_unstable_by(f64::total_cmp);
-    left.iter().zip(right.iter().rev()).all(|(&a, &b)| a == -b)
+    if left[0] > right[0] {
+        std::mem::swap(left, right);
+    }
+    let total = left
+        .iter()
+        .zip(right.iter().rev())
+        .try_fold(0.0, |s, (&a, &b)| exact_sum(s, exact_sum(a, b)?))?;
+    let paired = left.len().min(right.len());
+    let total = left[paired..]
+        .iter()
+        .chain(&right[..right.len() - paired])
+        .try_fold(total, |s, &x| exact_sum(s, x))?;
+    let n = common.n as f64;
+    let mean = total / n;
+    if !linalg::equal_products(mean, n, total, 1.0) {
+        return None;
+    }
+    if ![(left[0], *left.last()?), (right[0], *right.last()?)]
+        .iter()
+        .all(|&(min, max)| max < mean || min > mean)
+    {
+        return None;
+    }
+    for value in left.iter_mut().chain(right.iter_mut()) {
+        *value = exact_sum(*value, -mean)?;
+    }
+
+    // Identify the selected OLS slope row by its centered normal equations.
+    // A centered regressor needs no intercept correction; a nonzero supplied
+    // weight in that case is evidence against the certificate.
+    let matches_slope = if mean == 0.0 {
+        constant_bread == 0.0
+    } else {
+        let offset_error = constant_bread
+            .mul_add(x[constant], slope_bread * mean)
+            .abs();
+        let norm = scaled_norm(left.iter().chain(right.iter()).copied());
+        let slope_at_norm = slope_bread * norm;
+        let dual_slope = slope_at_norm * norm;
+        let tolerance = 64.0 * f64::EPSILON;
+        offset_error <= tolerance * slope_at_norm / n.sqrt()
+            && (dual_slope - 1.0).abs() <= tolerance * n.sqrt()
+    };
+    if !matches_slope {
+        return None;
+    }
+
+    // The spatial direction R is proportional to (n_right, -n_left) on the
+    // two groups. With centered x, projecting diag(x) R off [1, x] gives
+    // zero group sums when n_left * sum_left(x^2) == n_right * sum_right(x^2).
+    // The score signs are constant within each group and preserve those sums.
+    if left.len() == right.len() && left.iter().zip(right.iter().rev()).all(|(&a, &b)| a == -b) {
+        return Some(());
+    }
+    let sum_squares = |group: &[f64]| {
+        group.iter().try_fold(0.0, |sum, &value| {
+            let squared = value * value;
+            if !linalg::equal_products(value, value, squared, 1.0) {
+                return None;
+            }
+            exact_sum(sum, squared)
+        })
+    };
+    linalg::equal_products(
+        left.len() as f64,
+        sum_squares(left)?,
+        right.len() as f64,
+        sum_squares(right)?,
+    )
+    .then_some(())
 }
 
 /// Detect algebraic co-location group cancellation in conditional weights before root finding
@@ -474,7 +543,7 @@ fn check_colocation_group_degeneracy(
     if num_group_norm > 0.0
         && den_group_frob <= 64.0 * f64::EPSILON * (n as f64).sqrt() * den_raw_frob
     {
-        if width == 2 && has_reflected_ols_groups(common, locations, col_j) {
+        if width == 2 && certify_two_group_ols_zero(common, locations, col_j).is_some() {
             return Err(CoreError::calibration("SCPC conditional benchmark has zero denominator variance and positive numerator variance").with_message(format!(
                 "Coefficient {col_j}: conditional denominator weights sum to zero within every co-location group (positive numerator variance, zero denominator variance across all decays)."
             )));
