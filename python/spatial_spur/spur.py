@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 from numpy.typing import ArrayLike
-from patsy import INTERCEPT, EvalEnvironment, ModelDesc, PatsyError, dmatrices, dmatrix
+from patsy import INTERCEPT, EvalEnvironment, ModelDesc, NAAction, PatsyError, dmatrices, dmatrix
 
 from . import _native
 from ._model import (
@@ -748,8 +748,27 @@ def spurhalflife_point(
     )
 
 
+class _TransformNAAction(NAAction):
+    def __init__(self, row_positions: np.ndarray):
+        super().__init__()
+        self.row_positions = row_positions
+
+    def handle_NA(self, values, is_NAs, origins):
+        # Filter positions alongside the factors while preserving their pandas labels.
+        filtered = super().handle_NA(
+            [*values, self.row_positions],
+            [*is_NAs, np.zeros(len(self.row_positions), dtype=bool)],
+            [*origins, None],
+        )
+        self.row_positions = filtered.pop()
+        return filtered
+
+
 def _transform_inputs(
-    formula: str | Sequence[str], data: pd.DataFrame, environment: EvalEnvironment
+    formula: str | Sequence[str],
+    data: pd.DataFrame,
+    row_positions: np.ndarray,
+    environment: EvalEnvironment,
 ) -> tuple[tuple[str, ...], pd.DataFrame]:
     work = _coerce_masked_columns(data)
     if isinstance(formula, str):
@@ -765,7 +784,12 @@ def _transform_inputs(
                 raise ValueError("SPUR transformation does not support offsets")
             try:
                 desc = ModelDesc.from_formula(formula)
-                options = {"eval_env": environment, "return_type": "dataframe"}
+                na_action = _TransformNAAction(row_positions)
+                options = {
+                    "eval_env": environment,
+                    "return_type": "dataframe",
+                    "NA_action": na_action,
+                }
                 matrices = (
                     dmatrices(desc, work, **options)
                     if desc.lhs_termlist
@@ -782,6 +806,7 @@ def _transform_inputs(
             design = pd.concat(designs, axis=1)
             if design.shape[1] == 0:
                 raise ValueError("Supply at least one response variable to transform")
+            design.index = na_action.row_positions
             return tuple(design.columns), design
     else:
         columns = tuple(formula)
@@ -790,7 +815,7 @@ def _transform_inputs(
     missing = [col for col in columns if col not in work]
     if missing:
         raise ValueError(f"Response {missing[0]!r} must name a numeric column")
-    selected = pd.DataFrame(index=work.index)
+    selected = pd.DataFrame(index=row_positions)
     for col in columns:
         if not is_real_numeric_dtype(work[col]):
             raise ValueError(f"Response {col!r} must name a numeric column")
@@ -831,26 +856,26 @@ def spurtransform(
     if radius is not None:
         radius = real_float(radius, "radius", gt=0.0)
 
-    # Use positions for row restoration even when the caller's labels repeat.
-    work = data.reset_index(drop=True)
     if clustvar is None:
         coord_cols = coordinate_columns(lon, lat, coords_euclidean)
         geographic = lon is not None
-        spatial_mask = _complete_coordinate_mask(work, coord_cols)
+        spatial_mask = _complete_coordinate_mask(data, coord_cols)
         min_rows = 2
         sample_error = "SPUR transformation requires at least 2 complete observations"
     else:
-        if not isinstance(clustvar, str) or clustvar not in work:
+        if not isinstance(clustvar, str) or clustvar not in data:
             raise ValueError(f"Spatial cluster column {clustvar!r} is missing")
         geographic = False
-        spatial_mask = ~work[clustvar].isna().to_numpy()
+        spatial_mask = ~data[clustvar].isna().to_numpy()
         min_rows = 1
         sample_error = "Cluster transformation requires at least 1 complete observation"
 
-    sample = work.loc[spatial_mask]
-    if len(sample) < min_rows:
+    sample_rows = np.flatnonzero(spatial_mask)
+    if len(sample_rows) < min_rows:
         raise ValueError(sample_error)
-    columns, selected = _transform_inputs(formula, sample, EvalEnvironment.capture(1))
+    columns, selected = _transform_inputs(
+        formula, data.loc[spatial_mask], sample_rows, EvalEnvironment.capture(1)
+    )
     if not columns or len(set(columns)) != len(columns):
         raise ValueError("Supply distinct response columns and a nonempty output prefix")
     outputs = [prefix + name for name in columns]
@@ -867,12 +892,12 @@ def spurtransform(
 
     if clustvar is None:
         coords = canonical_coordinates(
-            coordinates_from_frame(work.iloc[valid_rows], coord_cols), geographic
+            coordinates_from_frame(data.iloc[valid_rows], coord_cols), geographic
         )
         groups = None
     else:
         coords = None
-        groups, _ = factor_codes(work[clustvar].iloc[valid_rows], "Spatial cluster")
+        groups, _ = factor_codes(data[clustvar].iloc[valid_rows], "Spatial cluster")
 
     native = _native.run_spur_transform(
         transformation,

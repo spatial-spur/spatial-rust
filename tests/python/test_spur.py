@@ -148,6 +148,48 @@ def test_spurtransform_fits_stateful_terms_on_the_spatial_sample():
     np.testing.assert_allclose(cluster.loc[clean.index, columns], expected[["h_y", "h_scaled"]])
 
 
+def test_spurtransform_evaluates_formulas_with_original_row_labels():
+    rng = np.random.default_rng(716)
+    data = pd.DataFrame(
+        rng.normal(size=(40, 3)), columns=["s", "y", "x"], index=pd.Index(101 + 2 * np.arange(40))
+    )
+    data.loc[105, "s"] = np.nan
+    data.loc[113, "x"] = np.nan
+
+    def by_label(values):
+        return values * (values.index % 3 + 1)
+
+    formula = "y ~ by_label(x)"
+    options = {"coords_euclidean": ["s"], "nthreads": 1}
+    fit = spur(formula, data, q=12, nrep=99, nrep_tune=31, uncond=True, **options)
+    separate = spurtransform(formula, data, **options)
+    columns = ["h_y", "h_by_label(x)"]
+    assert separate.index.equals(data.index)
+    assert separate.loc[[105, 113], columns].isna().all().all()
+    np.testing.assert_allclose(
+        separate.loc[fit.observations, columns], fit.transformed_data[columns]
+    )
+
+
+def test_spurtransform_restores_formula_rows_with_duplicate_labels():
+    data = pd.DataFrame(
+        {
+            "group": [0, 0, 0, 0, np.nan, 0],
+            "y": [2, 3, 6, 8, 10, 12],
+            "x": [np.nan, 3, 5, np.nan, 7, 12],
+        },
+        index=pd.Index([101, 101, 104, 104, 110, 114], name="id"),
+    )
+
+    def by_label(values):
+        return values * (values.index % 3 + 1)
+
+    out = spurtransform("y ~ by_label(x)", data, transformation="cluster", clustvar="group")
+    assert out.index.equals(data.index)
+    np.testing.assert_allclose(out["h_y"], [np.nan, -4, -1, np.nan, np.nan, 5])
+    np.testing.assert_allclose(out["h_by_label(x)"], [np.nan, -3, 3, np.nan, np.nan, 0], atol=1e-12)
+
+
 def test_half_life_saved_units_and_components():
     d = load_chetty_data().loc[:, ["lat", "lon", "am"]].dropna().iloc[:39]
     draws = np.random.default_rng(14).standard_normal((4, 256))
