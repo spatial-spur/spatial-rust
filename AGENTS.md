@@ -23,7 +23,7 @@
 - **R (`crates/spatial-r`, `r/spatialSpur`)**:
   - Protect every allocated `SEXP` in strict LIFO order using `RListBuilder` / `ProtectGuard`, and run a `gctorture(TRUE)` smoke test whenever modifying `exports.rs` or `r_ffi.rs`.
   - Never create or mutate `.Random.seed` in R from Rust-backed functions.
-  - `r/spatialSpur/src/Makevars` has no `clean` target: after `R CMD INSTALL`, always run `rm -rf r/spatialSpur/src/*.o r/spatialSpur/src/*.so r/spatialSpur/src/rust/target`.
+  - `r/spatialSpur/cleanup` runs on `R CMD INSTALL --clean`; when installing without `--clean`, remove `r/spatialSpur/src/*.o r/spatialSpur/src/*.so r/spatialSpur/src/rust/target`.
   - Run workspace clippy and tests with `--exclude spatial-r` (to avoid R framework link errors) and test `spatial-r` separately.
 - **Python (`crates/spatial-py`, `python/spatial_spur`)**:
   - On macOS, pass `RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup"` **only** when building `spatial-spur-rust`—never export it globally for workspace, R, or Stata builds.

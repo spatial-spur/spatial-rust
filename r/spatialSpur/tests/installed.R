@@ -90,13 +90,13 @@ stopifnot(p$levels$n_obs == p$transformed$n_obs, p$levels$backend == "rust",
           identical(caller, .Random.seed))
 
 regular <- data.frame(y = 0:16, lon = -120 + (0:16)/4, lat = 0)
-tr <- spurtransform(~y, regular, lon = "lon", lat = "lat", transformation = "nn")
+tr <- spurtransform(~y, regular, lon = "lon", lat = "lat", transformation = "nn", nthreads = 1L)
 stopifnot(identical(tr$h_y, c(-1, rep(0, 15), 1)))
 regular$y <- 1e12
-tr <- spurtransform(~y, regular, lon = "lon", lat = "lat", transformation = "iso", radius = 1e6)
+tr <- spurtransform(~y, regular, lon = "lon", lat = "lat", transformation = "iso", radius = 1e6, nthreads = 1L)
 stopifnot(all(tr$h_y == 0), nrow(load_chetty_data()) == 741L)
 
-stopifnot(identical(spatialSpur:::spatial_build_info()$package_version, as.character(packageVersion("spatialSpur"))))
+stopifnot(identical(spatial_build_info()$package_version, as.character(packageVersion("spatialSpur"))))
 
 dot_fit <- lm(y ~ ., d[, c("y", "x", "u")])
 dot_scpc <- scpc(dot_fit, d, lon = "lon", lat = "lat", nthreads = 1L, cvs = TRUE)

@@ -161,6 +161,10 @@
   }
   groups <- model$fixef_id
   if (length(groups) > 1L) {
+    if (!requireNamespace("fixest", quietly = TRUE)) {
+      stop("Package 'fixest' (>= 0.14.0) is required for multi-way fixed-effect residualization",
+           call. = FALSE)
+    }
     residualize <- function(x) {
       .real_matrix(fixest::demean(x, f = groups, tol = 1e-10,
                                  iter = max(10000L, model$fixef.iter),

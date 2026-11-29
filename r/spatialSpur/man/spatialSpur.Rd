@@ -112,14 +112,14 @@ the supplied draw matrix.}
 \item{h0}{Point-null half-life value in \code{[0, Inf]} for \code{spurhalflife_point}.}
 \item{draws, tuning_draws}{Optional matrices with \code{q} rows of independent
 standard Gaussian drivers for inference and tuning. Half-life uses one draw matrix.}
-\item{level}{Confidence level (in percent for \code{spurhalflife}, or as a fraction in \code{(0, 1)} for \code{confint.scpc}).}
+\item{level}{Confidence level (in percent for \code{spurhalflife} and \code{spurhalflife_point}, or as a fraction in \code{(0, 1)} for \code{confint.scpc}).}
 \item{normdist}{Return half-life in sample diameters when true.}
 \item{prefix}{Prefix for transformed columns.}
 \item{transformation}{One of \code{"lbmgls"}, \code{"nn"}, \code{"iso"}, or \code{"cluster"}.}
 \item{radius}{A strictly positive ISO radius in input units or meters for geography.}
 \item{clustvar}{Site label column for cluster demeaning.}
 \item{replace}{Allow replacement of existing output columns in the returned data.}
-\item{x, object}{A fitted result object returned by \code{scpc}, \code{spur}, \code{spurtest}, or \code{spurhalflife}.}
+\item{x, object}{A fitted result object returned by \code{scpc}, \code{summary.scpc}, \code{spur}, \code{spurtest}, \code{spurhalflife}, or \code{spurhalflife_point}.}
 \item{parm}{Optional vector of coefficient names or indices for \code{confint.scpc}.}
 \item{...}{Additional arguments passed to \code{spurtest} or S3 print and summary methods.}
 }
@@ -131,10 +131,13 @@ recommended). Diagnostics return likelihood
 ratios, p-values, critical values, and tuned alternatives; \code{spur} runs the
 SPUR diagnostics and returns both the levels SCPC fit and the no-intercept
 LBM-GLS transformed SCPC fit; \code{spurtransform} evaluates formula terms or
-variable names on complete cases and returns the augmented data frame; and
+variable names on complete cases and returns the augmented data frame;
 \code{spurhalflife} returns half-life confidence intervals and matrices of confidence
-components with units and normalization using spec 0.6.0; and
-\code{spatial_build_info} returns the compiled methods version and provider.
+components with units and normalization using spec 0.6.0;
+\code{spurhalflife_point} returns point-null test exceedance counts, p-values, and
+acceptance indicators; \code{load_chetty_data} returns the Chetty et al. commuting-zone
+example data frame; and \code{spatial_build_info} returns the compiled methods
+version and provider.
 }
 \examples{
 d <- load_chetty_data()

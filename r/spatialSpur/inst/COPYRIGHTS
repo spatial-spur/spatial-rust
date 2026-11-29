@@ -97,6 +97,8 @@ gemm-f32 0.19.0 | MIT
 gemm-f64 0.19.0 | MIT
   Cargo authors: sarah
 generativity 1.2.1 | MIT OR Apache-2.0
+getrandom 0.2.17 | MIT OR Apache-2.0
+  Cargo authors: The Rand Project Developers
 half 2.7.1 | MIT OR Apache-2.0
   Cargo authors: Kathryn Long
 heck 0.5.0 | MIT OR Apache-2.0
@@ -129,6 +131,8 @@ once_cell 1.21.4 | MIT OR Apache-2.0
   Cargo authors: Aleksey Kladov
 paste 1.0.15 | MIT OR Apache-2.0
   Cargo authors: David Tolnay
+ppv-lite86 0.2.21 | MIT OR Apache-2.0
+  Cargo authors: The CryptoCorrosion Contributors
 private-gemm-x86 0.1.22 | MIT
   Cargo authors: sarah quiñones
 proc-macro2 1.0.107 | MIT OR Apache-2.0
@@ -141,6 +145,14 @@ qd 0.8.0 | MIT
   Cargo authors: sarah
 quote 1.0.47 | MIT OR Apache-2.0
   Cargo authors: David Tolnay
+rand 0.8.8 | MIT OR Apache-2.0
+  Cargo authors: The Rand Project Developers, The Rust Project Developers
+rand_chacha 0.3.1 | MIT OR Apache-2.0
+  Cargo authors: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
+rand_core 0.6.4 | MIT OR Apache-2.0
+  Cargo authors: The Rand Project Developers, The Rust Project Developers
+rand_distr 0.4.3 | MIT OR Apache-2.0
+  Cargo authors: The Rand Project Developers
 raw-cpuid 11.6.0 | MIT
   Cargo authors: Gerd Zellweger
 rayon 1.12.0 | MIT OR Apache-2.0
@@ -169,6 +181,8 @@ version_check 0.9.5 | MIT/Apache-2.0
   Cargo authors: Sergio Benitez
 walkdir 2.5.1 | Unlicense/MIT
   Cargo authors: Andrew Gallant
+wasi 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Cargo authors: The Cranelift Project Developers
 winapi-util 0.1.11 | Unlicense OR MIT
   Cargo authors: Andrew Gallant
 windows-link 0.2.1 | MIT OR Apache-2.0
@@ -186,16 +200,23 @@ crossbeam-deque 0.8.8 | LICENSE-APACHE
 crossbeam-epoch 0.9.21 | LICENSE-APACHE
 crossbeam-utils 0.8.23 | LICENSE-APACHE
 either 1.19.0 | LICENSE-APACHE
+getrandom 0.2.17 | LICENSE-APACHE
 heck 0.5.0 | LICENSE-APACHE
 hermit-abi 0.5.3 | LICENSE-APACHE
 num-complex 0.4.6 | LICENSE-APACHE
 num-traits 0.2.19 | LICENSE-APACHE
 num_cpus 1.17.0 | LICENSE-APACHE
 once_cell 1.21.4 | LICENSE-APACHE
+ppv-lite86 0.2.21 | LICENSE-APACHE
+rand 0.8.8 | LICENSE-APACHE
+rand_chacha 0.3.1 | LICENSE-APACHE
+rand_core 0.6.4 | LICENSE-APACHE
+rand_distr 0.4.3 | LICENSE-APACHE
 rayon 1.12.0 | LICENSE-APACHE
 rayon-core 1.13.0 | LICENSE-APACHE
 syn 1.0.109 | LICENSE-APACHE
 version_check 0.9.5 | LICENSE-APACHE
+wasi 0.11.1+wasi-snapshot-preview1 | LICENSE-APACHE
 
                               Apache License
                         Version 2.0, January 2004
@@ -3545,6 +3566,166 @@ zerocopy 0.8.64 | LICENSE-MIT
 zerocopy-derive 0.8.64 | LICENSE-MIT
 
 Copyright 2023 The Fuchsia Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+getrandom 0.2.17 | LICENSE-MIT
+
+Copyright (c) 2018-2024 The rust-random Project Developers
+Copyright (c) 2014 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+rand 0.8.8 | LICENSE-MIT
+rand_chacha 0.3.1 | LICENSE-MIT
+rand_core 0.6.4 | LICENSE-MIT
+
+Copyright 2018 Developers of the Rand project
+Copyright (c) 2014 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+rand_distr 0.4.3 | LICENSE-MIT
+
+Copyright 2018 Developers of the Rand project
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+ppv-lite86 0.2.21 | LICENSE-MIT
+
+Copyright (c) 2019 The CryptoCorrosion Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+wasi 0.11.1+wasi-snapshot-preview1 | LICENSE-Apache-2.0_WITH_LLVM-exception
+
+Apache License Version 2.0 (above) with LLVM Exceptions:
+As an exception, if, as a result of your compiling your source code, portions
+of this Software are embedded into an Object form of such source code, you
+may redistribute such embedded portions in such Object form without complying
+with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
+
+In addition, if you combine or link compiled forms of this Software with
+software that is licensed under the GPLv2 ("Combined Software") and if a
+court of competent jurisdiction determines that the patent provision (Section
+3), the indemnity provision (Section 9) or other Section of the License
+conflicts with the conditions of the GPLv2, you may retroactively and
+prospectively choose to deem waived or otherwise exclude such Section(s) of
+the License, but only in their entirety and only with respect to the Combined
+Software.
+
+wasi 0.11.1+wasi-snapshot-preview1 | LICENSE-MIT
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

@@ -1,5 +1,7 @@
 CARGO ?= cargo
+RUSTC ?= rustc
 CARGO_BUILD_JOBS ?= 2
+CARGO_PATH := $(PATH):$(HOME)/.cargo/bin
 RUST_ROOT = $(if $(wildcard rust/Cargo.toml),rust,../../..)
 TARGET_DIR = $(CURDIR)/rust/target
 STATLIB = $(TARGET_DIR)/release/libspatial_r.a
@@ -23,9 +25,9 @@ $(SHLIB): $(STATLIB) $(EXPORT_MAP)
 
 .PHONY: $(STATLIB) clean
 $(STATLIB):
-	"$(CARGO)" --version && rustc --version
-	$(if $(VENDOR_ARCHIVE),tar -xf "$(VENDOR_ARCHIVE)" -C rust && mkdir -p "$(TARGET_DIR)" && cp "$(VENDOR_CONFIG)" "$(TARGET_DIR)/vendor-config.toml",:)
-	cd "$(RUST_ROOT)" && $(VENDOR_ENV) CARGO_TARGET_DIR="$(TARGET_DIR)" "$(CARGO)" build -j "$(CARGO_BUILD_JOBS)" --release --locked $(VENDOR_ARGS) -p spatial-r
+	PATH="$(CARGO_PATH)" "$(CARGO)" --version && PATH="$(CARGO_PATH)" "$(RUSTC)" --version
+	$(if $(VENDOR_ARCHIVE),"$(R_HOME)/bin/Rscript" --vanilla -e "utils::untar('$(VENDOR_ARCHIVE)', exdir = 'rust', tar = 'internal')" && mkdir -p "$(TARGET_DIR)" && cp "$(VENDOR_CONFIG)" "$(TARGET_DIR)/vendor-config.toml",:)
+	cd "$(RUST_ROOT)" && PATH="$(CARGO_PATH)" RUSTC="$(RUSTC)" $(VENDOR_ENV) CARGO_TARGET_DIR="$(TARGET_DIR)" "$(CARGO)" build -j "$(CARGO_BUILD_JOBS)" --release --locked $(VENDOR_ARGS) -p spatial-r
 
 clean:
 	rm -rf $(SHLIB) *.o "$(TARGET_DIR)" rust-target rust/vendor rust/.cargo

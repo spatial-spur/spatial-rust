@@ -53,7 +53,7 @@ EOF
 (
   cd "$rust"
   # Cargo removes unrelated workspace members from the copied lockfile.
-  cargo metadata --format-version 1 >/dev/null
+  cargo metadata --offline --format-version 1 >/dev/null 2>&1 || cargo metadata --format-version 1 >/dev/null
   if ! command -v cargo-vendor-filterer >/dev/null 2>&1; then
     echo "cargo-vendor-filterer is required to build < 5 MB CRAN source archives." >&2
     exit 1
@@ -61,8 +61,27 @@ EOF
   if cargo vendor-filterer --offline vendor > vendor-config.toml 2>/dev/null; then
     :
   else
+    rm -rf vendor
     cargo vendor-filterer vendor > vendor-config.toml
   fi
+  for crate_dir in vendor/*/; do
+    crate="${crate_dir#vendor/}"
+    crate="${crate%/}"
+    name="${crate%%-[0-9]*}"
+    ver="${crate#"${name}"}"
+    ver="${ver#-}"
+    pat="${name} ${ver:-[0-9]}"
+    if ! grep -Eq "^${pat}" "$package/inst/COPYRIGHTS"; then
+      echo "Vendored crate '$crate' is missing from r/spatialSpur/inst/COPYRIGHTS." >&2
+      exit 1
+    fi
+  done
+  while IFS= read -r listed; do
+    if [ ! -d "vendor/${listed%% *}" ] && [ ! -d "vendor/${listed/ /-}" ]; then
+      echo "r/spatialSpur/inst/COPYRIGHTS lists '$listed', which is not in vendor/." >&2
+      exit 1
+    fi
+  done < <(grep -E '^[A-Za-z0-9_-]+ [0-9][^ ]* \| ' "$package/inst/COPYRIGHTS" | sed 's/ | .*//' | sort -u)
   if [[ "$(tar --version)" == bsdtar* ]]; then
     COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - vendor | xz -9e > vendor.tar.xz
   else
