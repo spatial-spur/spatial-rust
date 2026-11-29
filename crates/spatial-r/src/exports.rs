@@ -13,18 +13,21 @@ use spatial_core::{
 use crate::r_ffi::{
     as_bool, as_f64, as_f64_matrix, as_f64_slice, as_i32, as_opt_f64, as_opt_f64_matrix,
     as_opt_function, as_opt_i32, as_opt_i32_slice, as_opt_uint32, as_str, call_residualizer,
-    make_bool_vec, make_error_obj, make_int_matrix_col_major_from_row_major, make_int_vec,
-    make_named_list, make_real_matrix_col_major_from_row_major, make_real_vec, make_scalar_bool,
-    make_scalar_int, make_scalar_real, make_scalar_str, make_str_vec, make_unnamed_list, r_nil,
-    ProtectGuard, SEXP,
+    has_unwound, make_bool_vec, make_error_obj, make_int_matrix_col_major_from_row_major,
+    make_int_vec, make_named_list, make_real_matrix_col_major_from_row_major, make_real_vec,
+    make_scalar_bool, make_scalar_int, make_scalar_real, make_scalar_str, make_str_vec,
+    make_unnamed_list, r_nil, ProtectGuard, SEXP,
 };
 use crate::{col_major_to_row_major, parse_r_index_slice, parse_r_nthreads, ScpcError};
 
 unsafe fn wrap_call(body: impl FnOnce() -> Result<SEXP, ScpcError>) -> SEXP {
     match catch_unwind(AssertUnwindSafe(body)) {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => make_error_obj(&err.message, err.class),
-        Err(_) => make_error_obj("native spatial Rust call panicked", None),
+        Ok(Ok(res)) if !has_unwound() => res,
+        Ok(Ok(_)) => r_nil(),
+        Ok(Err(err)) if !has_unwound() => make_error_obj(&err.message, err.class),
+        Ok(Err(_)) => r_nil(),
+        Err(_) if !has_unwound() => make_error_obj("native spatial Rust call panicked", None),
+        Err(_) => r_nil(),
     }
 }
 
@@ -70,6 +73,7 @@ fn opt_usize_slice_to_i32(
 struct RListBuilder {
     guard: ProtectGuard,
     items: Vec<(&'static str, SEXP)>,
+    err: Option<String>,
 }
 
 impl RListBuilder {
@@ -77,45 +81,81 @@ impl RListBuilder {
         Self {
             guard: ProtectGuard::new(),
             items: Vec::new(),
+            err: None,
         }
     }
     unsafe fn push(&mut self, key: &'static str, sexp: SEXP) -> SEXP {
-        let p = self.guard.protect(sexp);
-        self.items.push((key, p));
-        p
+        if self.err.is_some() || has_unwound() {
+            return r_nil();
+        }
+        match self.guard.protect(sexp) {
+            Ok(p) => {
+                self.items.push((key, p));
+                p
+            }
+            Err(e) => {
+                self.err = Some(e);
+                r_nil()
+            }
+        }
     }
     unsafe fn real(&mut self, key: &'static str, v: f64) -> SEXP {
-        self.push(key, make_scalar_real(v))
+        if self.err.is_some() || has_unwound() {
+            return r_nil();
+        }
+        match make_scalar_real(v) {
+            Ok(s) => self.push(key, s),
+            Err(e) => {
+                self.err = Some(e);
+                r_nil()
+            }
+        }
     }
     unsafe fn bool(&mut self, key: &'static str, v: bool) {
-        self.push(key, make_scalar_bool(v));
+        if self.err.is_some() || has_unwound() {
+            return;
+        }
+        match make_scalar_bool(v) {
+            Ok(s) => {
+                self.push(key, s);
+            }
+            Err(e) => self.err = Some(e),
+        }
     }
     unsafe fn int(&mut self, key: &'static str, v: i32) {
-        self.push(key, make_scalar_int(v));
+        if self.err.is_some() || has_unwound() {
+            return;
+        }
+        match make_scalar_int(v) {
+            Ok(s) => {
+                self.push(key, s);
+            }
+            Err(e) => self.err = Some(e),
+        }
     }
     unsafe fn usize(&mut self, key: &'static str, v: usize) -> Result<(), String> {
         self.int(key, usize_to_i32(v, key)?);
-        Ok(())
+        self.check_err()
     }
     unsafe fn str(&mut self, key: &'static str, v: &str) -> Result<(), String> {
         self.push(key, make_scalar_str(v)?);
-        Ok(())
+        self.check_err()
     }
     unsafe fn real_vec(&mut self, key: &'static str, v: &[f64]) -> Result<(), String> {
         self.push(key, make_real_vec(v)?);
-        Ok(())
+        self.check_err()
     }
     unsafe fn bool_vec(&mut self, key: &'static str, v: &[bool]) -> Result<(), String> {
         self.push(key, make_bool_vec(v)?);
-        Ok(())
+        self.check_err()
     }
     unsafe fn int_vec(&mut self, key: &'static str, v: &[i32]) -> Result<(), String> {
         self.push(key, make_int_vec(v)?);
-        Ok(())
+        self.check_err()
     }
     unsafe fn str_vec(&mut self, key: &'static str, v: &[&str]) -> Result<(), String> {
         self.push(key, make_str_vec(v)?);
-        Ok(())
+        self.check_err()
     }
     unsafe fn real_mat(
         &mut self,
@@ -125,7 +165,7 @@ impl RListBuilder {
         c: usize,
     ) -> Result<(), String> {
         self.push(key, make_real_matrix_col_major_from_row_major(v, r, c)?);
-        Ok(())
+        self.check_err()
     }
     unsafe fn opt_usize(&mut self, key: &'static str, v: Option<usize>) -> Result<(), String> {
         if let Some(n) = v {
@@ -133,7 +173,7 @@ impl RListBuilder {
         } else {
             self.items.push((key, r_nil()));
         }
-        Ok(())
+        self.check_err()
     }
     unsafe fn opt_f64(&mut self, key: &'static str, v: Option<f64>) -> SEXP {
         if let Some(x) = v {
@@ -150,7 +190,17 @@ impl RListBuilder {
             self.items.push((key, r_nil()));
         }
     }
+    unsafe fn check_err(&self) -> Result<(), String> {
+        if let Some(ref e) = self.err {
+            return Err(e.clone());
+        }
+        if has_unwound() {
+            return Err("R execution unwound".to_string());
+        }
+        Ok(())
+    }
     unsafe fn finish(self) -> Result<SEXP, String> {
+        self.check_err()?;
         make_named_list(&self.items)
     }
 }
@@ -431,7 +481,7 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput, normdist: bool) -> Resul
     let comp_items: Vec<SEXP> = out
         .component_details
         .iter()
-        .map(|c| Ok(b.guard.protect(build_r_hl_component(c)?)))
+        .map(|c| b.guard.protect(build_r_hl_component(c)?))
         .collect::<Result<_, String>>()?;
     b.push("component_details", make_unnamed_list(&comp_items)?);
 
@@ -473,7 +523,7 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput, normdist: bool) -> Resul
     let br_items: Vec<SEXP> = out
         .brackets
         .iter()
-        .map(|br| Ok(b.guard.protect(build_r_hl_bracket(br)?)))
+        .map(|br| b.guard.protect(build_r_hl_bracket(br)?))
         .collect::<Result<_, String>>()?;
     b.push("brackets", make_unnamed_list(&br_items)?);
     b.real("advisory_flags", f64::from(advisories.0));
@@ -1202,7 +1252,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         let latlong = as_bool(latlong, "latlong")?;
         let avc = as_f64(avc, "avc")?;
         let cvs = as_bool(cvs, "cvs")?;
-        let coefficients = as_f64_slice(coef, "coef")?;
+        let coefficients = as_f64_slice(coef, "coef")?.to_vec();
         let scores = as_f64_matrix(scores, "scores")?;
         let bread = as_f64_matrix(bread, "bread")?;
         let design = as_opt_f64_matrix(design, "design")?;
@@ -1272,7 +1322,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             n_sites: n,
             n_obs,
             n_scores: p,
-            coefficients,
+            coefficients: &coefficients,
             bread: &bread_rows,
             scores: &obs_scores,
             design: x.as_deref(),

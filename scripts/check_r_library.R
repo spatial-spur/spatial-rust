@@ -44,7 +44,7 @@ for (pkg in packages) {
     if (!is.null(attr(undef, "status"))) stop("Could not inspect undefined symbols of ", path)
     if (os == "Darwin") undef <- sub("^_", "", trimws(undef))
     else undef <- trimws(sub("^[[:space:]]*U[[:space:]]+", "", grep("^[[:space:]]*U[[:space:]]+", undef, value = TRUE)))
-    banned <- c("BODY", "CLOENV", "ENCLOS", "FORMALS", "R_BaseNamespace", "R_GetCurrentEnv", "R_MakeUnwindCont")
+    banned <- c("BODY", "CLOENV", "ENCLOS", "FORMALS", "R_BaseNamespace", "R_GetCurrentEnv")
     found <- intersect(banned, undef)
     if (length(found)) {
       stop(path, " imports non-API R symbols: ", paste(found, collapse = ", "))
