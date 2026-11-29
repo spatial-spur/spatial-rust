@@ -189,15 +189,18 @@ fn draw_provenance_dict<'py>(
 }
 
 fn mesh_summary_dict<'py>(py: Python<'py>, s: &DecayMeshSummary) -> PyResult<Bound<'py, PyDict>> {
-    let calibration = s.calibration.map(|cal| {
-        py_dict!(py;
-            "achieved_avc" => cal.achieved_avc,
-            "residual" => cal.residual,
-            "bracket_norm" => cal.bracket.to_vec(),
-            "iterations" => cal.iterations,
-            "criterion" => cal.criterion.as_str(),
-        )
-    }).transpose()?;
+    let calibration = s
+        .calibration
+        .map(|cal| {
+            py_dict!(py;
+                "achieved_avc" => cal.achieved_avc,
+                "residual" => cal.residual,
+                "bracket_norm" => cal.bracket.to_vec(),
+                "iterations" => cal.iterations,
+                "criterion" => cal.criterion.as_str(),
+            )
+        })
+        .transpose()?;
     py_dict!(py;
         "calibration_status" => s.calibration_status.as_str(),
         "calibration" => calibration,

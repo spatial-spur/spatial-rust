@@ -157,7 +157,10 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
         write_matrix(cutoffs, k, 4, cvs)?;
     }
     write_matrix(effective, k, 1, &output.critical_95)?;
-    let calibration = output.mesh_summary.calibration.ok_or("SCPC decay calibration is missing")?;
+    let calibration = output
+        .mesh_summary
+        .calibration
+        .ok_or("SCPC decay calibration is missing")?;
     write_matrix(
         meta,
         1,

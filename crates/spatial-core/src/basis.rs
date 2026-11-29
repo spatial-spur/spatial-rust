@@ -472,7 +472,10 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
         let min_work = n
             .checked_mul(n)
             .and_then(|nn| nn.checked_mul(2))
-            .and_then(|w| n.checked_mul(6).and_then(|s| s.checked_add(1)?.checked_add(w)));
+            .and_then(|w| {
+                n.checked_mul(6)
+                    .and_then(|s| s.checked_add(1)?.checked_add(w))
+            });
         let min_iwork = n.checked_mul(5).and_then(|s| s.checked_add(3));
         let (lwork, liwork, lwork_i32, liwork_i32) =
             checked_workspaces(work_query, iwork_query, min_work, min_iwork)?;
@@ -507,9 +510,9 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
     }
 
     let mut vectors = crate::zeroed(&[q, n], "eigenvectors")?;
-    let support_len = q
-        .checked_mul(2)
-        .ok_or(CoreError::invalid_input("matrix dimension exceeds LAPACK i32 range"))?;
+    let support_len = q.checked_mul(2).ok_or(CoreError::invalid_input(
+        "matrix dimension exceeds LAPACK i32 range",
+    ))?;
     let mut support = alloc_ints(support_len, "eigensolver support allocation failed")?;
     let lower = n_i32 - q_i32 + 1;
     let mut found = 0;
@@ -546,8 +549,12 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
             "SCPC basis eigensolver workspace query failed",
         ));
     }
-    let (lwork, liwork, lwork_i32, liwork_i32) =
-        checked_workspaces(work_query, iwork_query, n.checked_mul(26), n.checked_mul(10))?;
+    let (lwork, liwork, lwork_i32, liwork_i32) = checked_workspaces(
+        work_query,
+        iwork_query,
+        n.checked_mul(26),
+        n.checked_mul(10),
+    )?;
     let mut work = crate::zeroed(&[lwork], "eigensolver workspace")?;
     let mut iwork = alloc_ints(liwork, "eigensolver integer workspace allocation failed")?;
     unsafe {

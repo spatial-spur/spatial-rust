@@ -23,9 +23,7 @@ pub use contract::{
     DistanceUnits, DrawProvenance, HalfLifeStatus, RateUnits, TuningStatus,
 };
 pub use distance::Metric;
-pub use preparation::{
-    run_fitted_scpc, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
-};
+pub use preparation::{run_fitted_scpc, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation};
 pub use rng::{RngStream, RNG_ID};
 pub use scpc_op::{Residualize, ScpcOutput};
 pub use spur_op::halflife::{

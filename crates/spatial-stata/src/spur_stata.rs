@@ -297,8 +297,14 @@ fn summarize_i0(out: spatial_core::SpurI0Output, need_tables: bool) -> SpurTestS
             .enumerate()
             .flat_map(|(ir, (&count, &avc))| {
                 [
-                    out.mesh_rates_norm.get(ir).copied().unwrap_or(f64::INFINITY),
-                    out.mesh_rates_phys.get(ir).copied().unwrap_or(f64::INFINITY),
+                    out.mesh_rates_norm
+                        .get(ir)
+                        .copied()
+                        .unwrap_or(f64::INFINITY),
+                    out.mesh_rates_phys
+                        .get(ir)
+                        .copied()
+                        .unwrap_or(f64::INFINITY),
                     avc,
                     count as f64,
                     out.pvalue_mat[ir],

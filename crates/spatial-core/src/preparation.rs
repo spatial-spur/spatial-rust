@@ -1007,7 +1007,14 @@ mod tests {
             fixed_effects: None,
         };
         let fit = |prep| {
-            let opts = ScpcOptions { inference: ScpcInference::ConditionalOls, geometry: ScpcGeometry::Exact, avc: 0.3, cvs: true, cv_tolerance: 0.001, nthreads: Some(1) };
+            let opts = ScpcOptions {
+                inference: ScpcInference::ConditionalOls,
+                geometry: ScpcGeometry::Exact,
+                avc: 0.3,
+                cvs: true,
+                cv_tolerance: 0.001,
+                nthreads: Some(1),
+            };
             run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, opts, false, None).unwrap()
         };
         let unclustered = fit(prep);
@@ -1114,8 +1121,16 @@ mod tests {
             fixed_effects: None,
         };
         for bad in [Some(0), Some(crate::threads::MAX_THREADS + 1)] {
-            let opts = ScpcOptions { inference: ScpcInference::Unconditional, geometry: ScpcGeometry::Exact, avc: 0.05, cvs: false, cv_tolerance: 0.001, nthreads: bad };
-            let err = run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, opts, false, None).unwrap_err();
+            let opts = ScpcOptions {
+                inference: ScpcInference::Unconditional,
+                geometry: ScpcGeometry::Exact,
+                avc: 0.05,
+                cvs: false,
+                cv_tolerance: 0.001,
+                nthreads: bad,
+            };
+            let err = run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, opts, false, None)
+                .unwrap_err();
             assert!(err.message().contains("between 1 and 1024"), "got: {err:?}");
         }
     }

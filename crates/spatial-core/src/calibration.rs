@@ -694,14 +694,12 @@ mod tests {
             .flat_map(|i| [(i as f64 * 0.37).sin(), (i as f64 * 0.73).cos()])
             .collect();
         let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, false).unwrap();
-        let serial = crate::threads::run_with_threads(Some(1), || {
-            avg_correlation_geometry(&geom, 3.25)
-        })
-        .unwrap();
-        let parallel = crate::threads::run_with_threads(Some(4), || {
-            avg_correlation_geometry(&geom, 3.25)
-        })
-        .unwrap();
+        let serial =
+            crate::threads::run_with_threads(Some(1), || avg_correlation_geometry(&geom, 3.25))
+                .unwrap();
+        let parallel =
+            crate::threads::run_with_threads(Some(4), || avg_correlation_geometry(&geom, 3.25))
+                .unwrap();
         assert_eq!(serial.to_bits(), parallel.to_bits());
     }
 }

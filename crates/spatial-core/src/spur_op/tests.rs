@@ -2023,14 +2023,8 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
     let decomp =
         crate::basis::dense_eigenpairs(&mut geom_big.sigma_lbm_dm().unwrap(), n_big, n_big)
             .unwrap();
-    let (r_pipe, _, _) = select_leading_subspace(
-        &decomp.values,
-        &decomp.vectors,
-        None,
-        &geom_big,
-        q_big,
-    )
-    .unwrap();
+    let (r_pipe, _, _) =
+        select_leading_subspace(&decomp.values, &decomp.vectors, None, &geom_big, q_big).unwrap();
     let (r_ind, _, _) =
         select_leading_basis(&geom_big.sigma_lbm_dm().unwrap(), &geom_big, q_big).unwrap();
     let (mut o_mat, mut e_inf_ind, mut e_tune_ind) = (
@@ -2099,8 +2093,13 @@ fn prepared_halflife_counts_unique_evaluations() {
     let coords: Vec<f64> = (0..16).map(|i| i as f64 / 15.0).collect();
     let y: Vec<f64> = (0..16).map(|i| (i as f64 * 0.4).sin()).collect();
     let draws = HalfLifeDraws::Seeded { seed: 42, b: 39 };
-    let mut prep = PreparedHalfLife::prepare(&coords, 16, 1, Metric::Euclidean, &y, draws, 4).unwrap();
-    let _ = (prep.evaluate_point(0.0, 0.95).unwrap(), prep.evaluate_point(0.0, 0.95).unwrap(), prep.evaluate_point(f64::INFINITY, 0.95).unwrap());
+    let mut prep =
+        PreparedHalfLife::prepare(&coords, 16, 1, Metric::Euclidean, &y, draws, 4).unwrap();
+    let _ = (
+        prep.evaluate_point(0.0, 0.95).unwrap(),
+        prep.evaluate_point(0.0, 0.95).unwrap(),
+        prep.evaluate_point(f64::INFINITY, 0.95).unwrap(),
+    );
     assert_eq!(prep.evaluations_performed(), 2);
     let hl = prep.search(0.95).unwrap();
     assert_eq!(prep.evaluations_performed(), hl.trace.len());

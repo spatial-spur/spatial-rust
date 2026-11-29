@@ -615,7 +615,9 @@ fn v02_small_positive_colocation_variance_has_an_accuracy_error() {
 #[test]
 fn v02_reflected_colocation_groups_can_have_more_than_two_sites() {
     let coords = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    let x = [1.0, 1.0, 1.0, 3.0, 1.0, 4.0, 1.0, -4.0, 1.0, -1.0, 1.0, -3.0];
+    let x = [
+        1.0, 1.0, 1.0, 3.0, 1.0, 4.0, 1.0, -4.0, 1.0, -1.0, 1.0, -3.0,
+    ];
     let y = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::CalibrationFailed, "{err}");

@@ -162,7 +162,8 @@ fn select_final_q(
     }
     let solve = |&q: &usize| {
         let family = ProbabilityFamily::new(oms, width, q)?;
-        let solution = ProbabilityWorkspace::new(q).critical_with_hint(&family, 0.05, tolerance, None)?;
+        let solution =
+            ProbabilityWorkspace::new(q).critical_with_hint(&family, 0.05, tolerance, None)?;
         Ok(SelectedPrefix {
             q,
             objective: expected_length_objective(q, solution.cv),
@@ -171,19 +172,27 @@ fn select_final_q(
         })
     };
     let choose = |a: SelectedPrefix, b: SelectedPrefix| {
-        Ok(if b.objective < a.objective || (b.objective == a.objective && b.q < a.q) {
-            b
-        } else {
-            a
-        })
+        Ok(
+            if b.objective < a.objective || (b.objective == a.objective && b.q < a.q) {
+                b
+            } else {
+                a
+            },
+        )
     };
     if use_parallel() && candidates.len() > 1 {
         // Reduce as each prefix finishes so only the winning law is carried forward.
-        candidates.par_iter().map(solve).try_reduce_with(choose).transpose()
+        candidates
+            .par_iter()
+            .map(solve)
+            .try_reduce_with(choose)
+            .transpose()
     } else {
         let mut solutions = candidates.iter().map(solve);
         let first = solutions.next().unwrap()?;
-        solutions.try_fold(first, |best, result| choose(best, result?)).map(Some)
+        solutions
+            .try_fold(first, |best, result| choose(best, result?))
+            .map(Some)
     }
 }
 
@@ -401,20 +410,16 @@ fn conditional_basis(
 }
 
 /// Certify reflected OLS groups using the supplied design and score direction.
-fn has_reflected_ols_groups(
-    common: &ScpcRequest<'_>,
-    locations: &Locations,
-    col_j: usize,
-) -> bool {
+fn has_reflected_ols_groups(common: &ScpcRequest<'_>, locations: &Locations, col_j: usize) -> bool {
     let Some((x, 2, bread)) = common.raw_ols else {
         return false;
     };
     if locations.distinct_count() != 2 {
         return false;
     }
-    let Some(constant) = (0..2).find(|&j| {
-        x[j] != 0.0 && x.chunks_exact(2).all(|row| row[j] == x[j])
-    }) else {
+    let Some(constant) =
+        (0..2).find(|&j| x[j] != 0.0 && x.chunks_exact(2).all(|row| row[j] == x[j]))
+    else {
         return false;
     };
     let slope = 1 - constant;
@@ -728,7 +733,11 @@ fn finalize_scpc_output(
     // Observed two-sided p-values MUST use inclusive tails at genuine atoms (`scpc.md` §5).
     let p_u = map_indices(k_use, |j| {
         let mut ws = ProbabilityWorkspace::new(q);
-        ws.maximum(location_family, tau_vec[j].abs() / q_root, TailKind::Inclusive)
+        ws.maximum(
+            location_family,
+            tau_vec[j].abs() / q_root,
+            TailKind::Inclusive,
+        )
     })?;
 
     let cvs_uncond: Option<[f64; 4]> = if cvs {
@@ -762,7 +771,8 @@ fn finalize_scpc_output(
             let family = ProbabilityFamily::new(&omsx_list[j], q + 1, q)?;
             let mut ws = ProbabilityWorkspace::new(q);
             let cvx_sol = ws.critical_with_hint(&family, 0.05, cv_tolerance, Some(cvfin))?;
-            let (p_c, p_idx) = ws.maximum(&family, tau_vec[j].abs() / q_root, TailKind::Inclusive)?;
+            let (p_c, p_idx) =
+                ws.maximum(&family, tau_vec[j].abs() / q_root, TailKind::Inclusive)?;
             let cond_cvs = if cvs {
                 let extra = map_indices(EXTRA_CV_LEVELS.len(), |idx| {
                     let mut inner = ProbabilityWorkspace::new(q);
@@ -913,9 +923,7 @@ fn finish_scpc_pipeline(
     let width = q + 1;
     // Host fixed-effect callbacks execute strictly on the initiating thread without requiring Sync.
     let precomputed_wx = (!common.uncond && residualize.is_some())
-        .then(|| {
-            project_conditional_weights(&phase1.geom, &phase1.wfin, q, common, residualize)
-        })
+        .then(|| project_conditional_weights(&phase1.geom, &phase1.wfin, q, common, residualize))
         .transpose()?;
 
     run_with_threads(common.nthreads, || {

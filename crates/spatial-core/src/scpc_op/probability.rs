@@ -196,12 +196,7 @@ impl ProbabilityWorkspace {
         tail: TailKind,
         rel_tol_scale: f64,
     ) -> Result<ProbabilityEval, CoreError> {
-        match law.rejection_eigen_ratios(
-            cv,
-            tail,
-            &mut self.ratios,
-            &mut self.logs,
-        )? {
+        match law.rejection_eigen_ratios(cv, tail, &mut self.ratios, &mut self.logs)? {
             RejectionOutcome::ZeroDenomPosNum => {
                 return Err(CoreError::calibration(
                     "SCPC benchmark covariance has strictly positive numerator variance and identically zero denominator variance (infinite cutoff)",
@@ -372,12 +367,9 @@ impl ProbabilityWorkspace {
             |ev: ProbabilityEval| -> bool { ev.probability - ev.error_estimate > level };
 
         // Check global family at `start` to establish an initial direction cleanly.
-        let (init_max, init_idx) =
-            self.maximum_with_tail(family, start, TailKind::Strict, true)?;
+        let (init_max, init_idx) = self.maximum_with_tail(family, start, TailKind::Strict, true)?;
         let init_refined = (!is_valid_upper(init_max))
-            .then(|| {
-                self.eval_refined(&family.laws[init_idx], start, level)
-            })
+            .then(|| self.eval_refined(&family.laws[init_idx], start, level))
             .transpose()?
             .filter(|&ev| is_valid_lower(ev));
 
@@ -391,7 +383,8 @@ impl ProbabilityWorkspace {
             let mut low_idx = init_idx;
             for _ in 0..2048 {
                 if lower <= f64::MIN_POSITIVE {
-                    let (zmax, zidx) = self.maximum_with_tail(family, 0.0, TailKind::Strict, true)?;
+                    let (zmax, zidx) =
+                        self.maximum_with_tail(family, 0.0, TailKind::Strict, true)?;
                     if is_valid_upper(zmax) {
                         return Ok(CriticalSolution {
                             cv: 0.0,
@@ -404,7 +397,8 @@ impl ProbabilityWorkspace {
                     found_lower = true;
                     break;
                 }
-                let (m_eval, m_idx) = self.maximum_with_tail(family, lower, TailKind::Strict, true)?;
+                let (m_eval, m_idx) =
+                    self.maximum_with_tail(family, lower, TailKind::Strict, true)?;
                 if is_valid_upper(m_eval) {
                     upper = lower;
                     lower *= 0.5;

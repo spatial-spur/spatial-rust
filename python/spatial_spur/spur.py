@@ -282,9 +282,7 @@ def _draw_blocks(q, nrep, nrep_tune, seed, draws, tuning_draws, *, tune, rng_id=
         seed = integer(seed, "seed", 0, 2**32 - 1)
         nrep = 100_000 if nrep is None else integer(nrep, "nrep", 1)
         b_tune = (
-            (100_000 if nrep_tune is None else integer(nrep_tune, "nrep_tune", 19))
-            if tune
-            else 0
+            (100_000 if nrep_tune is None else integer(nrep_tune, "nrep_tune", 19)) if tune else 0
         )
         return None, None, Simulation(q, nrep, nrep, b_tune, seed, rng_id)
 
@@ -358,8 +356,10 @@ def _warn_spur_inference(
     merged = set(advisories)
     for t in tests:
         merged.update(t.advisories)
-    all_directions = all_directions or ("all_positive_directions" in merged) or any(
-        t.all_directions for t in tests
+    all_directions = (
+        all_directions
+        or ("all_positive_directions" in merged)
+        or any(t.all_directions for t in tests)
     )
     if q >= 40 or "large_q" in merged or all_directions:
         scope = " uses all positive directions and" if all_directions else ""
@@ -445,9 +445,7 @@ def _diagnostic(test, native, sim, rows, geographic, execution):
         mesh_rates_phys=native.get("mesh_rates_phys"),
         mesh_is_exact_limit=tuple(bool(v) for v in native.get("mesh_is_exact_limit", ())),
         mesh_exceedances=(
-            tuple(int(v) for v in raw_mesh_exc[:, 0])
-            if raw_mesh_exc is not None
-            else ()
+            tuple(int(v) for v in raw_mesh_exc[:, 0]) if raw_mesh_exc is not None else ()
         ),
         worst_mesh_index=(
             int(native["worst_mesh_index"][0]) if "worst_mesh_index" in native else None
@@ -828,9 +826,7 @@ def spurtransform(
         raise ValueError("Supply radius only for the ISO transformation")
     if (transformation == "cluster") != (clustvar is not None):
         raise ValueError("Supply clustvar only for the cluster transformation")
-    if transformation == "cluster" and any(
-        val is not None for val in (lon, lat, coords_euclidean)
-    ):
+    if transformation == "cluster" and any(val is not None for val in (lon, lat, coords_euclidean)):
         raise ValueError("Do not supply spatial coordinates for the cluster transformation")
     if radius is not None:
         radius = real_float(radius, "radius", gt=0.0)
@@ -902,9 +898,7 @@ def spurtransform(
         "isolated_count": len(isolated),
         "n_obs": len(valid_rows),
         "n_excluded": len(data) - len(valid_rows),
-        "distance_units": native.get(
-            "distance_units", "meters" if geographic else "input_units"
-        ),
+        "distance_units": native.get("distance_units", "meters" if geographic else "input_units"),
         "execution": execution,
     }
     return out
@@ -938,9 +932,7 @@ def spur(
     coord_sample = data.loc[_complete_coordinate_mask(data, coord_cols)]
     response, design, sample = _formula_design(formula, coord_sample, EvalEnvironment.capture(1))
     y, x = response.to_numpy(), design.to_numpy()
-    const_cols = [
-        j for j in range(x.shape[1]) if x[0, j] != 0.0 and np.all(x[:, j] == x[0, j])
-    ]
+    const_cols = [j for j in range(x.shape[1]) if x[0, j] != 0.0 and np.all(x[:, j] == x[0, j])]
     if len(const_cols) != 1 or x.shape[1] < 2:
         raise ValueError(
             "The combined SPUR workflow requires one explicit, separable nonzero constant column "

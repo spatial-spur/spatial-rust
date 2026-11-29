@@ -215,7 +215,8 @@ pub(crate) fn landmark_basis_prepared(
             Ok((projected, retained, local.more_positive))
         };
 
-    let projected: Vec<(Vec<f64>, usize, bool)> = if !crate::threads::use_parallel() || samples == 1 {
+    let projected: Vec<(Vec<f64>, usize, bool)> = if !crate::threads::use_parallel() || samples == 1
+    {
         sub_distances
             .chunks_exact(pairs)
             .zip(subsets)

@@ -192,20 +192,37 @@ def test_nn_tolerance_preserves_ties_and_distinguishes_resolved_neighbors():
     base_1d = pd.DataFrame({"s": [0.0, 1.0, 17.0 / 8.0], "y": [0.0, 1.0, 4.0]})
     shifted_1d = base_1d.assign(s=base_1d["s"] + 1e15)
     opts_1d = {"coords_euclidean": ["s"], "transformation": "nn", "nthreads": 1}
-    assert np.allclose(spurtransform("y", base_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12)
-    assert np.allclose(spurtransform("y", shifted_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12)
+    assert np.allclose(
+        spurtransform("y", base_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12
+    )
+    assert np.allclose(
+        spurtransform("y", shifted_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12
+    )
 
     # V09(b): 0.1-degree and 0.01-degree longitude grids preserve two-sided ties under 1e-11 rule.
     for step in (0.1, 0.01):
         geo = pd.DataFrame(
-            {"lon": -120.0 + step * np.arange(4), "lat": np.zeros(4), "y": np.arange(4, dtype=float)}
+            {
+                "lon": -120.0 + step * np.arange(4),
+                "lat": np.zeros(4),
+                "y": np.arange(4, dtype=float),
+            }
         )
         tr = spurtransform("y", geo, lon="lon", lat="lat", transformation="nn", nthreads=1)
         assert tr["h_y"].iloc[1] == 0.0
     near_geo = pd.DataFrame(
-        {"lon": [-120.0, -120.0 - 0.1, -120.0 + 0.100001], "lat": np.zeros(3), "y": [10.0, 2.0, 99.0]}
+        {
+            "lon": [-120.0, -120.0 - 0.1, -120.0 + 0.100001],
+            "lat": np.zeros(3),
+            "y": [10.0, 2.0, 99.0],
+        }
     )
-    assert spurtransform("y", near_geo, lon="lon", lat="lat", transformation="nn", nthreads=1)["h_y"].iloc[0] == 8.0
+    assert (
+        spurtransform("y", near_geo, lon="lon", lat="lat", transformation="nn", nthreads=1)[
+            "h_y"
+        ].iloc[0]
+        == 8.0
+    )
 
 
 def test_spur_booleans_nullable_formulas_self_col_and_summaries():
@@ -243,14 +260,16 @@ def test_spur_booleans_nullable_formulas_self_col_and_summaries():
     assert any("unattainable" in str(w.message) for w in caught)
     assert any("few spatial contrasts" in str(w.message) for w in caught)
     assert t_res.cvalue_mat.shape == (len(t_res.null_grid), 3)
-    assert len(t_res.null_grid) == len(t_res.mesh_rates_norm) + 1 == len(t_res.mesh_is_exact_limit) <= 514
+    assert (
+        len(t_res.null_grid)
+        == len(t_res.mesh_rates_norm) + 1
+        == len(t_res.mesh_is_exact_limit)
+        <= 514
+    )
     assert not any(t_res.mesh_is_exact_limit[:-1])
     assert t_res.mesh_is_exact_limit[-1]
     assert "P-value:" in t_res.summary() and repr(t_res).startswith("TestResult(")
-    assert (
-        "half-life" in hl_res.summary()
-        and repr(hl_res).startswith("HalfLifeResult(")
-    )
+    assert "half-life" in hl_res.summary() and repr(hl_res).startswith("HalfLifeResult(")
     assert "SPUR diagnostic p-values" in s_res.summary()
     assert s_res.transformed.table.index.tolist() == ["x"]
     assert s_res.whitening_rank > 0 and s_res.n_excluded == 2
@@ -313,9 +332,7 @@ def test_spur_explicit_draws_are_scale_invariant():
     ):
         base = fn(target, d, draws=draws, tuning_draws=tuning, **opts)
         for factor in (1e170, 1e-170):
-            scaled = fn(
-                target, d, draws=draws * factor, tuning_draws=tuning * factor, **opts
-            )
+            scaled = fn(target, d, draws=draws * factor, tuning_draws=tuning * factor, **opts)
             assert scaled.pvalue == base.pvalue
             assert np.all(np.isfinite(scaled.cvalue))
             np.testing.assert_allclose(scaled.cvalue, base.cvalue, rtol=1e-12, atol=1e-12)
