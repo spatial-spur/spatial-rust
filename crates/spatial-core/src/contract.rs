@@ -159,7 +159,7 @@ pub struct DrawProvenance {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecayMeshSummary {
     pub calibration_status: CalibrationStatus,
-    pub calibration: Option<crate::calibration::DecayCalibration>,
+    pub calibration: Option<crate::calibration::DecayCalibrationDiagnostics>,
     pub target_correlation: f64,
     pub colocation_fraction: f64,
     pub d_min_norm: f64,

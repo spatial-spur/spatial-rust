@@ -226,7 +226,7 @@ program scpc, eclass sortpreserve
     tempname table cuts crit meta w site_rows cal_bracket
     matrix `table' = J(`report',6,.)
     matrix `crit' = J(`report',1,.)
-    matrix `meta' = J(1,17,.)
+    matrix `meta' = J(1,19,.)
     local cuts_arg _
     if `cv' {
         matrix `cuts' = J(`report',4,.)
@@ -336,6 +336,8 @@ program scpc, eclass sortpreserve
     matrix `cal_bracket' = (`meta'[1,15], `meta'[1,16])
     ereturn matrix calibration_bracket_norm = `cal_bracket'
     ereturn scalar retained_tie_count = `meta'[1,17]
+    ereturn scalar calibration_achieved_avc = `meta'[1,18]
+    ereturn scalar calibration_iterations = `meta'[1,19]
     ereturn scalar avc = `avc'
     ereturn scalar cv_tolerance = `tolerance'
     ereturn scalar nthreads_requested = `nthreads'

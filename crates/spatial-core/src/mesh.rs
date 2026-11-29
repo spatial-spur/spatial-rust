@@ -111,7 +111,7 @@ impl DecayMesh {
 
         let summary = DecayMeshSummary {
             calibration_status: CalibrationStatus::FiniteGrid,
-            calibration: Some(cal),
+            calibration: Some(cal.diagnostics),
             target_correlation: target_rho,
             colocation_fraction: geom.colocation_fraction,
             d_min_norm: geom.d_min_norm,

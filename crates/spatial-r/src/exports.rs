@@ -241,7 +241,7 @@ unsafe fn build_r_mesh_summary(s: &DecayMeshSummary) -> Result<SEXP, String> {
         let mut diagnostics = RListBuilder::new();
         diagnostics.real("achieved_avc", cal.achieved_avc);
         diagnostics.real("residual", cal.residual);
-        diagnostics.real_vec("bracket_norm", &cal.bracket)?;
+        diagnostics.real_vec("bracket_norm", &cal.bracket_norm)?;
         diagnostics.usize("iterations", cal.iterations)?;
         diagnostics.str("criterion", cal.criterion.as_str())?;
         b.push("calibration", diagnostics.finish()?);

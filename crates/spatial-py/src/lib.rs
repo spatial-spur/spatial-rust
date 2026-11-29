@@ -195,7 +195,7 @@ fn mesh_summary_dict<'py>(py: Python<'py>, s: &DecayMeshSummary) -> PyResult<Bou
             py_dict!(py;
                 "achieved_avc" => cal.achieved_avc,
                 "residual" => cal.residual,
-                "bracket_norm" => cal.bracket.to_vec(),
+                "bracket_norm" => cal.bracket_norm.to_vec(),
                 "iterations" => cal.iterations,
                 "criterion" => cal.criterion.as_str(),
             )

@@ -32,10 +32,11 @@ fn v09_partial_landmarks_with_near_tied_local_spectra() {
     ];
     let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, false).unwrap();
     let mesh = DecayMesh::build(&geom, 0.2, false).unwrap();
-    let cal = mesh.summary.calibration.unwrap();
+    let c0_norm = mesh.summary.c0_norm.unwrap();
+    let c0_phys = mesh.summary.c0_phys.unwrap();
     let subsets: Vec<Vec<_>> = vec![(0..m).collect(), (m..n).collect()];
     // Both subsets omit half the sites, including when the shortcut is allowed.
-    let actual = landmark_basis_prepared(&geom, &subsets, cal.c_norm, cal.c_phys, q, true).unwrap();
+    let actual = landmark_basis_prepared(&geom, &subsets, c0_norm, c0_phys, q, true).unwrap();
     assert_eq!(actual.candidates, vec![2]);
     assert_eq!(actual.metadata.retained_tie_count, 1);
 
@@ -47,7 +48,7 @@ fn v09_partial_landmarks_with_near_tied_local_spectra() {
             .iter()
             .flat_map(|&i| subset.iter().map(move |&j| geom_ref.dist_norm(i, j)))
             .collect();
-        let local = scpc_basis_with_op_size(&local_dist, m, cal.c_norm, q, m).unwrap();
+        let local = scpc_basis_with_op_size(&local_dist, m, c0_norm, q, m).unwrap();
         assert_eq!(local.candidates, vec![2]);
         let lambda = &local.eigenvalues;
         let gap = lambda[0] - lambda[1];
@@ -67,7 +68,7 @@ fn v09_partial_landmarks_with_near_tied_local_spectra() {
                                 .iter()
                                 .enumerate()
                                 .map(|(k, &s)| {
-                                    (-cal.c_norm * geom.dist_norm(i, s)).exp()
+                                    (-c0_norm * geom.dist_norm(i, s)).exp()
                                         * local.weights[k * (q + 1) + 1 + j]
                                 })
                                 .sum();

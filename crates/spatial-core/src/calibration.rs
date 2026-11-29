@@ -41,20 +41,22 @@ impl CalibrationCriterion {
     }
 }
 
+/// Diagnostics for the solve at the lower endpoint of a finite decay mesh.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DecayCalibration {
-    pub c_norm: f64,
-    pub c_phys: f64,
-    pub target_avc: f64,
+pub struct DecayCalibrationDiagnostics {
     pub achieved_avc: f64,
     pub residual: f64,
     /// Final numerical bracket in normalized decay-rate units.
-    pub bracket: [f64; 2],
-    pub colocation_fraction: f64,
-    pub d_min_norm: f64,
-    pub diameter: f64,
+    pub bracket_norm: [f64; 2],
     pub iterations: usize,
     pub criterion: CalibrationCriterion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DecayCalibration {
+    pub c_norm: f64,
+    pub c_phys: f64,
+    pub diagnostics: DecayCalibrationDiagnostics,
 }
 
 /// Evaluate average pairwise correlation `mean(exp(-c * dist))`.
@@ -433,7 +435,7 @@ pub fn solve_c0_from_avc(distances: &[f64], target_avc: f64) -> Result<f64, Core
     Ok(c)
 }
 
-/// Calibrate unit-diameter decay rate on `UnitDiameterGeometry`, returning full 0.6.0 metadata.
+/// Calibrate the decay rate on `UnitDiameterGeometry`, returning both rates and solver diagnostics.
 pub(crate) fn calibrate_geometry(
     geom: &UnitDiameterGeometry<'_>,
     target_avc: f64,
@@ -506,19 +508,16 @@ pub(crate) fn calibrate_geometry(
             "physical decay rate overflowed after dividing by sample diameter",
         ));
     }
-    let achieved_avc = target_avc + residual;
     Ok(DecayCalibration {
         c_norm,
         c_phys,
-        target_avc,
-        achieved_avc,
-        residual,
-        bracket,
-        colocation_fraction: floor,
-        d_min_norm: geom.d_min_norm,
-        diameter: geom.diameter,
-        iterations,
-        criterion,
+        diagnostics: DecayCalibrationDiagnostics {
+            achieved_avc: target_avc + residual,
+            residual,
+            bracket_norm: bracket,
+            iterations,
+            criterion,
+        },
     })
 }
 
@@ -684,7 +683,7 @@ mod tests {
             UnitDiameterGeometry::new(&coords, 3, 2, Metric::GreatCircleLatLon, true).unwrap();
         let cal = calibrate_geometry(&geom, 0.03).unwrap();
         assert!((cal.c_phys * geom.diameter - cal.c_norm).abs() < 1e-15);
-        assert!(cal.residual.abs() <= 1e-12);
+        assert!(cal.diagnostics.residual.abs() <= 1e-12);
     }
 
     #[test]

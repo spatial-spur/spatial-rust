@@ -164,7 +164,7 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     write_matrix(
         meta,
         1,
-        17,
+        19,
         &[
             output.c0,
             output.cmax,
@@ -180,9 +180,11 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
             f64::from(output.calibration_status as u32),
             f64::from(output.advisory_flags.0),
             calibration.residual,
-            calibration.bracket[0],
-            calibration.bracket[1],
+            calibration.bracket_norm[0],
+            calibration.bracket_norm[1],
             output.basis_metadata.retained_tie_count as f64,
+            calibration.achieved_avc,
+            calibration.iterations as f64,
         ],
     )?;
     save_macro("_native_cal_status", output.calibration_status.as_str())?;

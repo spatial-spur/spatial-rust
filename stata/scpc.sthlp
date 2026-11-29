@@ -134,7 +134,9 @@ It takes the immediately preceding unweighted {cmd:regress}, one-way {cmd:areg} 
 {synopt:{cmd:e(d_min_norm)}}minimum normalized positive pairwise distance{p_end}
 {synopt:{cmd:e(advisory_flags)}}core advisory bitmask{p_end}
 {synopt:{cmd:e(avc)}}requested average correlation{p_end}
+{synopt:{cmd:e(calibration_achieved_avc)}}average correlation evaluated at the calibrated rate{p_end}
 {synopt:{cmd:e(calibration_residual)}}achieved minus requested average correlation{p_end}
+{synopt:{cmd:e(calibration_iterations)}}number of decay solver iterations{p_end}
 {synopt:{cmd:e(cv_tolerance)}}critical-value solver tolerance{p_end}
 {synopt:{cmd:e(seed)}, {cmd:e(landmarks)}, {cmd:e(landmark_samples)}}Nyström settings (stored when {cmd:method(nystrom)} is used){p_end}
 
