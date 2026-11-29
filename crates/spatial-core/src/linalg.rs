@@ -254,74 +254,94 @@ pub(crate) enum RejectionOutcome {
     Integrate,
 }
 
-/// The q=1 strict/inclusive rejection event is (X-cY)(X+cY) {>, >=} 0. The Gaussian
-/// quadrant probability below also covers singular covariance, including ties.
-/// Scaling standard deviations before squaring keeps unlike units representable.
-fn bivariate_rejection(a: f64, b: f64, d: f64, cv: f64, tail: TailKind) -> Result<f64, CoreError> {
-    check_bivariate_psd(a, b, d)?;
-    let (a, d) = (a.max(0.0), d.max(0.0));
-    if a == 0.0 && d == 0.0 {
-        return Err(CoreError::degenerate(
-            "SCPC covariance has zero numerator and zero denominator variance",
-        ));
-    }
-    if a == 0.0 || d == 0.0 {
-        return if a > 0.0 {
-            Ok(1.0)
-        } else {
-            Ok(if cv == 0.0 && tail == TailKind::Inclusive {
-                1.0
-            } else {
-                0.0
-            })
-        };
-    }
-    // P = atan2(2 c sqrt(ad-b²), c²d-a) / pi. Independent power-of-two
-    // scales keep both products representable; retain their rounding errors
-    // before subtracting, since a one-ulp determinant is not an atom.
-    let exponent = |v: f64| v.log2().floor().clamp(-1022.0, 1023.0) as i32;
-    let (ea, ed) = (exponent(a), exponent(d));
-    let eb = (ea + ed).div_euclid(2);
-    let an = a / 2.0_f64.powi(ea);
-    let dn = d / 2.0_f64.powi(ed) * 2.0_f64.powi((ea + ed).rem_euclid(2));
-    let bn = b / 2.0_f64.powi(eb);
-    let ad = an * dn;
-    let bb = bn * bn;
-    let det = if bb > 2.0 * ad {
-        0.0
+fn variance_exponent(diag: f64) -> i32 {
+    if diag > 0.0 {
+        (diag.log2().floor() as i32).div_euclid(2)
     } else {
-        ((ad - bb) + (an.mul_add(dn, -ad) - bn.mul_add(bn, -bb))).max(0.0)
-    };
-    let t = cv * 2.0_f64.powi(eb - ea);
-    let (spread, difference) = if t > 2.0_f64.powi(500) {
-        (2.0 * det.sqrt() / t, dn)
+        0
+    }
+}
+
+fn scale_power_of_two(value: f64, exponent: i32) -> f64 {
+    if (-1022..=1023).contains(&exponent) {
+        value * 2.0_f64.powi(exponent)
     } else {
-        let td = t * dn;
+        // Apply the scale in steps when it would overflow or underflow alone.
+        (value * 2.0_f64.powi(exponent / 2)) * 2.0_f64.powi(exponent - exponent / 2)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScaledVariances {
+    numerator: f64,
+    denominator: f64,
+    cutoff_exponent: i32,
+}
+
+impl ScaledVariances {
+    fn new(numerator: f64, denominator: f64) -> Self {
+        Self::with_covariance(numerator, 0.0, denominator).0
+    }
+
+    fn with_covariance(numerator: f64, covariance: f64, denominator: f64) -> (Self, f64) {
+        let en = variance_exponent(numerator);
+        let ed = variance_exponent(denominator);
+        let sn = 2.0_f64.powi(-en);
+        let sd = 2.0_f64.powi(-ed);
+        (
+            Self {
+                numerator: (numerator * sn) * sn,
+                denominator: (denominator * sd) * sd,
+                cutoff_exponent: ed - en,
+            },
+            (covariance * sn) * sd,
+        )
+    }
+
+    fn scaled_cutoff(self, cv: f64) -> f64 {
+        scale_power_of_two(cv, self.cutoff_exponent)
+    }
+
+    fn difference(self, t: f64) -> f64 {
+        if t > 2.0_f64.powi(500) {
+            return f64::NEG_INFINITY;
+        }
+        let td = t * self.denominator;
         let ttd = t * td;
-        let delta = (ttd - an) + (t * t.mul_add(dn, -td) + td.mul_add(t, -ttd));
-        (2.0 * t * det.sqrt(), delta)
-    };
-    if spread == 0.0 {
-        if difference < 0.0 {
-            return Ok(1.0);
-        }
-        if difference == 0.0 {
-            return Ok(if tail == TailKind::Inclusive {
-                1.0
-            } else {
-                0.0
-            });
-        }
-        return Ok(0.0);
+        (self.numerator - ttd) - (t * t.mul_add(self.denominator, -td) + td.mul_add(t, -ttd))
     }
-    Ok(spread.atan2(difference) / std::f64::consts::PI)
+
+    fn compare_at_boundary(
+        self,
+        t: f64,
+        trace_rel_error: f64,
+    ) -> Result<std::cmp::Ordering, CoreError> {
+        let difference = self.difference(t);
+        let uncertainty = self.numerator * (trace_rel_error + 4.0 * f64::EPSILON.powi(2));
+        if difference.abs() > uncertainty {
+            return Ok(difference.total_cmp(&0.0));
+        }
+
+        let t_squared = t * t;
+        // If t²d equals a binary64 value exactly, both products are exact near
+        // the normalized cutoff: multiplying by d cannot remove significant bits.
+        if trace_rel_error == 0.0
+            && t.mul_add(t, -t_squared) == 0.0
+            && t_squared.mul_add(self.denominator, -self.numerator) == 0.0
+        {
+            return Ok(std::cmp::Ordering::Equal);
+        }
+        Err(CoreError::numerical_accuracy(
+            "SCPC singular cutoff could not be resolved in binary64",
+        ))
+    }
 }
 
 /// Certify zero 2x2 minors exactly. Comparing only the rounded products can
 /// misclassify a genuinely positive but tiny variance as an atom.
-fn equal_products(a: f64, b: f64, c: f64, d: f64) -> bool {
+pub(crate) fn equal_products(a: f64, b: f64, c: f64, d: f64) -> bool {
     let p = a * b;
-    if p != c * d {
+    if !p.is_finite() || p != c * d {
         return false;
     }
     if p == 0.0 {
@@ -330,103 +350,193 @@ fn equal_products(a: f64, b: f64, c: f64, d: f64) -> bool {
     p.abs() >= f64::MIN_POSITIVE / f64::EPSILON.powi(2) && a.mul_add(b, -p) == c.mul_add(d, -p)
 }
 
-fn one_factor_probability(
+fn exact_nonnegative_sum(a: f64, b: f64, sum: f64) -> bool {
+    // Sterbenz subtraction of the larger addend recovers the smaller exactly.
+    sum - a.max(b) == a.min(b)
+}
+
+struct BivariateLaw {
+    variances: ScaledVariances,
+    determinant: f64,
+    trace_rel_error: f64,
+}
+
+impl BivariateLaw {
+    fn new(a: f64, b: f64, d: f64, symmetric: bool) -> Result<Self, CoreError> {
+        check_bivariate_psd(a, b, d)?;
+        let (variances, bn) = ScaledVariances::with_covariance(a, b, d);
+        let (an, dn) = (variances.numerator, variances.denominator);
+        let ad = an * dn;
+        let bb = bn * bn;
+        let determinant = if bb > 2.0 * ad {
+            0.0
+        } else {
+            ((ad - bb) + (an.mul_add(dn, -ad) - bn.mul_add(bn, -bb))).max(0.0)
+        };
+        if determinant == 0.0 && !(symmetric && equal_products(an, dn, bn, bn)) {
+            return Err(CoreError::numerical_accuracy(
+                "SCPC singular cutoff has no exactly certified covariance minor",
+            ));
+        }
+        Ok(Self {
+            variances,
+            determinant,
+            trace_rel_error: 0.0,
+        })
+    }
+
+    fn evaluate(&self, cv: f64, tail: TailKind) -> Result<f64, CoreError> {
+        let t = self.variances.scaled_cutoff(cv);
+        if self.determinant == 0.0 {
+            return Ok(
+                match self
+                    .variances
+                    .compare_at_boundary(t, self.trace_rel_error)?
+                {
+                    std::cmp::Ordering::Greater => 1.0,
+                    std::cmp::Ordering::Equal if tail == TailKind::Inclusive => 1.0,
+                    _ => 0.0,
+                },
+            );
+        }
+        let spread = 2.0 * self.determinant.sqrt();
+        let (spread, difference) = if t > 2.0_f64.powi(500) {
+            let scaled_spread = if t.is_finite() {
+                spread / t
+            } else {
+                scale_power_of_two(spread / cv, -self.variances.cutoff_exponent)
+            };
+            (scaled_spread, self.variances.denominator)
+        } else {
+            (spread * t, -self.variances.difference(t))
+        };
+        Ok(spread.atan2(difference) / std::f64::consts::PI)
+    }
+}
+
+fn one_factor_law(omega: &[f64], n: usize, width: usize) -> Option<BivariateLaw> {
+    let e0 = variance_exponent(omega[0]);
+    let s0 = 2.0_f64.powi(-e0);
+    let numerator = (omega[0] * s0) * s0;
+    let mut denom_max_e = i32::MIN;
+    for i in 1..n {
+        let diag = omega[i * width + i];
+        if diag < 0.0 {
+            return None;
+        }
+        let ei = variance_exponent(diag);
+        if diag == 0.0 {
+            if (0..n).any(|j| omega[i * width + j] != 0.0) {
+                return None;
+            }
+            continue;
+        }
+        denom_max_e = denom_max_e.max(ei);
+        let si = 2.0_f64.powi(-ei);
+        let left = (omega[i * width] * s0) * si;
+        // Check this diagonal minor first, before visiting the off-diagonal row.
+        if !equal_products(numerator, (diag * si) * si, left, left) {
+            return None;
+        }
+        for j in 1..i {
+            let sj = 2.0_f64.powi(-variance_exponent(omega[j * width + j]));
+            let sample = (omega[i * width + j] * si) * sj;
+            let right = (omega[j * width] * s0) * sj;
+            if !equal_products(numerator, sample, left, right) {
+                return None;
+            }
+        }
+    }
+    let sd = 2.0_f64.powi(-denom_max_e);
+    let mut denominator: f64 = 0.0;
+    let mut trace_exact = true;
+    for i in 1..n {
+        let raw = omega[i * width + i];
+        let term = (raw * sd) * sd;
+        let next = denominator + term;
+        // Sterbenz subtraction of the larger addend detects an exact sum.
+        trace_exact &= ((term / sd) / sd == raw) && exact_nonnegative_sum(denominator, term, next);
+        denominator = next;
+    }
+    Some(BivariateLaw {
+        variances: ScaledVariances {
+            numerator,
+            denominator,
+            cutoff_exponent: denom_max_e - e0,
+        },
+        determinant: 0.0,
+        trace_rel_error: if trace_exact {
+            0.0
+        } else {
+            4.0 * n as f64 * f64::EPSILON
+        },
+    })
+}
+
+fn isolated_coupling(
     omega: &[f64],
     n: usize,
     width: usize,
-    cv: f64,
-    tail: TailKind,
-) -> Option<f64> {
-    if omega[0] <= 0.0 || omega[0] * omega[width + 1] != omega[width] * omega[width] {
+    a: f64,
+) -> Option<(usize, ScaledVariances)> {
+    let mut coupled = (1..n).filter(|&i| omega[i * width] != 0.0);
+    let i = coupled.next()?;
+    if coupled.next().is_some() || (1..n).any(|j| i != j && omega[i * width + j] != 0.0) {
         return None;
     }
-    let exp_half = |v: f64| -> i32 {
-        if v <= 0.0 || !v.is_finite() {
-            0
-        } else {
-            (v.log2().floor() as i32).div_euclid(2)
-        }
-    };
-    let e0 = exp_half(omega[0]);
-    let s0 = 2.0_f64.powi(-e0);
-    let first = (omega[0] * s0) * s0;
-    if !first.is_finite() || first <= 0.0 {
+    let d = omega[i * width + i];
+    if d <= 0.0 {
         return None;
     }
-    let mut denom_max_e = i32::MIN;
-    let mut has_pos_denom = false;
+    let (pair, b) = ScaledVariances::with_covariance(a, omega[i * width], d);
+    equal_products(pair.numerator, pair.denominator, b, b).then_some((i, pair))
+}
+
+/// An exact minor plus proportional covariance rows certify G_0 = a G_i.
+fn exact_coordinate_support(omega: &[f64], n: usize, width: usize) -> Option<ScaledVariances> {
+    let numerator = omega[0];
+    let i = (1..n).find(|&i| {
+        omega[i * width + i] > 0.0
+            && equal_products(numerator, omega[i * width + i], omega[i], omega[i])
+    })?;
+    let d = omega[i * width + i];
+    let b = omega[i];
+    let other_has_variance = (1..n).any(|j| i != j && omega[j * width + j] > 0.0);
+    let proportional = (1..n).all(|j| equal_products(d, omega[j], b, omega[i * width + j]));
+    (other_has_variance && proportional).then(|| ScaledVariances::new(numerator, d))
+}
+
+/// For diagonal D, certify G_0 = u'G_D with u_i = Cov(G_0, G_i) / D_ii.
+fn exact_diagonal_support(omega: &[f64], n: usize, width: usize) -> Option<ScaledVariances> {
+    let mut explained = 0.0;
+    let mut radius_squared = 0.0;
     for i in 1..n {
-        let diag_i = omega[i * width + i];
-        if diag_i < 0.0 || !diag_i.is_finite() {
+        let d = omega[i * width + i];
+        if d < 0.0 || (1..i).any(|j| omega[i * width + j] != 0.0) {
             return None;
         }
-        let ei = exp_half(diag_i);
-        if diag_i > 0.0 {
-            denom_max_e = if has_pos_denom {
-                denom_max_e.max(ei)
-            } else {
-                ei
-            };
-            has_pos_denom = true;
+
+        let b = omega[i];
+        if b == 0.0 {
+            continue;
         }
-        let si = 2.0_f64.powi(-ei);
-        let left = (omega[i * width] * s0) * si;
-        for j in 1..=i {
-            let diag_j = omega[j * width + j];
-            if diag_j < 0.0 || !diag_j.is_finite() {
-                return None;
-            }
-            let ej = exp_half(diag_j);
-            let sj = 2.0_f64.powi(-ej);
-            let sample = (omega[i * width + j] * si) * sj;
-            let right = (omega[j * width] * s0) * sj;
-            if !sample.is_finite()
-                || !left.is_finite()
-                || !right.is_finite()
-                || !equal_products(first, sample, left, right)
-            {
-                return None;
-            }
+        let coefficient = b / d;
+        let term = coefficient * b;
+        let squared = coefficient * coefficient;
+        let next_explained = explained + term;
+        let next_radius = radius_squared + squared;
+        if !equal_products(coefficient, d, b, 1.0)
+            || !equal_products(coefficient, b, term, 1.0)
+            || !equal_products(coefficient, coefficient, squared, 1.0)
+            || !exact_nonnegative_sum(explained, term, next_explained)
+            || !exact_nonnegative_sum(radius_squared, squared, next_radius)
+        {
+            return None;
         }
+        explained = next_explained;
+        radius_squared = next_radius;
     }
-    if !has_pos_denom {
-        return None;
-    }
-    let sd = 2.0_f64.powi(-denom_max_e);
-    let denominator: f64 = (1..n).map(|i| (omega[i * width + i] * sd) * sd).sum();
-    if !denominator.is_finite() || denominator <= 0.0 {
-        return None;
-    }
-    let log_thresh = 0.5 * (first.ln() - denominator.ln())
-        + ((e0 - denom_max_e) as f64) * std::f64::consts::LN_2;
-    if cv == 0.0 {
-        return Some(1.0);
-    }
-    let log_cv = cv.ln();
-    let thresh = log_thresh.exp();
-    if cv == thresh {
-        return Some(if tail == TailKind::Inclusive {
-            1.0
-        } else {
-            0.0
-        });
-    }
-    Some(match tail {
-        TailKind::Strict => {
-            if log_cv < log_thresh {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        TailKind::Inclusive => {
-            if log_cv <= log_thresh {
-                1.0
-            } else {
-                0.0
-            }
-        }
-    })
+    (explained == omega[0]).then(|| ScaledVariances::new(radius_squared, 1.0))
 }
 
 fn log_sum_exp(iter: impl Iterator<Item = f64> + Clone) -> f64 {
@@ -452,17 +562,26 @@ fn solve_lambda_pos_ln(
     active: &[(f64, f64)],
     s: f64,
     two_ln_alpha: f64,
+    boundary_tol: f64,
 ) -> Result<Option<f64>, CoreError> {
     if active.is_empty() {
         return Ok(if s > 0.0 { Some(s.ln()) } else { None });
     }
-    if s == 0.0 {
+    if s == 0.0 || boundary_tol > 0.0 {
         let ln_g0_over_alpha_sq = log_sum_exp(
             active
                 .iter()
                 .map(|&(mu, w)| w.ln() - two_ln_alpha - mu.ln()),
         );
-        if !ln_g0_over_alpha_sq.is_finite() || ln_g0_over_alpha_sq <= 0.0 {
+        // A positive residual within the factorization error cannot certify
+        // a positive mode at or above the estimated singular-law support.
+        if ln_g0_over_alpha_sq <= boundary_tol && (s > 0.0 || ln_g0_over_alpha_sq >= -boundary_tol)
+        {
+            return Err(CoreError::numerical_accuracy(
+                "SCPC singular cutoff could not be resolved in binary64",
+            ));
+        }
+        if s == 0.0 && (!ln_g0_over_alpha_sq.is_finite() || ln_g0_over_alpha_sq <= 0.0) {
             return Ok(None);
         }
     }
@@ -731,13 +850,34 @@ pub(crate) struct EigenWorkspace {
     scratch: Vec<f64>,
     coupling: Vec<f64>,
     terms: Vec<(f64, f64)>,
-    active: Vec<(f64, f64)>,
-    deflated: Vec<f64>,
+}
+
+pub(crate) struct PreparedCovariance(RejectionLaw);
+
+enum RejectionLaw {
+    ZeroDenominator,
+    ZeroNumerator,
+    Bivariate(BivariateLaw),
+    Spectral {
+        log_variance_scale: f64,
+        numerator: SpectralNumerator,
+        boundary_tol: f64,
+        active: Vec<(f64, f64)>,
+        deflated: Vec<f64>,
+    },
+}
+
+enum SpectralNumerator {
+    Isolated(ScaledVariances),
+    Schur {
+        residual: f64,
+        support: Option<ScaledVariances>,
+    },
 }
 
 impl EigenWorkspace {
     pub(crate) fn new(n: usize) -> Self {
-        let q = n.saturating_sub(1);
+        let q = n - 1;
         Self {
             n,
             matrix: vec![0.0; q * q],
@@ -745,58 +885,7 @@ impl EigenWorkspace {
             scratch: vec![0.0; q * q],
             coupling: vec![0.0; q],
             terms: Vec::with_capacity(q),
-            active: Vec::with_capacity(q),
-            deflated: Vec::with_capacity(q),
         }
-    }
-
-    pub(crate) fn singular_or_bivariate_probability(
-        &self,
-        omega: &[f64],
-        width: usize,
-        cv: f64,
-        tail: TailKind,
-    ) -> Result<Option<f64>, CoreError> {
-        let n = self.n;
-        let mut active = (1..n).filter(|&i| omega[i * width + i] != 0.0);
-        let j = active.next().unwrap_or(1);
-        if n > 2
-            && (active.next().is_some()
-                || (1..n).any(|i| {
-                    i != j
-                        && (0..n)
-                            .any(|k| omega[i * width + k] != 0.0 || omega[k * width + i] != 0.0)
-                }))
-        {
-            // A boundary atom requires a single common Gaussian factor.
-            let probability = one_factor_probability(omega, n, width, cv, tail);
-            if probability.is_some() {
-                for i in 0..n {
-                    for j in 0..=i {
-                        if !omega[i * width + j].is_finite()
-                            || omega[i * width + j] != omega[j * width + i]
-                        {
-                            return Ok(None);
-                        }
-                    }
-                }
-            }
-            return Ok(probability);
-        }
-        // An identically zero denominator coordinate does not change the statistic.
-        let (a, b, transpose, d) = (omega[0], omega[j], omega[j * width], omega[j * width + j]);
-        if ![a, b, transpose, d].iter().all(|v| v.is_finite()) {
-            return Err(CoreError::invalid_input(
-                "SCPC covariance contains non-finite values",
-            ));
-        }
-        let pair_scale = a.abs().max(d.abs()).max(b.abs());
-        if (b - transpose).abs() > 64.0 * f64::EPSILON * pair_scale {
-            return Err(CoreError::numerical_accuracy(
-                "SCPC covariance is not symmetric",
-            ));
-        }
-        bivariate_rejection(a, b.midpoint(transpose), d, cv, tail).map(Some)
     }
 
     #[cfg(test)]
@@ -822,12 +911,311 @@ impl EigenWorkspace {
         }
     }
 
-    /// Equilibrate Omega into a 2-block Schur complement / DPR1 problem with scale-aware
-    /// symmetry/PSD checks and explicit zero-denominator degeneracy detection.
-    pub(crate) fn rejection_eigen_ratios_checked(
+    #[cfg(test)]
+    fn rejection_eigen_ratios_checked(
         &mut self,
         omega: &[f64],
         width: usize,
+        cv: f64,
+        tail: TailKind,
+        ratios: &mut Vec<f64>,
+        logs: &mut Vec<f64>,
+    ) -> Result<RejectionOutcome, CoreError> {
+        self.prepare(omega, width)?
+            .rejection_eigen_ratios(cv, tail, ratios, logs)
+    }
+
+    /// Validate and reduce one projected covariance to a cutoff-independent law.
+    /// The denominator eigensystem is scratch; the law retains only its modes and couplings.
+    pub(crate) fn prepare(
+        &mut self,
+        omega: &[f64],
+        width: usize,
+    ) -> Result<PreparedCovariance, CoreError> {
+        let n = self.n;
+        let base_tol = 32.0 * (n as f64) * f64::EPSILON;
+        let psd_error =
+            || CoreError::numerical_accuracy("SCPC covariance is not positive semidefinite");
+        let raw_pos_diag = omega[0];
+        let raw_neg_max_diag = (1..n).map(|i| omega[i * width + i]).fold(0.0_f64, f64::max);
+        let overall_max_diag = raw_pos_diag.max(raw_neg_max_diag);
+        let global_tol = base_tol * overall_max_diag;
+        let mut exactly_symmetric = true;
+        for i in 0..n {
+            for j in 0..=i {
+                let a = omega[i * width + j];
+                let b = omega[j * width + i];
+                if !a.is_finite() || !b.is_finite() {
+                    return Err(CoreError::invalid_input(
+                        "SCPC covariance contains non-finite values",
+                    ));
+                }
+                if (a - b).abs() > global_tol {
+                    return Err(CoreError::numerical_accuracy(
+                        "SCPC covariance is not symmetric",
+                    ));
+                }
+                exactly_symmetric &= a == b;
+            }
+        }
+        let negative_diag_tol = base_tol * overall_max_diag * f64::EPSILON;
+        let pos_tol = base_tol * raw_pos_diag.abs().max(overall_max_diag * f64::EPSILON);
+        if raw_pos_diag < -pos_tol
+            || (1..n).any(|i| {
+                omega[i * width + i] < -(base_tol * raw_neg_max_diag).max(negative_diag_tol)
+            })
+        {
+            return Err(psd_error());
+        }
+
+        let pos_diag = raw_pos_diag.max(0.0);
+        if raw_neg_max_diag == 0.0 {
+            for i in 1..n {
+                for j in 0..=i {
+                    if omega[i * width + j].midpoint(omega[j * width + i]) != 0.0 {
+                        return Err(psd_error());
+                    }
+                }
+            }
+            if pos_diag > 0.0 {
+                return Ok(PreparedCovariance(RejectionLaw::ZeroDenominator));
+            }
+            return Err(CoreError::degenerate(
+                "SCPC covariance has zero numerator and zero denominator variance",
+            ));
+        }
+
+        let j = (1..n).find(|&i| omega[i * width + i] > 0.0).unwrap();
+        if (1..n).all(|i| {
+            i == j || (0..n).all(|k| omega[i * width + k] == 0.0 && omega[k * width + i] == 0.0)
+        }) {
+            let d = omega[j * width + j];
+            let (b, transpose) = (omega[j], omega[j * width]);
+            if (b - transpose).abs() > 64.0 * f64::EPSILON * pos_diag.max(d).max(b.abs()) {
+                return Err(CoreError::numerical_accuracy(
+                    "SCPC covariance is not symmetric",
+                ));
+            }
+            if pos_diag == 0.0 {
+                check_bivariate_psd(pos_diag, b.midpoint(transpose), d)?;
+                return Ok(PreparedCovariance(RejectionLaw::ZeroNumerator));
+            }
+            return Ok(PreparedCovariance(RejectionLaw::Bivariate(
+                BivariateLaw::new(pos_diag, b.midpoint(transpose), d, b == transpose)?,
+            )));
+        }
+
+        let mut isolated = None;
+        let mut neg_scale = raw_neg_max_diag;
+        if pos_diag > 0.0 && exactly_symmetric {
+            if let Some(law) = one_factor_law(omega, n, width) {
+                return Ok(PreparedCovariance(RejectionLaw::Bivariate(law)));
+            }
+            isolated = isolated_coupling(omega, n, width, pos_diag);
+            if let Some((i, _)) = isolated {
+                neg_scale = (1..n)
+                    .filter(|&j| i != j)
+                    .map(|j| omega[j * width + j])
+                    .fold(0.0_f64, f64::max);
+                if neg_scale == 0.0 {
+                    return Err(CoreError::numerical_accuracy(
+                        "SCPC covariance denominator support could not be resolved in binary64",
+                    ));
+                }
+            }
+        }
+
+        let q = n - 1;
+        let skip = isolated.map_or(0, |(index, _)| index);
+        let s_neg = neg_scale.sqrt();
+        for i in 1..n {
+            for j in 1..=i {
+                let sym = if i == skip || j == skip {
+                    0.0
+                } else {
+                    omega[i * width + j].midpoint(omega[j * width + i])
+                };
+                let val = (sym / s_neg) / s_neg;
+                if !val.is_finite() || (sym != 0.0 && val == 0.0) {
+                    return Err(CoreError::numerical_accuracy(
+                        "SCPC covariance denominator scale exceeds binary64 range",
+                    ));
+                }
+                self.matrix[(i - 1) * q + j - 1] = val;
+                self.matrix[(j - 1) * q + i - 1] = val;
+            }
+        }
+        symmetric_eigen(
+            &mut self.matrix,
+            &mut self.auxiliary,
+            Some(&mut self.scratch),
+        )?;
+
+        // Check the denominator on its own scale, even beside a large numerator.
+        if self.auxiliary.iter().any(|&mu| mu < -base_tol) {
+            return Err(CoreError::numerical_accuracy(
+                "SCPC covariance denominator block is not positive semidefinite",
+            ));
+        }
+
+        if pos_diag == 0.0 {
+            if (1..n).any(|j| omega[j].midpoint(omega[j * width]).abs() > base_tol * neg_scale) {
+                return Err(psd_error());
+            }
+            return Ok(PreparedCovariance(RejectionLaw::ZeroNumerator));
+        }
+        let log_variance_scale = neg_scale.ln() - pos_diag.ln();
+        if let Some((_, variances)) = isolated {
+            return Ok(PreparedCovariance(RejectionLaw::Spectral {
+                log_variance_scale,
+                numerator: SpectralNumerator::Isolated(variances),
+                boundary_tol: base_tol,
+                active: Vec::new(),
+                deflated: self
+                    .auxiliary
+                    .iter()
+                    .copied()
+                    .filter(|&mu| mu > 0.0)
+                    .collect(),
+            }));
+        }
+
+        let s0 = pos_diag.sqrt();
+        for i in 1..n {
+            let sym = omega[i * width].midpoint(omega[i]);
+            let r_i = (sym / s0) / s_neg;
+            if !r_i.is_finite() {
+                return Err(CoreError::numerical_accuracy(
+                    "SCPC covariance normalization overflowed",
+                ));
+            }
+            self.coupling[i - 1] = r_i;
+        }
+
+        self.terms.clear();
+        for (&mu, eigenvector) in self.auxiliary.iter().zip(self.scratch.chunks_exact(q)) {
+            let proj: f64 = eigenvector
+                .iter()
+                .zip(&self.coupling)
+                .map(|(v, r)| v * r)
+                .sum();
+            if mu <= 0.0 {
+                if proj * proj > (1.0 + base_tol) * base_tol {
+                    return Err(psd_error());
+                }
+                continue;
+            }
+            // Retain strictly positive denominator modes, even below the PSD tolerance.
+            let weight = (proj / mu.sqrt()).powi(2);
+            if weight > 1.0 + base_tol {
+                return Err(psd_error());
+            }
+            self.terms.push((mu, weight));
+        }
+
+        let w_sum: f64 = self.terms.iter().map(|&(_, w)| w).sum();
+        if w_sum > 1.0 + base_tol {
+            return Err(psd_error());
+        }
+        let support = if exactly_symmetric && w_sum > 1.0 - 1e-12 {
+            exact_coordinate_support(omega, n, width)
+                .or_else(|| exact_diagonal_support(omega, n, width))
+        } else {
+            None
+        };
+        let mut s = (1.0 - w_sum).max(0.0);
+        if support.is_some() {
+            s = 0.0;
+        } else if w_sum > 1.0 - 1e-12 {
+            // Recompute the Schur complement without normalization by sqrt(pos_diag).
+            let mut b_quad = 0.0_f64;
+            for (&mu, eigenvector) in self.auxiliary.iter().zip(self.scratch.chunks_exact(q)) {
+                if mu <= 0.0 {
+                    continue;
+                }
+                let raw_proj: f64 = eigenvector
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| {
+                        let sym = omega[(k + 1) * width].midpoint(omega[k + 1]);
+                        v * (sym / s_neg)
+                    })
+                    .sum();
+                b_quad += (raw_proj / mu.sqrt()).powi(2);
+            }
+            if b_quad.is_finite() {
+                let diff = (pos_diag - b_quad) / pos_diag;
+                if diff >= -base_tol {
+                    s = diff.clamp(0.0, 1.0);
+                }
+            }
+        }
+        if w_sum > 0.0 && (w_sum > 1.0 || w_sum > 1.0 - s) {
+            let scale = (1.0 - s) / w_sum;
+            for (_, w) in &mut self.terms {
+                *w *= scale;
+            }
+        }
+
+        self.terms.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let boundary_tol = if self.terms.len() <= 1 {
+            if s == 0.0 {
+                base_tol
+            } else {
+                0.0
+            }
+        } else {
+            let largest = self.terms.last().unwrap().0;
+            // Schur residuals inherit the error of the coupled inverse modes.
+            // Weight them by their participation to keep an uncoupled small
+            // eigenvalue from overstating the uncertainty in the residual.
+            let coupled_condition: f64 = self.terms.iter().map(|&(mu, w)| w * largest / mu).sum();
+            if s <= base_tol * coupled_condition.max(1.0) {
+                base_tol * largest / self.terms[0].0
+            } else {
+                0.0
+            }
+        };
+        let mut deflated = Vec::new();
+        let mut active: Vec<(f64, f64)> = Vec::new();
+        for &(mu, w) in &self.terms {
+            if w <= 1e-30 {
+                deflated.push(mu);
+            } else if let Some(last) = active.last_mut() {
+                if mu - last.0 <= 32.0 * f64::EPSILON * mu {
+                    let w_tot = last.1 + w;
+                    let mu_merged = (last.1 * last.0 + w * mu) / w_tot;
+                    let mu_defl = (w * last.0 + last.1 * mu) / w_tot;
+                    last.0 = mu_merged;
+                    last.1 = w_tot;
+                    deflated.push(mu_defl);
+                } else {
+                    active.push((mu, w));
+                }
+            } else {
+                active.push((mu, w));
+            }
+        }
+        Ok(PreparedCovariance(RejectionLaw::Spectral {
+            log_variance_scale,
+            numerator: SpectralNumerator::Schur {
+                residual: s,
+                support,
+            },
+            boundary_tol,
+            active,
+            deflated,
+        }))
+    }
+}
+
+impl PreparedCovariance {
+    pub(crate) fn has_zero_denominator(&self) -> bool {
+        matches!(self.0, RejectionLaw::ZeroDenominator)
+    }
+
+    pub(crate) fn rejection_eigen_ratios(
+        &self,
         cv: f64,
         tail: TailKind,
         ratios: &mut Vec<f64>,
@@ -840,310 +1228,96 @@ impl EigenWorkspace {
                 "SCPC critical value must be finite",
             ));
         }
-        let n = self.n;
-        if n == 0 {
-            return Ok(RejectionOutcome::ExactProbability(0.0));
-        }
-        for i in 0..n {
-            for j in 0..n {
-                if !omega[i * width + j].is_finite() {
-                    return Err(CoreError::invalid_input(
-                        "SCPC covariance contains non-finite values",
-                    ));
-                }
-            }
-        }
-
-        let raw_pos_diag = omega[0];
-        let raw_neg_max_diag = (1..n).map(|i| omega[i * width + i]).fold(0.0_f64, f64::max);
-        let overall_max_diag = raw_pos_diag.max(raw_neg_max_diag);
-        let global_tol = 32.0 * (n as f64) * f64::EPSILON * overall_max_diag;
-        let base_tol = 32.0 * (n as f64) * f64::EPSILON;
-
-        for i in 0..n {
-            for j in 0..i {
-                if (omega[i * width + j] - omega[j * width + i]).abs() > global_tol {
-                    return Err(CoreError::numerical_accuracy(
-                        "SCPC covariance is not symmetric",
-                    ));
-                }
-            }
-        }
-        if overall_max_diag <= 0.0 {
-            for i in 0..n {
-                for j in 0..=i {
-                    if omega[i * width + j] != 0.0 {
-                        return Err(CoreError::numerical_accuracy(
-                            "SCPC covariance is not positive semidefinite",
-                        ));
-                    }
-                }
-            }
-            return Err(CoreError::degenerate(
-                "SCPC covariance has zero numerator and zero denominator variance",
-            ));
-        }
-
-        let pos_tol = base_tol * raw_pos_diag.abs().max(overall_max_diag * f64::EPSILON);
-        let neg_scale_tol = base_tol * raw_neg_max_diag.abs();
-        if raw_pos_diag < -pos_tol
-            || (1..n).any(|i| {
-                let d = omega[i * width + i];
-                d < 0.0 && d < -neg_scale_tol.max(base_tol * overall_max_diag * f64::EPSILON)
-            })
-        {
-            return Err(CoreError::numerical_accuracy(
-                "SCPC covariance is not positive semidefinite",
-            ));
-        }
-
-        let pos_diag = raw_pos_diag.max(0.0);
-        let neg_max_diag = raw_neg_max_diag.max(0.0);
-
-        if neg_max_diag == 0.0 {
-            for i in 1..n {
-                for j in 0..=i {
-                    let sym = omega[i * width + j].midpoint(omega[j * width + i]);
-                    if sym != 0.0 {
-                        return Err(CoreError::numerical_accuracy(
-                            "SCPC covariance is not positive semidefinite",
-                        ));
-                    }
-                }
-            }
-            if pos_diag > 0.0 {
-                return Ok(RejectionOutcome::ZeroDenomPosNum);
-            }
-            return Err(CoreError::degenerate(
-                "SCPC covariance has zero numerator and zero denominator variance",
-            ));
-        }
-
-        let q = n - 1;
-        if n == 2 {
-            let sym01 = omega[1].midpoint(omega[width]);
-            let neg_diag = omega[width + 1].max(0.0);
-            if cv < 0.0 {
-                check_bivariate_psd(pos_diag, sym01, neg_diag)?;
-                return Ok(RejectionOutcome::ExactProbability(1.0));
-            }
-            return Ok(RejectionOutcome::ExactProbability(bivariate_rejection(
-                pos_diag, sym01, neg_diag, cv, tail,
-            )?));
-        }
-
-        // Fast exact-atom checks when cv >= 0 and all entries are strictly valid.
-        if cv >= 0.0 {
-            if let Some(p) = self.singular_or_bivariate_probability(omega, width, cv, tail)? {
-                return Ok(RejectionOutcome::ExactProbability(p));
-            }
-        }
-
-        let s_neg = neg_max_diag.sqrt();
-        for i in 0..q {
-            for j in 0..=i {
-                let sym =
-                    omega[(i + 1) * width + (j + 1)].midpoint(omega[(j + 1) * width + (i + 1)]);
-                let val = (sym / s_neg) / s_neg;
-                if !val.is_finite() {
-                    return Err(CoreError::numerical_accuracy(
-                        "SCPC covariance normalization overflowed",
-                    ));
-                }
-                self.matrix[i * q + j] = val;
-                self.matrix[j * q + i] = val;
-            }
-        }
-        symmetric_eigen(
-            &mut self.matrix[..q * q],
-            &mut self.auxiliary[..q],
-            Some(&mut self.scratch[..q * q]),
-        )?;
-
-        // Check small-variance denominator block eigenvalues strictly on its own block scale
-        // so a huge numerator variance cannot mask a materially indefinite denominator block.
-        for &mu in &self.auxiliary[..q] {
-            if mu < -base_tol {
-                return Err(CoreError::numerical_accuracy(
-                    "SCPC covariance denominator block is not positive semidefinite",
-                ));
-            }
-        }
-
-        if pos_diag == 0.0 {
-            for j in 0..q {
-                let sym0 = omega[j + 1].midpoint(omega[(j + 1) * width]);
-                if sym0.abs() > base_tol * neg_max_diag {
-                    return Err(CoreError::numerical_accuracy(
-                        "SCPC covariance is not positive semidefinite",
-                    ));
-                }
-            }
-            return Ok(RejectionOutcome::ExactProbability(
-                if cv < 0.0 || (cv == 0.0 && tail == TailKind::Inclusive) {
+        let RejectionLaw::Spectral {
+            log_variance_scale,
+            numerator,
+            boundary_tol,
+            active,
+            deflated,
+        } = &self.0
+        else {
+            return Ok(match &self.0 {
+                RejectionLaw::ZeroDenominator => RejectionOutcome::ZeroDenomPosNum,
+                RejectionLaw::ZeroNumerator => RejectionOutcome::ExactProbability(f64::from(
+                    cv < 0.0 || (cv == 0.0 && tail == TailKind::Inclusive),
+                )),
+                RejectionLaw::Bivariate(law) => RejectionOutcome::ExactProbability(if cv <= 0.0 {
                     1.0
                 } else {
-                    0.0
-                },
-            ));
-        }
-
-        let s0 = pos_diag.sqrt();
-        for i in 0..q {
-            let sym = omega[(i + 1) * width].midpoint(omega[i + 1]);
-            let r_i = (sym / s0) / s_neg;
-            if !r_i.is_finite() {
-                return Err(CoreError::numerical_accuracy(
-                    "SCPC covariance normalization overflowed",
-                ));
-            }
-            self.coupling[i] = r_i;
-        }
-
-        self.terms.clear();
-        let f1 = 1.0 + base_tol;
-        for j in 0..q {
-            let mu = self.auxiliary[j];
-            let proj: f64 = (0..q)
-                .map(|k| self.scratch[j * q + k] * self.coupling[k])
-                .sum();
-            let proj_sq = proj * proj;
-            if mu <= base_tol {
-                let f2 = mu.max(0.0) + base_tol;
-                if f1.is_finite() && f2.is_finite() && proj_sq > f1 * f2 {
-                    return Err(CoreError::numerical_accuracy(
-                        "SCPC covariance is not positive semidefinite",
-                    ));
-                }
-                continue;
-            }
-            let w = proj_sq / mu;
-            if w > 1.0 + base_tol {
-                return Err(CoreError::numerical_accuracy(
-                    "SCPC covariance is not positive semidefinite",
-                ));
-            }
-            self.terms.push((mu, w));
-        }
-
-        let w_sum: f64 = self.terms.iter().map(|&(_, w)| w).sum();
-        if w_sum > 1.0 + base_tol {
-            return Err(CoreError::numerical_accuracy(
-                "SCPC covariance is not positive semidefinite",
-            ));
-        }
-        let mut s = (1.0 - w_sum).max(0.0);
-        if w_sum > 1.0 - 1e-12 && w_sum <= 1.0 + base_tol {
-            // Recompute Schur complement without sqrt(pos_diag) rounding when w_sum ~ 1.0
-            let mut b_quad = 0.0_f64;
-            for j in 0..q {
-                let mu = self.auxiliary[j];
-                if mu <= base_tol {
-                    continue;
-                }
-                let raw_proj: f64 = (0..q)
-                    .map(|k| {
-                        let sym = omega[(k + 1) * width].midpoint(omega[k + 1]);
-                        self.scratch[j * q + k] * (sym / s_neg)
-                    })
-                    .sum();
-                b_quad += (raw_proj * raw_proj) / mu;
-            }
-            if b_quad.is_finite() {
-                let diff = pos_diag - b_quad;
-                if diff > 0.0 {
-                    s = (diff / pos_diag).min(1.0);
-                } else if diff / pos_diag >= -base_tol {
-                    s = 0.0;
-                }
-            }
-        }
-        if w_sum > 0.0 && (w_sum > 1.0 || w_sum > 1.0 - s) {
-            let target = if w_sum > 1.0 { 1.0 } else { 1.0 - s };
-            let scale = target / w_sum;
-            for (_, w) in &mut self.terms {
-                *w *= scale;
-            }
-        }
-
+                    law.evaluate(cv, tail)?
+                }),
+                RejectionLaw::Spectral { .. } => unreachable!(),
+            });
+        };
         if cv <= 0.0 {
             return Ok(RejectionOutcome::ExactProbability(1.0));
         }
 
-        self.terms.sort_by(|a, b| a.0.total_cmp(&b.0));
-        self.deflated.clear();
-        self.active.clear();
-        for &(mu, w) in &self.terms {
-            if w <= 1e-30 {
-                self.deflated.push(mu);
-            } else if let Some(last) = self.active.last_mut() {
-                if mu - last.0 <= 32.0 * f64::EPSILON * mu {
-                    let w_tot = last.1 + w;
-                    let mu_merged = (last.1 * last.0 + w * mu) / w_tot;
-                    let mu_defl = (w * last.0 + last.1 * mu) / w_tot;
-                    last.0 = mu_merged;
-                    last.1 = w_tot;
-                    self.deflated.push(mu_defl);
-                } else {
-                    self.active.push((mu, w));
+        let two_ln_alpha = 2.0 * cv.ln() + log_variance_scale;
+        let (s, ln_lambda_pos) = match numerator {
+            SpectralNumerator::Isolated(pair) => {
+                // This common factor is independent of all other denominator modes.
+                // The signed coefficient must retain its low bits near cancellation.
+                let t = pair.scaled_cutoff(cv);
+                if pair.compare_at_boundary(t, 0.0)? != std::cmp::Ordering::Greater {
+                    return Ok(RejectionOutcome::ExactProbability(0.0));
                 }
-            } else {
-                self.active.push((mu, w));
+                (0.0, (pair.difference(t) / pair.numerator).ln())
             }
-        }
-
-        let two_ln_alpha = 2.0 * (cv.ln() + 0.5 * (neg_max_diag.ln() - pos_diag.ln()));
-        if s == 0.0 && self.active.len() == 1 && self.deflated.is_empty() {
-            // Rank-1 atom law: G_0^2 / sum G_l^2 == pos_diag / (neg_max_diag * mu_0) a.s.
-            let delta = two_ln_alpha + self.active[0].0.ln();
-            let atom_tol = 64.0 * f64::EPSILON * (n as f64);
-            if delta < -atom_tol {
-                return Ok(RejectionOutcome::ExactProbability(1.0));
+            SpectralNumerator::Schur { residual, support } => {
+                if let Some(pair) = support {
+                    if pair.compare_at_boundary(pair.scaled_cutoff(cv), 0.0)?
+                        != std::cmp::Ordering::Greater
+                    {
+                        // The certified linear predictor bounds |G_0| / ||G_D||.
+                        // Equality here is confined to a probability-zero set.
+                        return Ok(RejectionOutcome::ExactProbability(0.0));
+                    }
+                }
+                let Some(root) =
+                    solve_lambda_pos_ln(active, *residual, two_ln_alpha, *boundary_tol)?
+                else {
+                    if support.is_some() {
+                        return Ok(RejectionOutcome::ExactProbability(0.0));
+                    }
+                    return Err(CoreError::numerical_accuracy(
+                        "SCPC covariance has no resolvable positive quadratic-form mode",
+                    ));
+                };
+                (*residual, root)
             }
-            if delta > atom_tol {
-                return Ok(RejectionOutcome::ExactProbability(0.0));
-            }
-            return Ok(RejectionOutcome::ExactProbability(match tail {
-                TailKind::Inclusive => 1.0,
-                TailKind::Strict => 0.0,
-            }));
-        }
-        let Some(ln_lambda_pos) = solve_lambda_pos_ln(&self.active, s, two_ln_alpha)? else {
-            return Ok(RejectionOutcome::ExactProbability(0.0));
         };
 
-        if !self.active.is_empty() {
-            let m = self.active.len();
-            if s > 0.0 {
-                let eta0 = solve_eta_interval(&self.active, s, two_ln_alpha, 0.0, 0)?;
-                if eta0 > 0.0 {
-                    let log_r = two_ln_alpha + eta0.ln() - ln_lambda_pos;
-                    logs.push(log_r);
-                    ratios.push(log_r.exp());
-                }
-            }
-            for k in 1..m {
-                let a = self.active[k - 1].0;
-                let eta_k = solve_eta_interval(&self.active, s, two_ln_alpha, a, k)?;
-                if eta_k > 0.0 {
-                    let log_r = two_ln_alpha + eta_k.ln() - ln_lambda_pos;
-                    logs.push(log_r);
-                    ratios.push(log_r.exp());
-                }
-            }
-        }
-        for &eta in &self.deflated {
+        let mut add_ratio = |eta: f64| {
             if eta > 0.0 {
                 let log_r = two_ln_alpha + eta.ln() - ln_lambda_pos;
                 logs.push(log_r);
                 ratios.push(log_r.exp());
             }
+        };
+        if !active.is_empty() {
+            if s > 0.0 {
+                add_ratio(solve_eta_interval(active, s, two_ln_alpha, 0.0, 0)?);
+            }
+            for k in 1..active.len() {
+                add_ratio(solve_eta_interval(
+                    active,
+                    s,
+                    two_ln_alpha,
+                    active[k - 1].0,
+                    k,
+                )?);
+            }
+        }
+        for &eta in deflated {
+            add_ratio(eta);
         }
 
         if logs.is_empty() {
-            return Ok(RejectionOutcome::ExactProbability(1.0));
+            return Err(CoreError::numerical_accuracy(
+                "SCPC covariance has no resolvable negative quadratic-form mode",
+            ));
         }
-
         Ok(RejectionOutcome::Integrate)
     }
 }
@@ -1218,6 +1392,37 @@ pub(crate) fn symmetric_eigen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_small_numerator_mode_requires_a_resolved_cutoff() {
+        let small = 2.0_f64.powi(-28);
+        let (a, b) = (-20.0 * small.sqrt(), 15.0 * small.sqrt());
+        // G_0 = 5 U and the denominator rotates (5 Z, 5 sqrt(small) U).
+        let omega = [
+            25.0,
+            a,
+            b,
+            a,
+            9.0 + 16.0 * small,
+            12.0 - 12.0 * small,
+            b,
+            12.0 - 12.0 * small,
+            16.0 + 9.0 * small,
+        ];
+        let law = EigenWorkspace::new(3).prepare(&omega, 3).unwrap();
+        for cv in [small.sqrt().recip(), 1.01 / small.sqrt()] {
+            match law.rejection_eigen_ratios(
+                cv,
+                TailKind::Inclusive,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            ) {
+                Ok(RejectionOutcome::ExactProbability(p)) => assert_eq!(p, 0.0),
+                Err(e) => assert_eq!(e.kind(), crate::ErrorKind::NumericalAccuracy),
+                Ok(other) => panic!("cutoff {cv} produced {other:?} at or above the support"),
+            }
+        }
+    }
 
     #[test]
     fn multiply_respects_row_major_layout_and_transpose() {
@@ -1501,42 +1706,11 @@ mod tests {
 
         // Rank-1 subnormal matrix with a zero denominator diagonal alongside a subnormal one.
         let sub = 1e-312_f64;
-        let p = one_factor_probability(
-            &[sub, 0.0, sub, 0.0, 0.0, 0.0, sub, 0.0, sub],
-            3,
-            3,
-            0.5,
-            TailKind::Strict,
-        );
-        assert_eq!(p, Some(1.0));
-        let p_zero = one_factor_probability(
-            &[sub, 0.0, sub, 0.0, 0.0, 0.0, sub, 0.0, sub],
-            3,
-            3,
-            2.0,
-            TailKind::Strict,
-        );
-        assert_eq!(p_zero, Some(0.0));
-        // Exact boundary 1.0 on [sub, 0, sub; 0, 0, 0; sub, 0, sub]: thresh = 1.0.
-        assert_eq!(
-            one_factor_probability(
-                &[sub, 0.0, sub, 0.0, 0.0, 0.0, sub, 0.0, sub],
-                3,
-                3,
-                1.0,
-                TailKind::Strict,
-            ),
-            Some(0.0)
-        );
-        assert_eq!(
-            one_factor_probability(
-                &[sub, 0.0, sub, 0.0, 0.0, 0.0, sub, 0.0, sub],
-                3,
-                3,
-                1.0,
-                TailKind::Inclusive,
-            ),
-            Some(1.0)
-        );
+        let omega = [sub, 0.0, sub, 0.0, 0.0, 0.0, sub, 0.0, sub];
+        let law = one_factor_law(&omega, 3, 3).unwrap();
+        assert_eq!(law.evaluate(0.5, TailKind::Strict).unwrap(), 1.0);
+        assert_eq!(law.evaluate(2.0, TailKind::Strict).unwrap(), 0.0);
+        assert_eq!(law.evaluate(1.0, TailKind::Strict).unwrap(), 0.0);
+        assert_eq!(law.evaluate(1.0, TailKind::Inclusive).unwrap(), 1.0);
     }
 }

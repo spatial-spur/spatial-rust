@@ -1,11 +1,9 @@
 //! Shared 0.6.0 single-solve log-rate covariance mesh for SCPC and SPUR I(0).
 
-use crate::calibration::{avg_correlation_geometry, calibrate_geometry, DecayCalibration};
+use crate::calibration::{avg_correlation_grid_geometry, calibrate_geometry};
 use crate::contract::{CalibrationStatus, DecayMeshSummary};
 use crate::distance::UnitDiameterGeometry;
-use crate::threads::use_parallel;
 use crate::CoreError;
-use rayon::prelude::*;
 
 pub const MESH_MAX_RATIO: f64 = 1.10;
 pub const MESH_END_MULTIPLIER: f64 = 36.0;
@@ -14,7 +12,6 @@ pub const MESH_MAX_STEPS: usize = 512;
 #[derive(Clone, Debug)]
 pub struct DecayMesh {
     pub summary: DecayMeshSummary,
-    pub calibration: Option<DecayCalibration>,
     /// Finite normalized decay rates in increasing order `[c0, ..., c_end]` (empty only for exact-limit-only).
     pub rates_norm: Vec<f64>,
     /// Corresponding physical rates `rates_norm / diameter` (`1/m` for geographic, `1/input_units` for Euclidean).
@@ -105,17 +102,7 @@ impl DecayMesh {
             .collect::<Result<Vec<_>, _>>()?;
 
         let achieved_avc = if compute_achieved_avc {
-            let mut vals: Vec<f64> = if use_parallel() && rates_norm.len() >= 4 {
-                rates_norm
-                    .par_iter()
-                    .map(|&c| avg_correlation_geometry(geom, c))
-                    .collect()
-            } else {
-                rates_norm
-                    .iter()
-                    .map(|&c| avg_correlation_geometry(geom, c))
-                    .collect()
-            };
+            let mut vals = avg_correlation_grid_geometry(geom, &rates_norm)?;
             vals.push(geom.colocation_fraction);
             vals
         } else {
@@ -124,6 +111,7 @@ impl DecayMesh {
 
         let summary = DecayMeshSummary {
             calibration_status: CalibrationStatus::FiniteGrid,
+            calibration: Some(cal.diagnostics),
             target_correlation: target_rho,
             colocation_fraction: geom.colocation_fraction,
             d_min_norm: geom.d_min_norm,
@@ -140,7 +128,6 @@ impl DecayMesh {
 
         Ok(Self {
             summary,
-            calibration: Some(cal),
             rates_norm,
             rates_phys,
             achieved_avc,
@@ -151,6 +138,7 @@ impl DecayMesh {
     pub(crate) fn exact_limit_only(geom: &UnitDiameterGeometry<'_>, target_rho: f64) -> Self {
         let summary = DecayMeshSummary {
             calibration_status: CalibrationStatus::ExactLimitOnly,
+            calibration: None,
             target_correlation: target_rho,
             colocation_fraction: geom.colocation_fraction,
             d_min_norm: geom.d_min_norm,
@@ -166,7 +154,6 @@ impl DecayMesh {
         };
         Self {
             summary,
-            calibration: None,
             rates_norm: Vec::new(),
             rates_phys: Vec::new(),
             achieved_avc: vec![geom.colocation_fraction],
@@ -210,5 +197,34 @@ mod tests {
             assert!(w[1] / w[0] <= 1.1000001);
         }
         assert_eq!(mesh.achieved_avc.len(), mesh.total_points());
+    }
+
+    #[test]
+    fn mesh_uncached_geographic_correlations_match_pairwise_values() {
+        let n = 150;
+        let coords: Vec<_> = (0..n).flat_map(|i| [0.0, (i / 2) as f64]).collect();
+        let geom =
+            UnitDiameterGeometry::new(&coords, n, 2, Metric::GreatCircleLatLon, false).unwrap();
+        let build = |nthreads| {
+            crate::threads::run_with_threads(Some(nthreads), || DecayMesh::build(&geom, 0.03, true))
+                .unwrap()
+                .unwrap()
+        };
+        let serial = build(1);
+        assert_eq!(serial.achieved_avc, build(4).achieved_avc);
+
+        let n_pairs = n * (n - 1) / 2;
+        for (&rate, &actual) in serial.rates_norm.iter().zip(&serial.achieved_avc) {
+            let expected = (1..n)
+                .flat_map(|i| (0..i).map(move |j| (i / 2 - j / 2) as f64 / 74.0))
+                .map(|d| (-rate * d).exp())
+                .sum::<f64>()
+                / n_pairs as f64;
+            assert!((actual - expected).abs() < 1e-13);
+        }
+        assert_eq!(
+            serial.achieved_avc[serial.rates_norm.len()],
+            75.0 / n_pairs as f64
+        );
     }
 }

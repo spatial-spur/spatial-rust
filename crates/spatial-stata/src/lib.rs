@@ -526,12 +526,30 @@ mod tests {
             fixture_model(n, n, true, 0, 0, &b, &bread, &scores, &x_raw, &[], None).unwrap();
         let fit = |prep, coords: &[f64], metric, cvs, nthreads| {
             run_fitted_scpc(
-                prep, coords, 2, metric,
-                ScpcOptions { inference: ScpcInference::ConditionalOls, geometry: ScpcGeometry::Exact, avc: 0.03, cvs, cv_tolerance: 0.001, nthreads },
-                false, None,
-            ).unwrap()
+                prep,
+                coords,
+                2,
+                metric,
+                ScpcOptions {
+                    inference: ScpcInference::ConditionalOls,
+                    geometry: ScpcGeometry::Exact,
+                    avc: 0.03,
+                    cvs,
+                    cv_tolerance: 0.001,
+                    nthreads,
+                },
+                false,
+                None,
+            )
+            .unwrap()
         };
-        let out_euclid = fit(model.prepare_request(p), &coords_lon_lat, Metric::Euclidean, true, Some(2));
+        let out_euclid = fit(
+            model.prepare_request(p),
+            &coords_lon_lat,
+            Metric::Euclidean,
+            true,
+            Some(2),
+        );
         assert_eq!(out_euclid.q, 19);
         let dist_euclid =
             spatial_core::distance::distance_matrix(&coords_lon_lat, n, 2, Metric::Euclidean)
@@ -556,7 +574,13 @@ mod tests {
         for pair in coords_lon_lat.chunks_exact(2) {
             coords_lat_lon.extend_from_slice(&[pair[1], pair[0]]);
         }
-        let out_geo = fit(model.prepare_request(p), &coords_lat_lon, Metric::GreatCircleLatLon, true, Some(2));
+        let out_geo = fit(
+            model.prepare_request(p),
+            &coords_lat_lon,
+            Metric::GreatCircleLatLon,
+            true,
+            Some(2),
+        );
         assert_eq!(out_geo.q, 18);
         let dist_geo = spatial_core::distance::distance_matrix(
             &coords_lat_lon,
@@ -625,7 +649,13 @@ mod tests {
             None,
         )
         .unwrap();
-        let out_20 = fit(model_20.prepare_request(p), &coords_lon_lat[..n_tie * 2], Metric::Euclidean, false, Some(1));
+        let out_20 = fit(
+            model_20.prepare_request(p),
+            &coords_lon_lat[..n_tie * 2],
+            Metric::Euclidean,
+            false,
+            Some(1),
+        );
         let d20 = spatial_core::distance::distance_matrix(
             &coords_lon_lat[..n_tie * 2],
             n_tie,
@@ -975,10 +1005,22 @@ mod tests {
         };
         let run = |threads| {
             run_fitted_scpc(
-                loaded.prepare_request(p), &loaded.coords, 2, loaded.metric,
-                ScpcOptions { inference: ScpcInference::ConditionalOls, geometry: ScpcGeometry::nystrom(5), avc: 0.1, cvs: true, cv_tolerance: 0.001, nthreads: Some(threads) },
-                false, None,
-            ).unwrap()
+                loaded.prepare_request(p),
+                &loaded.coords,
+                2,
+                loaded.metric,
+                ScpcOptions {
+                    inference: ScpcInference::ConditionalOls,
+                    geometry: ScpcGeometry::nystrom(5),
+                    avc: 0.1,
+                    cvs: true,
+                    cv_tolerance: 0.001,
+                    nthreads: Some(threads),
+                },
+                false,
+                None,
+            )
+            .unwrap()
         };
         let out_1 = run(1);
         let out_2 = run(2);

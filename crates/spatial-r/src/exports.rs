@@ -237,6 +237,17 @@ unsafe fn build_r_draw_provenance(prov: &DrawProvenance) -> Result<SEXP, String>
 unsafe fn build_r_mesh_summary(s: &DecayMeshSummary) -> Result<SEXP, String> {
     let mut b = RListBuilder::new();
     b.str("calibration_status", s.calibration_status.as_str())?;
+    if let Some(cal) = s.calibration {
+        let mut diagnostics = RListBuilder::new();
+        diagnostics.real("achieved_avc", cal.achieved_avc);
+        diagnostics.real("residual", cal.residual);
+        diagnostics.real_vec("bracket_norm", &cal.bracket_norm)?;
+        diagnostics.usize("iterations", cal.iterations)?;
+        diagnostics.str("criterion", cal.criterion.as_str())?;
+        b.push("calibration", diagnostics.finish()?);
+    } else {
+        b.items.push(("calibration", r_nil()));
+    }
     b.real("target_correlation", s.target_correlation);
     b.real("colocation_fraction", s.colocation_fraction);
     b.real("d_min_norm", s.d_min_norm);
@@ -451,7 +462,7 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput, normdist: bool) -> Resul
     let n_components = comp_bounds.len();
     let bounds: Vec<f64> = comp_bounds.into_iter().flatten().collect();
     let (hl_grid, pv_mat) = out.initial_grid(normdist);
-    let (exact_inf, advisories) = out.resolved_inf(normdist);
+    let (exact_zero, exact_inf, advisories) = out.resolved_endpoints(normdist);
     b.real("hl_ci_lower", ci_lower);
     b.real("hl_ci_upper", ci_upper);
     b.real("max_dist", out.max_dist);
@@ -473,7 +484,7 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput, normdist: bool) -> Resul
         "draw_provenance",
         build_r_draw_provenance(&out.draw_provenance)?,
     );
-    b.push("exact_zero", build_r_endpoint_state(&out.exact_zero)?);
+    b.push("exact_zero", build_r_endpoint_state(&exact_zero)?);
     b.push("exact_inf", build_r_endpoint_state(&exact_inf)?);
     b.bool("exact_inf_accepted", exact_inf.accepted);
     b.bool("upper_bound_is_inf", exact_inf.bound_is_extreme);
@@ -804,6 +815,18 @@ unsafe fn run_spur_test_r_impl(
         }?;
         Ok(build_r_spur_i1_list(out)?)
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wrap__rust_canonical_lonlat(coords: SEXP) -> SEXP {
+    wrap_call(|| {
+        let coords = as_f64_matrix(coords, "coords")?;
+        let (n, d) = (coords.nrows, coords.ncols);
+        let rows = col_major_to_row_major(coords.data, n, d)?;
+        let canonical =
+            spatial_core::distance::canonical_coordinates(&rows, n, d, Metric::GreatCircleLonLat)?;
+        Ok(make_real_matrix_col_major_from_row_major(&canonical, n, d)?)
+    })
 }
 
 #[no_mangle]

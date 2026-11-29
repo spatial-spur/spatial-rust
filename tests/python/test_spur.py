@@ -1,4 +1,5 @@
 import warnings
+from itertools import product
 
 import numpy as np
 import pandas as pd
@@ -90,6 +91,21 @@ def test_pipeline_and_residual_diagnostics_preserve_formula_terms():
     ]
     assert result.levels.observations.equals(data.index.delete(14))
     assert "h_squared(x)" in result.transformed_data
+    transform_options = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    separate = spurtransform(formula, data, **transform_options)
+    columns = result.transformed_data.columns[len(data.columns) :]
+    assert separate.columns[len(data.columns) :].equals(columns)
+    np.testing.assert_allclose(
+        separate.loc[result.observations, columns], result.transformed_data[columns]
+    )
+    no_intercept = spurtransform("y ~ 0 + C(group) + x", data, **transform_options)
+    assert no_intercept.columns[len(data.columns) :].tolist() == [
+        "h_y",
+        "h_C(group)[a]",
+        "h_C(group)[b]",
+        "h_C(group)[c]",
+        "h_x",
+    ]
     direct = spurtest_i1resid(formula, data, **options)
     assert direct.pvalue == result.tests["i1resid"].pvalue
     np.testing.assert_allclose(direct.lr, result.tests["i1resid"].lr)
@@ -102,6 +118,76 @@ def test_pipeline_and_residual_diagnostics_preserve_formula_terms():
     assert spurtest_i0resid("y ~ 0 + C(group) + x", data, **options).n_obs == len(clean_row_check)
     with pytest.raises(ValueError, match="separable nonzero constant"):
         spur("y ~ 0 + C(group) + x", data, **options)
+
+
+def test_spurtransform_fits_stateful_terms_on_the_spatial_sample():
+    rng = np.random.default_rng(654)
+    data = pd.DataFrame(rng.normal(size=(40, 3)), columns=["s", "y", "x"])
+    data.index = pd.Index([f"row-{i}" for i in range(len(data))], name="id")
+    data["group"] = np.tile(["a", "b"], 20)
+    excluded = data.index[5]
+    data.loc[excluded, ["s", "group", "x"]] = [np.nan, None, 1000.0]
+    formula = "y ~ standardize(x)"
+    columns = ["h_y", "h_standardize(x)"]
+
+    options = {"coords_euclidean": ["s"], "nthreads": 1}
+    fit = spur(formula, data, q=4, nrep=99, nrep_tune=31, uncond=True, **options)
+    separate = spurtransform(formula, data, **options)
+    assert separate.index.equals(data.index)
+    assert separate.loc[excluded, columns].isna().all()
+    np.testing.assert_allclose(
+        separate.loc[fit.observations, columns], fit.transformed_data[columns]
+    )
+
+    cluster_options = {"transformation": "cluster", "clustvar": "group", "nthreads": 1}
+    cluster = spurtransform(formula, data, **cluster_options)
+    clean = data.drop(index=excluded).copy()
+    clean["scaled"] = (clean.x - clean.x.mean()) / clean.x.std(ddof=0)
+    expected = spurtransform(["y", "scaled"], clean, **cluster_options)
+    assert cluster.loc[excluded, columns].isna().all()
+    np.testing.assert_allclose(cluster.loc[clean.index, columns], expected[["h_y", "h_scaled"]])
+
+
+def test_spurtransform_evaluates_formulas_with_original_row_labels():
+    rng = np.random.default_rng(716)
+    data = pd.DataFrame(
+        rng.normal(size=(40, 3)), columns=["s", "y", "x"], index=pd.Index(101 + 2 * np.arange(40))
+    )
+    data.loc[105, "s"] = np.nan
+    data.loc[113, "x"] = np.nan
+
+    def by_label(values):
+        return values * (values.index % 3 + 1)
+
+    formula = "y ~ by_label(x)"
+    options = {"coords_euclidean": ["s"], "nthreads": 1}
+    fit = spur(formula, data, q=12, nrep=99, nrep_tune=31, uncond=True, **options)
+    separate = spurtransform(formula, data, **options)
+    columns = ["h_y", "h_by_label(x)"]
+    assert separate.index.equals(data.index)
+    assert separate.loc[[105, 113], columns].isna().all().all()
+    np.testing.assert_allclose(
+        separate.loc[fit.observations, columns], fit.transformed_data[columns]
+    )
+
+
+def test_spurtransform_restores_formula_rows_with_duplicate_labels():
+    data = pd.DataFrame(
+        {
+            "group": [0, 0, 0, 0, np.nan, 0],
+            "y": [2, 3, 6, 8, 10, 12],
+            "x": [np.nan, 3, 5, np.nan, 7, 12],
+        },
+        index=pd.Index([101, 101, 104, 104, 110, 114], name="id"),
+    )
+
+    def by_label(values):
+        return values * (values.index % 3 + 1)
+
+    out = spurtransform("y ~ by_label(x)", data, transformation="cluster", clustvar="group")
+    assert out.index.equals(data.index)
+    np.testing.assert_allclose(out["h_y"], [np.nan, -4, -1, np.nan, np.nan, 5])
+    np.testing.assert_allclose(out["h_by_label(x)"], [np.nan, -3, 3, np.nan, np.nan, 0], atol=1e-12)
 
 
 def test_half_life_saved_units_and_components():
@@ -126,19 +212,24 @@ def test_i1_gaussian_calibration_against_independent_angular_ratio():
 
     rng = np.random.default_rng(713)
     d = pd.DataFrame(rng.normal(size=(36, 3)), columns=["a", "b", "y"])
-    normals = rng.standard_normal((8, 253))
+    # Dense and native eigensolvers may choose opposite eigenvector signs.
+    # Complete sign orbits give both providers the same finite-draw ranks.
+    signs = np.array(list(product((-1.0, 1.0), repeat=4)))
+    inference, tuning = [
+        (draws * signs).reshape(-1, 4).T for draws in rng.standard_normal((2, 16, 1, 4))
+    ]
     result = spurtest_i1(
         "y",
         d,
         coords_euclidean=["a", "b"],
         q=4,
         nthreads=1,
-        draws=normals[:4],
-        tuning_draws=normals[4:],
+        draws=inference,
+        tuning_draws=tuning,
     )
     dmat = distances(d[["a", "b"]].to_numpy())
     rate = np.inf if result.alternative_is_exact_limit else result.c_a_norm
-    lr, pvalue, cutoffs = i1_calibration(d.y.to_numpy(), dmat, 4, rate, normals[:4])
+    lr, pvalue, cutoffs = i1_calibration(d.y.to_numpy(), dmat, 4, rate, inference)
     assert result.pvalue == pvalue
     np.testing.assert_allclose(result.lr, lr, rtol=1e-11)
     np.testing.assert_allclose(result.cvalue, cutoffs, rtol=1e-11)
@@ -149,20 +240,37 @@ def test_nn_tolerance_preserves_ties_and_distinguishes_resolved_neighbors():
     base_1d = pd.DataFrame({"s": [0.0, 1.0, 17.0 / 8.0], "y": [0.0, 1.0, 4.0]})
     shifted_1d = base_1d.assign(s=base_1d["s"] + 1e15)
     opts_1d = {"coords_euclidean": ["s"], "transformation": "nn", "nthreads": 1}
-    assert np.allclose(spurtransform("y", base_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12)
-    assert np.allclose(spurtransform("y", shifted_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12)
+    assert np.allclose(
+        spurtransform("y", base_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12
+    )
+    assert np.allclose(
+        spurtransform("y", shifted_1d, **opts_1d)["h_y"].to_numpy(), [-1.0, 1.0, 3.0], atol=1e-12
+    )
 
     # V09(b): 0.1-degree and 0.01-degree longitude grids preserve two-sided ties under 1e-11 rule.
     for step in (0.1, 0.01):
         geo = pd.DataFrame(
-            {"lon": -120.0 + step * np.arange(4), "lat": np.zeros(4), "y": np.arange(4, dtype=float)}
+            {
+                "lon": -120.0 + step * np.arange(4),
+                "lat": np.zeros(4),
+                "y": np.arange(4, dtype=float),
+            }
         )
         tr = spurtransform("y", geo, lon="lon", lat="lat", transformation="nn", nthreads=1)
         assert tr["h_y"].iloc[1] == 0.0
     near_geo = pd.DataFrame(
-        {"lon": [-120.0, -120.0 - 0.1, -120.0 + 0.100001], "lat": np.zeros(3), "y": [10.0, 2.0, 99.0]}
+        {
+            "lon": [-120.0, -120.0 - 0.1, -120.0 + 0.100001],
+            "lat": np.zeros(3),
+            "y": [10.0, 2.0, 99.0],
+        }
     )
-    assert spurtransform("y", near_geo, lon="lon", lat="lat", transformation="nn", nthreads=1)["h_y"].iloc[0] == 8.0
+    assert (
+        spurtransform("y", near_geo, lon="lon", lat="lat", transformation="nn", nthreads=1)[
+            "h_y"
+        ].iloc[0]
+        == 8.0
+    )
 
 
 def test_spur_booleans_nullable_formulas_self_col_and_summaries():
@@ -200,14 +308,16 @@ def test_spur_booleans_nullable_formulas_self_col_and_summaries():
     assert any("unattainable" in str(w.message) for w in caught)
     assert any("few spatial contrasts" in str(w.message) for w in caught)
     assert t_res.cvalue_mat.shape == (len(t_res.null_grid), 3)
-    assert len(t_res.null_grid) == len(t_res.mesh_rates_norm) + 1 == len(t_res.mesh_is_exact_limit) <= 514
+    assert (
+        len(t_res.null_grid)
+        == len(t_res.mesh_rates_norm) + 1
+        == len(t_res.mesh_is_exact_limit)
+        <= 514
+    )
     assert not any(t_res.mesh_is_exact_limit[:-1])
     assert t_res.mesh_is_exact_limit[-1]
     assert "P-value:" in t_res.summary() and repr(t_res).startswith("TestResult(")
-    assert (
-        "half-life" in hl_res.summary()
-        and repr(hl_res).startswith("HalfLifeResult(")
-    )
+    assert "half-life" in hl_res.summary() and repr(hl_res).startswith("HalfLifeResult(")
     assert "SPUR diagnostic p-values" in s_res.summary()
     assert s_res.transformed.table.index.tolist() == ["x"]
     assert s_res.whitening_rank > 0 and s_res.n_excluded == 2
@@ -270,9 +380,7 @@ def test_spur_explicit_draws_are_scale_invariant():
     ):
         base = fn(target, d, draws=draws, tuning_draws=tuning, **opts)
         for factor in (1e170, 1e-170):
-            scaled = fn(
-                target, d, draws=draws * factor, tuning_draws=tuning * factor, **opts
-            )
+            scaled = fn(target, d, draws=draws * factor, tuning_draws=tuning * factor, **opts)
             assert scaled.pvalue == base.pvalue
             assert np.all(np.isfinite(scaled.cvalue))
             np.testing.assert_allclose(scaled.cvalue, base.cvalue, rtol=1e-12, atol=1e-12)

@@ -246,6 +246,8 @@ fn normalize_cluster_ids(raw: &[f64]) -> Result<Vec<usize>, String> {
     Ok(ids)
 }
 
+const I0_MESH_COLS: usize = 9;
+
 struct SpurTestSummary {
     lr: f64,
     pvalue: f64,
@@ -286,37 +288,33 @@ fn diagnostic_info(
 fn summarize_i0(out: spatial_core::SpurI0Output, need_tables: bool) -> SpurTestSummary {
     let worst = out
         .mesh_exceedances
-        .is_some()
-        .then(|| out.worst_mesh_index.first().copied().map(|i| i + 1))
-        .flatten();
-    let mesh_rows = if need_tables {
-        out.mesh_exceedances.as_ref().map_or_else(Vec::new, |exc| {
-            let fin = out.mesh_rates_norm.len();
-            exc.iter()
-                .enumerate()
-                .take(out.rho_grid.len())
-                .flat_map(|(ir, &count)| {
-                    let exact = out.mesh_is_exact_limit.get(ir).copied().unwrap_or(false);
-                    let inf = exact || ir >= fin;
-                    [
-                        if inf {
-                            f64::INFINITY
-                        } else {
-                            out.mesh_rates_norm[ir]
-                        },
-                        if inf {
-                            f64::INFINITY
-                        } else {
-                            out.mesh_rates_phys[ir]
-                        },
-                        out.rho_grid[ir],
-                        count as f64,
-                        out.pvalue_mat[ir],
-                        f64::from(exact),
-                    ]
-                })
-                .collect()
-        })
+        .as_ref()
+        .and_then(|_| out.worst_mesh_index.first().map(|i| i + 1));
+    let mesh_rows = if let (true, Some(counts)) = (need_tables, &out.mesh_exceedances) {
+        counts
+            .iter()
+            .zip(&out.rho_grid)
+            .enumerate()
+            .flat_map(|(ir, (&count, &avc))| {
+                [
+                    out.mesh_rates_norm
+                        .get(ir)
+                        .copied()
+                        .unwrap_or(f64::INFINITY),
+                    out.mesh_rates_phys
+                        .get(ir)
+                        .copied()
+                        .unwrap_or(f64::INFINITY),
+                    avc,
+                    count as f64,
+                    out.pvalue_mat[ir],
+                    f64::from(out.mesh_is_exact_limit[ir]),
+                    out.cvalue_mat[ir * 3],
+                    out.cvalue_mat[ir * 3 + 1],
+                    out.cvalue_mat[ir * 3 + 2],
+                ]
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -522,7 +520,12 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
     save_finite_scalar(args[12], summary.lr)?;
     save_finite_scalar(args[13], summary.pvalue)?;
     save_finite_scalar(args[14], summary.ha_param)?;
-    write_f64_bin_file(args[16], summary.mesh_rows.len() / 6, 6, &summary.mesh_rows)?;
+    write_f64_bin_file(
+        args[16],
+        summary.mesh_rows.len() / I0_MESH_COLS,
+        I0_MESH_COLS,
+        &summary.mesh_rows,
+    )?;
     write_f64_bin_file(args[17], summary.tune_rows.len() / 2, 2, &summary.tune_rows)?;
     save_macro("_native_cal_status", summary.cal_status)?;
     save_macro("_native_tune_status", summary.tune_status)
@@ -639,7 +642,7 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
     let (ci_lower, ci_upper) = bounds
         .first()
         .map_or((f64::NAN, f64::NAN), |c| (c[0], bounds.last().unwrap()[1]));
-    let (exact_inf, advisories) = out.resolved_inf(normdist);
+    let (exact_zero, exact_inf, advisories) = out.resolved_endpoints(normdist);
     write_matrix_with_infinity(
         args[11],
         1,
@@ -659,9 +662,9 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
         1,
         9,
         &[
-            f64::from(out.exact_zero.evaluated),
-            f64::from(out.exact_zero.accepted),
-            f64::from(out.exact_zero.bound_is_extreme),
+            f64::from(exact_zero.evaluated),
+            f64::from(exact_zero.accepted),
+            f64::from(exact_zero.bound_is_extreme),
             f64::from(exact_inf.evaluated),
             f64::from(exact_inf.accepted),
             f64::from(exact_inf.bound_is_extreme),
@@ -780,12 +783,7 @@ pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
 
 pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
     const CTX: &str = "spur_transform";
-    if args.len() != 7 {
-        return Err(format!(
-            "{CTX} expects 7 arguments after subcommand, got {}",
-            args.len()
-        ));
-    }
+    let args = check_args(args, 9, CTX)?;
 
     let d = parse_usize(args[0], "d")?;
     let kind_str = args[1];
@@ -881,8 +879,8 @@ pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
     })
     .map_err(format_core_error)?;
 
-    save_scalar_or_missing("_native_tr_rank", out.whitening_rank.map(|r| r as f64))?;
-    save_scalar("_native_tr_iso_cnt", out.isolated_rows.len() as f64)?;
+    save_scalar_or_missing(args[7], out.whitening_rank.map(|r| r as f64))?;
+    save_scalar(args[8], out.isolated_rows.len() as f64)?;
     save_macro(
         "_native_dist_units",
         if latlong {
@@ -903,7 +901,7 @@ pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
 
 pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
     const CTX: &str = "spur_pipeline";
-    let args = check_args(args, 14, CTX)?;
+    let args = check_args(args, 15, CTX)?;
     let d = parse_usize(args[0], "d")?;
     let k_x_raw = parse_usize(args[1], "k_x_raw")?;
     let include_intercept = parse_bool_flag(args[2], "include_intercept")?;
@@ -928,6 +926,7 @@ pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
             (args[11], "diag_mat_name"),
             (args[12], "cvs_mat_name"),
             (args[13], "info_mat_name"),
+            (args[14], "whitening_rank_name"),
         ],
         CTX,
     )?;
@@ -1005,7 +1004,7 @@ pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
     write_matrix_with_infinity(args[13], 4, 8, &info)?;
     write_matrix_with_infinity(args[11], 4, 3, &diag)?;
     write_matrix_with_infinity(args[12], 4, 3, &cvs)?;
-    save_scalar("_native_pipe_rank", out.whitening_rank as f64)?;
+    save_scalar(args[14], out.whitening_rank as f64)?;
     write_var_matrix(
         &obs,
         1 + d + n_vars_tr,

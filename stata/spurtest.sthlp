@@ -71,6 +71,7 @@ Levels diagnostics ({cmd:i0}, {cmd:i1}) take a single numeric variable; residual
 {synopt:{cmd:r(all_directions)}}1 if all positive directions were retained, 0 otherwise{p_end}
 {synopt:{cmd:r(best_tuning_power)}, {cmd:r(reference_tuning_power)}}estimated power at selected alternative and reference limit{p_end}
 {synopt:{cmd:r(exceedance_count)}, {cmd:r(reject_01)}, {cmd:r(reject_05)}, {cmd:r(reject_10)}}exact exceedance count and rational level rejection flags{p_end}
+{synopt:{cmd:r(worst_mesh_index)}}row of {cmd:r(mesh)} with the maximum exceedance count, when available{p_end}
 {synopt:{cmd:r(n_obs)}, {cmd:r(n_sites)}}number of observations and sites{p_end}
 {synopt:{cmd:r(q)}, {cmd:r(nrep)}, {cmd:r(tuning_draws)}}test order and simulation draw counts{p_end}
 {synopt:{cmd:r(seed)}}seed used when {opt drawfile()} is not specified{p_end}
@@ -85,6 +86,7 @@ Levels diagnostics ({cmd:i0}, {cmd:i1}) take a single numeric variable; residual
 
 {p2col 5 24 28 2: Matrices}{p_end}
 {synopt:{cmd:r(cv)}}3x1 matrix of critical values at the 1%, 5%, and 10% levels{p_end}
+{synopt:{cmd:r(mesh)}}I(0) calibration rows. Columns are {cmd:c_norm}, {cmd:c_phys}, {cmd:achieved_avc}, {cmd:exceedance_count}, {cmd:p}, {cmd:exact_limit}, {cmd:cv01}, {cmd:cv05}, and {cmd:cv10}. Stata missing values represent infinite rates or cutoffs and unavailable counts.{p_end}
 {p2colreset}{...}
 
 

@@ -31,19 +31,32 @@ pub enum CalibrationCriterion {
     BracketWidth,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct DecayCalibration {
-    pub c_norm: f64,
-    pub c_phys: f64,
-    pub target_avc: f64,
+impl CalibrationCriterion {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClosedFormEquidistant => "closed_form_equidistant",
+            Self::ResidualTolerance => "residual_tolerance",
+            Self::BracketWidth => "bracket_width",
+        }
+    }
+}
+
+/// Diagnostics for the solve at the lower endpoint of a finite decay mesh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecayCalibrationDiagnostics {
     pub achieved_avc: f64,
     pub residual: f64,
-    pub bracket: [f64; 2],
-    pub colocation_fraction: f64,
-    pub d_min_norm: f64,
-    pub diameter: f64,
+    /// Final numerical bracket in normalized decay-rate units.
+    pub bracket_norm: [f64; 2],
     pub iterations: usize,
     pub criterion: CalibrationCriterion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DecayCalibration {
+    pub c_norm: f64,
+    pub c_phys: f64,
+    pub diagnostics: DecayCalibrationDiagnostics,
 }
 
 /// Evaluate average pairwise correlation `mean(exp(-c * dist))`.
@@ -422,7 +435,7 @@ pub fn solve_c0_from_avc(distances: &[f64], target_avc: f64) -> Result<f64, Core
     Ok(c)
 }
 
-/// Calibrate unit-diameter decay rate on `UnitDiameterGeometry`, returning full 0.6.0 metadata.
+/// Calibrate the decay rate on `UnitDiameterGeometry`, returning both rates and solver diagnostics.
 pub(crate) fn calibrate_geometry(
     geom: &UnitDiameterGeometry<'_>,
     target_avc: f64,
@@ -495,19 +508,16 @@ pub(crate) fn calibrate_geometry(
             "physical decay rate overflowed after dividing by sample diameter",
         ));
     }
-    let achieved_avc = target_avc + residual;
     Ok(DecayCalibration {
         c_norm,
         c_phys,
-        target_avc,
-        achieved_avc,
-        residual,
-        bracket,
-        colocation_fraction: floor,
-        d_min_norm: geom.d_min_norm,
-        diameter: geom.diameter,
-        iterations,
-        criterion,
+        diagnostics: DecayCalibrationDiagnostics {
+            achieved_avc: target_avc + residual,
+            residual,
+            bracket_norm: bracket,
+            iterations,
+            criterion,
+        },
     })
 }
 
@@ -536,6 +546,79 @@ pub(crate) fn avg_correlation_geometry(geom: &UnitDiameterGeometry<'_>, c_norm: 
     };
     let mass: f64 = row_sums.into_iter().sum();
     mass / total_pairs
+}
+
+pub(crate) fn avg_correlation_grid_geometry(
+    geom: &UnitDiameterGeometry<'_>,
+    rates: &[f64],
+) -> Result<Vec<f64>, CoreError> {
+    if rates.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(cache) = geom.pair_cache() {
+        let average = |&rate| avg_correlation(rate, cache);
+        return Ok(if use_parallel() && rates.len() >= 4 {
+            rates.par_iter().map(average).collect()
+        } else {
+            rates.iter().map(average).collect()
+        });
+    }
+
+    // Stream lower-triangular tiles across the whole rate grid. The fixed row
+    // groups and ordered reduction make the result independent of thread count.
+    const ROWS_PER_TILE: usize = 64;
+    let n = geom.n();
+    let n_tiles = (n - 1).div_ceil(ROWS_PER_TILE);
+    let mut partials = crate::zeroed(&[n_tiles, rates.len()], "correlation grid tile sums")?;
+    let accumulate_tile = |(tile, sums): (usize, &mut [f64])| -> Result<(), CoreError> {
+        let mut distances = crate::zeroed(&[CHUNK_SIZE], "correlation grid distances")?;
+        let mut exp = crate::zeroed(&[CHUNK_SIZE], "correlation grid exponentials")?;
+        let mut accumulate = |distances: &[f64]| {
+            let exp = &mut exp[..distances.len()];
+            for (&rate, sum) in rates.iter().zip(sums.iter_mut()) {
+                linalg::exp_scaled(distances, -rate, exp);
+                *sum += exp.iter().sum::<f64>();
+            }
+        };
+        let start = 1 + tile * ROWS_PER_TILE;
+        let mut len = 0;
+        for i in start..n.min(start + ROWS_PER_TILE) {
+            for j in 0..i {
+                distances[len] = geom.dist_norm(i, j);
+                len += 1;
+                if len == CHUNK_SIZE {
+                    accumulate(&distances);
+                    len = 0;
+                }
+            }
+        }
+        if len > 0 {
+            accumulate(&distances[..len]);
+        }
+        Ok(())
+    };
+    if use_parallel() && n_tiles > 1 {
+        partials
+            .par_chunks_exact_mut(rates.len())
+            .enumerate()
+            .try_for_each(accumulate_tile)?;
+    } else {
+        partials
+            .chunks_exact_mut(rates.len())
+            .enumerate()
+            .try_for_each(accumulate_tile)?;
+    }
+    let mut averages = crate::zeroed(&[rates.len()], "correlation grid averages")?;
+    for sums in partials.chunks_exact(rates.len()) {
+        for (average, &sum) in averages.iter_mut().zip(sums) {
+            *average += sum;
+        }
+    }
+    let total_pairs = (n as f64) * ((n - 1) as f64) * 0.5;
+    for value in &mut averages {
+        *value /= total_pairs;
+    }
+    Ok(averages)
 }
 
 #[cfg(test)]
@@ -600,7 +683,7 @@ mod tests {
             UnitDiameterGeometry::new(&coords, 3, 2, Metric::GreatCircleLatLon, true).unwrap();
         let cal = calibrate_geometry(&geom, 0.03).unwrap();
         assert!((cal.c_phys * geom.diameter - cal.c_norm).abs() < 1e-15);
-        assert!(cal.residual.abs() <= 1e-12);
+        assert!(cal.diagnostics.residual.abs() <= 1e-12);
     }
 
     #[test]
@@ -610,14 +693,12 @@ mod tests {
             .flat_map(|i| [(i as f64 * 0.37).sin(), (i as f64 * 0.73).cos()])
             .collect();
         let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, false).unwrap();
-        let serial = crate::threads::run_with_threads(Some(1), || {
-            avg_correlation_geometry(&geom, 3.25)
-        })
-        .unwrap();
-        let parallel = crate::threads::run_with_threads(Some(4), || {
-            avg_correlation_geometry(&geom, 3.25)
-        })
-        .unwrap();
+        let serial =
+            crate::threads::run_with_threads(Some(1), || avg_correlation_geometry(&geom, 3.25))
+                .unwrap();
+        let parallel =
+            crate::threads::run_with_threads(Some(4), || avg_correlation_geometry(&geom, 3.25))
+                .unwrap();
         assert_eq!(serial.to_bits(), parallel.to_bits());
     }
 }

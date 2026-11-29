@@ -267,7 +267,8 @@ pub(super) fn apply_lbmgls_eigen_with_rank(
 
     // Apply V diag(lambda^-1/2) V' M Y without materializing any dense n x n matrix.
     let mut centered = y.to_vec();
-    crate::preparation::within(&mut centered, n_y, &vec![0; n], false)?;
+    // Intermediate centered values, projections and sums may exceed the final contrast's range.
+    let scales = crate::preparation::center_scaled(&mut centered, n_y)?;
     let mut vt_y = crate::zeroed(&[rank, n_y], "LBM-GLS eigen projections")?;
     linalg::multiply(
         &pairs.vectors[..rank * n],
@@ -295,10 +296,104 @@ pub(super) fn apply_lbmgls_eigen_with_rank(
         true,
     );
     center_columns(&mut out, n, n_y);
+    for row in out.chunks_exact_mut(n_y) {
+        for (value, scale) in row.iter_mut().zip(&scales) {
+            *value *= scale;
+        }
+    }
     if out.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::numerical_accuracy(
             "LBM-GLS whitening produced non-finite contrast entries",
         ));
     }
     Ok((out, rank))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn nn_distinguishes_near_antipodal_points() {
+        let values = run_spur_transform(&SpurTransformRequest {
+            coords: Some(&[0.0, 0.0, 0.0, 180.0, 0.0, 179.999_999_9]),
+            n: 3,
+            d: 2,
+            metric: Metric::GreatCircleLatLon,
+            kind: SpurTransformKind::Nn,
+            cluster_id: None,
+            y: &[0.0, 2.0, 10.0],
+            n_y: 1,
+            nthreads: Some(1),
+        })
+        .unwrap();
+        assert_eq!(values, [-10.0, -8.0, 8.0]);
+    }
+
+    #[test]
+    fn lbmgls_whitens_columns_with_extreme_scales() {
+        let n = 12;
+        let coords: Vec<_> = (0..n).map(|i| i as f64).collect();
+        let first_mode: Vec<_> = coords
+            .iter()
+            .map(|&i| ((i + 0.5) * PI / n as f64).cos())
+            .collect();
+        let scales = [1e308, 1e-308];
+        let y: Vec<_> = first_mode
+            .iter()
+            .flat_map(|&value| scales.map(|scale| scale * value))
+            .collect();
+        let out = run_spur_transform_detailed(&SpurTransformRequest {
+            coords: Some(&coords),
+            n,
+            d: 1,
+            metric: Metric::Euclidean,
+            kind: SpurTransformKind::LbmGls,
+            cluster_id: None,
+            y: &y,
+            n_y: scales.len(),
+            nthreads: Some(1),
+        })
+        .unwrap();
+
+        // On equally spaced sites, the centered Brownian kernel's leading
+        // eigenvector is the first cosine mode of the path graph Laplacian.
+        let gain = 2.0 * ((n - 1) as f64).sqrt() * (PI / (2.0 * n as f64)).sin();
+        assert_eq!(out.whitening_rank, Some(n - 1));
+        for (row, mode) in out.values.chunks_exact(scales.len()).zip(first_mode) {
+            for (&actual, scale) in row.iter().zip(scales) {
+                assert!((actual / scale - gain * mode).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn lbmgls_keeps_centered_values_scaled_until_after_whitening() {
+        let n = 40;
+        let coords: Vec<_> = (0..n).map(|i| i as f64).collect();
+        let angles: Vec<_> = coords.iter().map(|&i| (i + 0.5) * PI / n as f64).collect();
+        let scale = 1.3e308;
+        let y: Vec<_> = angles
+            .iter()
+            .map(|&t| scale * (t.cos() + 0.5 * (2.0 * t).cos() - 0.375))
+            .collect();
+        let out = run_spur_transform(&SpurTransformRequest {
+            coords: Some(&coords),
+            n,
+            d: 1,
+            metric: Metric::Euclidean,
+            kind: SpurTransformKind::LbmGls,
+            cluster_id: None,
+            y: &y,
+            n_y: 1,
+            nthreads: Some(1),
+        })
+        .unwrap();
+        let gain = |k: f64| 2.0 * ((n - 1) as f64).sqrt() * (k * PI / (2.0 * n as f64)).sin();
+        for (actual, theta) in out.into_iter().zip(angles) {
+            let expected = gain(1.0) * theta.cos() + 0.5 * gain(2.0) * (2.0 * theta).cos();
+            assert!((actual / scale - expected).abs() < 1e-12);
+        }
+    }
 }

@@ -5,6 +5,7 @@ use crate::threads::use_parallel;
 use crate::{checked_len, CoreError, EARTH_RADIUS_M};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Metric {
@@ -91,11 +92,19 @@ impl GeographicPoint {
         } else {
             hi - lo
         };
+        let cos_lat = (self.cos_lat * other.cos_lat).sqrt();
         let lat = (0.5 * (self.lat - other.lat).abs()).to_radians().sin();
         let lon = (0.5 * delta).to_radians().sin();
-        lat.hypot((self.cos_lat * other.cos_lat).sqrt() * lon)
-            .min(1.0)
-            .asin()
+        let sin_half = lat.hypot(cos_lat * lon);
+        if sin_half <= FRAC_1_SQRT_2 {
+            sin_half.asin()
+        } else {
+            // The sine of the half-angle rounds to one near an antipode.
+            // Use the small half-angle to the antipode to retain that separation.
+            let lat = (0.5 * (self.lat + other.lat)).to_radians().sin();
+            let lon = (0.5 * (180.0 - delta)).to_radians().sin();
+            FRAC_PI_2 - lat.hypot(cos_lat * lon).asin()
+        }
     }
 }
 

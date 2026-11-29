@@ -152,7 +152,26 @@ pub(crate) fn within(
     ids: &[usize],
     screen: bool,
 ) -> Result<(), CoreError> {
+    demean(a, cols, ids, screen, None)
+}
+
+/// Center each column and return its scale separately for a later linear transform.
+pub(crate) fn center_scaled(a: &mut [f64], cols: usize) -> Result<Vec<f64>, CoreError> {
+    let mut scales = vec![0.0; cols];
+    let ids = vec![0; a.len() / cols];
+    demean(a, cols, &ids, false, Some(&mut scales))?;
+    Ok(scales)
+}
+
+fn demean(
+    a: &mut [f64],
+    cols: usize,
+    ids: &[usize],
+    screen: bool,
+    mut column_scales: Option<&mut [f64]>,
+) -> Result<(), CoreError> {
     let groups = ids.iter().copied().max().unwrap_or(0) + 1;
+    debug_assert!(column_scales.is_none() || (groups == 1 && !screen));
     let mut first = vec![usize::MAX; groups];
     let mut count = vec![0usize; groups];
     for (i, &g) in ids.iter().enumerate() {
@@ -206,6 +225,10 @@ pub(crate) fn within(
             let x = &mut a[i * cols + col];
             *x -= mean[g];
             amplitude[g] = amplitude[g].max(x.abs());
+        }
+        if let Some(scales) = column_scales.as_deref_mut() {
+            scales[col] = scale[0];
+            continue;
         }
         for (i, &g) in ids.iter().enumerate() {
             let x = &mut a[i * cols + col];
@@ -800,6 +823,7 @@ pub fn run_fitted_scpc(
     let raw_ols = (prep.instruments.is_none()
         && fe_id.is_none()
         && residualize.is_none()
+        && prep.direction_design.is_none()
         && prep.cluster_ids.is_none())
     .then(|| prep.design.map(|x| (x, prep.design_cols, prep.bread)))
     .flatten();
@@ -837,16 +861,6 @@ pub fn run_fitted_scpc(
         );
     };
     let (coords, perm) = normalize_coords(coords, n, d, metric)?;
-    let raw_ols_perm = raw_ols.map(|(x, p, bread)| {
-        let xp: Vec<f64> = perm
-            .iter()
-            .flat_map(|&old| x[old * p..(old + 1) * p].iter().copied())
-            .collect();
-        (xp, p, bread)
-    });
-    let raw_ols_ref = raw_ols_perm
-        .as_ref()
-        .map(|(xp, p, bread)| (xp.as_slice(), *p, *bread));
     let wj: Vec<_> = perm
         .iter()
         .flat_map(|&old| inputs.wj[old * k..(old + 1) * k].iter().copied())
@@ -878,7 +892,7 @@ pub fn run_fitted_scpc(
             proj_u: inputs.proj_u.as_deref(),
             proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
             proj_rank: inputs.proj_rank,
-            raw_ols: raw_ols_ref,
+            raw_ols,
             cv_tolerance: options.cv_tolerance,
             nthreads: options.nthreads,
             mode: ScpcMode::Nystrom {
@@ -993,7 +1007,14 @@ mod tests {
             fixed_effects: None,
         };
         let fit = |prep| {
-            let opts = ScpcOptions { inference: ScpcInference::ConditionalOls, geometry: ScpcGeometry::Exact, avc: 0.3, cvs: true, cv_tolerance: 0.001, nthreads: Some(1) };
+            let opts = ScpcOptions {
+                inference: ScpcInference::ConditionalOls,
+                geometry: ScpcGeometry::Exact,
+                avc: 0.3,
+                cvs: true,
+                cv_tolerance: 0.001,
+                nthreads: Some(1),
+            };
             run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, opts, false, None).unwrap()
         };
         let unclustered = fit(prep);
@@ -1100,8 +1121,16 @@ mod tests {
             fixed_effects: None,
         };
         for bad in [Some(0), Some(crate::threads::MAX_THREADS + 1)] {
-            let opts = ScpcOptions { inference: ScpcInference::Unconditional, geometry: ScpcGeometry::Exact, avc: 0.05, cvs: false, cv_tolerance: 0.001, nthreads: bad };
-            let err = run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, opts, false, None).unwrap_err();
+            let opts = ScpcOptions {
+                inference: ScpcInference::Unconditional,
+                geometry: ScpcGeometry::Exact,
+                avc: 0.05,
+                cvs: false,
+                cv_tolerance: 0.001,
+                nthreads: bad,
+            };
+            let err = run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, opts, false, None)
+                .unwrap_err();
             assert!(err.message().contains("between 1 and 1024"), "got: {err:?}");
         }
     }

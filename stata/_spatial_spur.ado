@@ -46,6 +46,7 @@ program _spatial_spur, rclass
         syntax , VARS(string) SAMPLE(varname) COMMAND(string)
         plugin call _spatial_spur_plugin `vars' if `sample', `command'
         if "`native_cal_status'" != "" return local cal_status "`native_cal_status'"
+        if "`native_cal_criterion'" != "" return local cal_criterion "`native_cal_criterion'"
         if "`native_tune_status'" != "" return local tune_status "`native_tune_status'"
         if "`native_dist_units'" != "" return local dist_units "`native_dist_units'"
         if "`native_rate_units'" != "" return local rate_units "`native_rate_units'"
@@ -56,9 +57,24 @@ program _spatial_spur, rclass
 
     if "`operation'" == "loadmat" {
         syntax , MATRIX(name) FILE(string)
-        tempname m_fd m_fmt m_hdr
-        mata: `m_fd' = fopen(st_local("file"), "r"); `m_fmt' = bufio(); bufbyteorder(`m_fmt', 2); `m_hdr' = fbufget(`m_fmt', `m_fd', "%8z", 2); if (`m_hdr'[1] > 0 & `m_hdr'[2] > 0) st_matrix(st_local("matrix"), rowshape(fbufget(`m_fmt', `m_fd', "%8z", `m_hdr'[1] * `m_hdr'[2]), `m_hdr'[1])); fclose(`m_fd'); `m_fd' = -1
-        exit
+        // Stata tempnames can coincide with existing Mata variables.
+        local occupied 1
+        while `occupied' {
+            tempname m_fd m_fmt m_hdr
+            mata: st_local("occupied", strofreal(findexternal("`m_fd'") != NULL | ///
+                findexternal("`m_fmt'") != NULL | findexternal("`m_hdr'") != NULL))
+        }
+        capture noisily mata: `m_fd' = fopen(st_local("file"), "r"); ///
+            `m_fmt' = bufio(); bufbyteorder(`m_fmt', 2); ///
+            `m_hdr' = bufget(`m_fmt', fread(`m_fd', 16), 0, "%8z", 2); ///
+            if (`m_hdr'[1] > 0 & `m_hdr'[2] > 0) ///
+                st_matrix(st_local("matrix"), bufget(`m_fmt', fread(`m_fd', 8 * `m_hdr'[1] * `m_hdr'[2]), ///
+                    0, "%8z", `m_hdr'[1], `m_hdr'[2])); ///
+            fclose(`m_fd')
+        local rc = _rc
+        if `rc' capture mata: fclose(`m_fd')
+        mata: rmexternal("`m_hdr'"); rmexternal("`m_fmt'"); rmexternal("`m_fd'")
+        exit `rc'
     }
 
     if "`operation'" == "coords" {

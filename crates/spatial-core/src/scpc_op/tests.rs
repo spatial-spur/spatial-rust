@@ -8,6 +8,142 @@ fn run_scpc(req: ScpcRequest<'_>) -> Result<ScpcOutput, CoreError> {
     run_scpc_prepared(req, None)
 }
 
+#[test]
+fn v09_partial_landmarks_with_near_tied_local_spectra() {
+    let (n, m, q) = (8, 4, 2);
+    let stretch = 1.0 + 8e-12;
+    let coords = [
+        stretch,
+        0.0,
+        0.0,
+        1.0,
+        -stretch,
+        0.0,
+        0.0,
+        -1.0,
+        2.0 * stretch,
+        0.0,
+        0.0,
+        2.0,
+        -2.0 * stretch,
+        0.0,
+        0.0,
+        -2.0,
+    ];
+    let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, false).unwrap();
+    let mesh = DecayMesh::build(&geom, 0.2, false).unwrap();
+    let c0_norm = mesh.summary.c0_norm.unwrap();
+    let c0_phys = mesh.summary.c0_phys.unwrap();
+    let subsets: Vec<Vec<_>> = vec![(0..m).collect(), (m..n).collect()];
+    // Both subsets omit half the sites, including when the shortcut is allowed.
+    let actual = landmark_basis_prepared(&geom, &subsets, c0_norm, c0_phys, q, true).unwrap();
+    assert_eq!(actual.candidates, vec![2]);
+    assert_eq!(actual.metadata.retained_tie_count, 1);
+
+    let mut weighted_pool = vec![0.0; n * n];
+    let mut block_mean_pool = vec![0.0; n * n];
+    let geom_ref = &geom;
+    for subset in &subsets {
+        let local_dist: Vec<_> = subset
+            .iter()
+            .flat_map(|&i| subset.iter().map(move |&j| geom_ref.dist_norm(i, j)))
+            .collect();
+        let local = scpc_basis_with_op_size(&local_dist, m, c0_norm, q, m).unwrap();
+        assert_eq!(local.candidates, vec![2]);
+        let lambda = &local.eigenvalues;
+        let gap = lambda[0] - lambda[1];
+        assert!(gap > 1e-14 && gap < crate::basis::eigen_gap_tolerance(lambda[0], m));
+        let mean = (lambda[0] + lambda[1]) / 2.0;
+        for (spectrum, pool) in [
+            (lambda.as_slice(), &mut weighted_pool),
+            (&[mean, mean], &mut block_mean_pool),
+        ] {
+            let mut columns: Vec<Vec<f64>> = spectrum
+                .iter()
+                .enumerate()
+                .map(|(j, &value)| {
+                    (0..n)
+                        .map(|i| {
+                            let cross_product: f64 = subset
+                                .iter()
+                                .enumerate()
+                                .map(|(k, &s)| {
+                                    (-c0_norm * geom.dist_norm(i, s)).exp()
+                                        * local.weights[k * (q + 1) + 1 + j]
+                                })
+                                .sum();
+                            cross_product / value.sqrt()
+                        })
+                        .collect()
+                })
+                .collect();
+            for col in &mut columns {
+                let mean = col.iter().sum::<f64>() / n as f64;
+                col.iter_mut().for_each(|v| *v -= mean);
+            }
+            let mass: f64 = columns.iter().flatten().map(|v| v * v).sum();
+            for (i, row) in pool.chunks_exact_mut(n).enumerate() {
+                for (j, entry) in row.iter_mut().enumerate() {
+                    *entry += columns.iter().map(|col| col[i] * col[j]).sum::<f64>() / mass;
+                }
+            }
+        }
+    }
+    let pool_weights = |pool: &[f64]| {
+        let eigen = crate::basis::symmetric_eigenpairs(pool, n, q).unwrap();
+        (0..n)
+            .flat_map(|i| {
+                [
+                    (n as f64).sqrt().recip(),
+                    eigen.vectors[i],
+                    eigen.vectors[n + i],
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+    let weighted = pool_weights(&weighted_pool);
+    let block_mean = pool_weights(&block_mean_pool);
+    let projector = |w: &[f64]| {
+        (0..n)
+            .flat_map(|i| {
+                (0..n).map(move |j| {
+                    (1..=q)
+                        .map(|k| w[i * (q + 1) + k] * w[j * (q + 1) + k])
+                        .sum::<f64>()
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let diff = |w: &[f64], other: &[f64]| {
+        scaled_norm(
+            projector(w)
+                .into_iter()
+                .zip(projector(other))
+                .map(|(a, b)| a - b),
+        )
+    };
+    let error = diff(&actual.weights, &weighted);
+    let mean_difference = diff(&weighted, &block_mean);
+    let width = q + 1;
+    let omegas = project_mesh_omegas(
+        &geom,
+        &[&actual.weights, &block_mean],
+        &[width; 2],
+        &mesh.rates_norm,
+    )
+    .unwrap();
+    let expected_length = |om: &[f64]| {
+        let selected = select_final_q(om, width, &[q], 1e-7).unwrap().unwrap();
+        selected.solution.cv * (std::f64::consts::PI / 8.0).sqrt()
+    };
+    let length_actual = expected_length(&omegas[0]);
+    let length_mean = expected_length(&omegas[1]);
+    println!("V09 partial landmarks n={n} m={m} q={q} projector error={error:.3e} block-mean delta={mean_difference:.3e} L(actual)={length_actual:.9} L(mean)={length_mean:.9}");
+    assert!(error < 1e-13);
+    assert!(mean_difference < 1e-10);
+    assert!((length_actual - length_mean).abs() < 1e-7);
+}
+
 fn ln_gamma_test(z: f64) -> f64 {
     const COEFFS: [f64; 9] = [
         0.9999999999998099,
@@ -348,6 +484,44 @@ fn rejection_probability_respects_exchangeability_and_strict_singular_boundary()
 }
 
 #[test]
+fn rounded_rank_one_cutoff_is_not_an_exact_atom() {
+    let omega = [1.0; 9];
+    let mut ws = ProbabilityWorkspace::new(2);
+    // The exact cutoff is irrational. Its closest binary64 value lies above it.
+    let rounded = std::f64::consts::FRAC_1_SQRT_2;
+    let below = f64::from_bits(rounded.to_bits() - 1);
+    assert_eq!(ws.evaluate_inclusive(&omega, 3, rounded).unwrap(), 0.0);
+    assert_eq!(ws.evaluate(&omega, 3, below).unwrap(), 1.0);
+}
+
+#[test]
+fn correlated_singular_covariance_can_have_bounded_support_without_an_atom() {
+    // G_0 = 3 G_1 + 4 G_2 for independent standard Gaussian G_1 and G_2.
+    // The ratio is bounded by 5, and attains 5 only on a line of measure zero.
+    let omega = [25.0, 3.0, 4.0, 3.0, 1.0, 0.0, 4.0, 0.0, 1.0];
+    let mut ws = ProbabilityWorkspace::new(2);
+    assert_eq!(ws.evaluate(&omega, 3, 6.0).unwrap(), 0.0);
+    assert_eq!(ws.evaluate_inclusive(&omega, 3, 5.0).unwrap(), 0.0);
+
+    // G_0 = G_1 with a correlated G_2. The boundary form is -G_2².
+    let omega = [1.0, 1.0, 0.5, 1.0, 1.0, 0.5, 0.5, 0.5, 1.0];
+    assert_eq!(ws.evaluate_inclusive(&omega, 3, 1.0).unwrap(), 0.0);
+}
+
+#[test]
+fn bivariate_probability_preserves_a_representable_subnormal_tail() {
+    let omega = [2.0, 0.0, 0.0, 4.0];
+    let cv = f64::MAX;
+    let mut ws = ProbabilityWorkspace::new(1);
+    let expected = FRAC_2_PI * (std::f64::consts::FRAC_1_SQRT_2 / cv);
+    let tail = ws.evaluate(&omega, 2, cv).unwrap();
+    assert!(
+        (tail - expected).abs() <= 64.0 * f64::from_bits(1),
+        "{tail}"
+    );
+}
+
+#[test]
 fn identity_covariance_probability_matches_student_t_and_near_zero_tail() {
     for q in [1usize, 2, 5, 10] {
         let width = q + 1;
@@ -407,6 +581,52 @@ fn identity_covariance_probability_matches_student_t_and_near_zero_tail() {
         "got p={}, expected={expected_p}",
         out.scpcstats[3]
     );
+}
+
+#[test]
+fn positive_tiny_denominator_mode_prevents_a_boundary_atom() {
+    let omega = [1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1e-20];
+    let mut ws = ProbabilityWorkspace::new(2);
+    let cv = f64::from_bits(1.0_f64.to_bits() - 1);
+    // For independent Z and U, the form is (1 - cv²) Z² - cv² 1e-20 U².
+    let expected = FRAC_2_PI * (((1.0 - cv) * (1.0 + cv)).sqrt() / (cv * 1e-10)).atan();
+    let inclusive = ws.evaluate_inclusive(&omega, 3, 1.0).unwrap();
+    let strict = ws.evaluate(&omega, 3, cv).unwrap();
+    assert!(
+        inclusive == 0.0 && (strict - expected).abs() < 1e-12,
+        "inclusive at 1: {inclusive}; strict below 1: {strict}, expected {expected}"
+    );
+}
+
+#[test]
+fn rotated_tiny_denominator_mode_does_not_invent_a_near_boundary_probability() {
+    let mut ws = ProbabilityWorkspace::new(2);
+    for exponent in [-32, -40] {
+        let small = 2.0_f64.powi(exponent);
+        // (G_1,G_2) is the (3/5,4/5) rotation of (5 Z,5 sqrt(small) U).
+        let omega = [
+            25.0,
+            15.0,
+            20.0,
+            15.0,
+            9.0 + 16.0 * small,
+            12.0 - 12.0 * small,
+            20.0,
+            12.0 - 12.0 * small,
+            16.0 + 9.0 * small,
+        ];
+        for cv in [1.0, f64::from_bits(1.0_f64.to_bits() - 1)] {
+            let expected =
+                FRAC_2_PI * (((1.0 - cv) * (1.0 + cv)).sqrt() / (cv * small.sqrt())).atan();
+            match ws.evaluate_inclusive(&omega, 3, cv) {
+                Ok(p) => assert!(
+                    (p - expected).abs() < 1e-9,
+                    "cv={cv}, p={p}, expected {expected}"
+                ),
+                Err(e) => assert_eq!(e.kind(), crate::ErrorKind::NumericalAccuracy),
+            }
+        }
+    }
 }
 
 #[test]
@@ -2110,13 +2330,12 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         test_covariance_grids(&dm, 6, &[&out6.wfin], &[out6.q + 1], &dense_steps, &locs)
             .unwrap()
             .remove(0);
+    let family = ProbabilityFamily::new(&omega_grid, out6.q + 1, out6.q).unwrap();
     let (max_p, _) = ws
         .maximum(
-            &omega_grid,
-            out6.q + 1,
+            &family,
             out6.cvfin / (out6.q as f64).sqrt(),
             TailKind::Strict,
-            None,
         )
         .unwrap();
     assert!(
@@ -2214,10 +2433,9 @@ fn critical_bracket_endpoints_satisfy_analytic_t2_criterion() {
     ];
     let t2_tail = |t: f64| 1.0 - t / (t * t + 2.0).sqrt();
     let mut ws = ProbabilityWorkspace::new(2);
+    let family = ProbabilityFamily::new(&omega, 3, 2).unwrap();
     for hint in [None, Some(4.302652729986)] {
-        let sol = ws
-            .critical_with_hint(&omega, 3, 2, 0.05, 0.001, hint)
-            .unwrap();
+        let sol = ws.critical_with_hint(&family, 0.05, 0.001, hint).unwrap();
         assert!(
             t2_tail(sol.bracket[0]) > 0.05,
             "invalid lower bracket endpoint for hint={hint:?}: b={:?}, tail={}",

@@ -188,9 +188,10 @@ def _extract_pyfixest(model) -> Fit:
             fe_id, _ = factor_codes(groups.iloc[:, 0], "Fitted fixed effect")
         else:
             fe_raw = groups.to_numpy()
-            if not np.issubdtype(fe_raw.dtype, np.integer):
-                if not np.all(np.isfinite(fe_raw)) or not np.all(np.equal(fe_raw, np.trunc(fe_raw))):
-                    raise ValueError("PyFixest fixed-effect group codes must be finite integers")
+            if not np.issubdtype(fe_raw.dtype, np.integer) and (
+                not np.all(np.isfinite(fe_raw)) or not np.all(np.equal(fe_raw, np.trunc(fe_raw)))
+            ):
+                raise ValueError("PyFixest fixed-effect group codes must be finite integers")
             if np.any(fe_raw < 0):
                 raise ValueError("PyFixest fixed-effect group codes must be non-negative")
             fe = np.ascontiguousarray(fe_raw, dtype=np.uintp)

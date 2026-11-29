@@ -5,6 +5,7 @@
 #include <setjmp.h>
 
 extern SEXP wrap__rust_build_info(void);
+extern SEXP wrap__rust_canonical_lonlat(SEXP coords);
 
 extern SEXP wrap__rust_run_spur_i0(
     SEXP coords,
@@ -296,6 +297,7 @@ SP_DEF_GETTER(sp_r_ncols, int, Rf_ncols, 0)
     } while (0)
 
 static SEXP c_wrap__rust_build_info(void) { SP_UNWIND_CALL(wrap__rust_build_info()); }
+static SEXP c_wrap__rust_canonical_lonlat(SEXP coords) { SP_UNWIND_CALL(wrap__rust_canonical_lonlat(coords)); }
 static SEXP c_wrap__rust_run_spur_i0(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7, SEXP a8, SEXP a9) {
     SP_UNWIND_CALL(wrap__rust_run_spur_i0(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9));
 }
@@ -327,6 +329,7 @@ static SEXP c_wrap__rust_run_model_scpc(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP
 static const R_CallMethodDef CallEntries[] = {
     {"wrap__rust_run_model_scpc", (DL_FUNC) &c_wrap__rust_run_model_scpc, 19},
     {"wrap__rust_build_info", (DL_FUNC) &c_wrap__rust_build_info, 0},
+    {"wrap__rust_canonical_lonlat", (DL_FUNC) &c_wrap__rust_canonical_lonlat, 1},
     {"wrap__rust_run_spur_i0", (DL_FUNC) &c_wrap__rust_run_spur_i0, 10},
     {"wrap__rust_run_spur_i1", (DL_FUNC) &c_wrap__rust_run_spur_i1, 10},
     {"wrap__rust_run_spur_i0_resid", (DL_FUNC) &c_wrap__rust_run_spur_i0_resid, 11},

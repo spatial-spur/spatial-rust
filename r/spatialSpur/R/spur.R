@@ -98,8 +98,7 @@
   )
 }
 
-.complete_coordinate_data <- function(data, lon, lat, coords_euclidean) {
-  cols <- .coordinate_columns(lon, lat, coords_euclidean)
+.complete_coordinate_mask <- function(data, cols) {
   keep <- rep(TRUE, nrow(data))
   for (name in cols) {
     col <- data[[name]]
@@ -111,7 +110,7 @@
     }
     keep <- keep & !is.na(col)
   }
-  data[keep, , drop = FALSE]
+  keep
 }
 
 .spur_coords <- function(data, lon, lat, coords_euclidean) {
@@ -321,7 +320,7 @@ print.spatial_spur_halflife_point <- function(x, ...) {
       stop("SPUR transformation does not support offsets", call. = FALSE)
     }
     tt <- stats::terms(f, data = data)
-    mf <- stats::model.frame(tt, data = data, na.action = stats::na.pass)
+    mf <- stats::model.frame(tt, data = data, na.action = stats::na.omit, drop.unused.levels = TRUE)
     columns <- character()
     cols <- list()
     if (attr(tt, "response") == 1L) {
@@ -353,8 +352,8 @@ print.spatial_spur_halflife_point <- function(x, ...) {
       stop("Supply distinct response columns", call. = FALSE)
     }
     y <- do.call(cbind, cols)
-    colnames(y) <- columns
-    return(list(columns = columns, y = y))
+    dimnames(y) <- list(rownames(mf), columns)
+    return(y)
   }
   columns <- formula
   if (!is.character(columns) || length(columns) == 0L || anyNA(columns) ||
@@ -369,8 +368,8 @@ print.spatial_spur_halflife_point <- function(x, ...) {
     as.double(v)
   })
   y <- do.call(cbind, values)
-  colnames(y) <- columns
-  list(columns = columns, y = y)
+  dimnames(y) <- list(rownames(data), columns)
+  y
 }
 
 spurtransform <- function(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
@@ -379,15 +378,8 @@ spurtransform <- function(formula, data, lon = NULL, lat = NULL, coords_euclidea
   .require_data_frame(data)
   replace <- .scalar_logical(replace, "replace")
   execution <- .execution(backend, nthreads)
-  parsed <- .transform_inputs(formula, data)
-  columns <- parsed$columns
-  y_all <- parsed$y
   if (!is.character(prefix) || length(prefix) != 1L || is.na(prefix) || !nzchar(prefix)) {
     stop("Supply distinct response columns and a nonempty output prefix", call. = FALSE)
-  }
-  outputs <- paste0(prefix, columns)
-  if (!replace && any(outputs %in% names(data))) {
-    stop("The requested output columns already exist", call. = FALSE)
   }
   transformation <- match.arg(transformation, c("lbmgls", "nn", "iso", "cluster"))
   if ((transformation == "iso") != !is.null(radius)) {
@@ -405,59 +397,59 @@ spurtransform <- function(formula, data, lon = NULL, lat = NULL, coords_euclidea
     }
   }
   if (!is.null(radius)) radius <- .scalar_double(radius, "radius", gt = 0)
-  if (any(is.infinite(y_all))) {
-    stop("Response contains non-finite values", call. = FALSE)
-  }
-  complete <- apply(!is.na(y_all), 1L, all)
-  coords <- groups <- NULL
+
   geographic <- !is.null(lon) && is.null(clustvar)
   if (is.null(clustvar)) {
     coord_cols <- .coordinate_columns(lon, lat, coords_euclidean)
-    coord_vecs <- lapply(coord_cols, function(name) {
-      col <- data[[name]]
-      if (!is.numeric(col) || !is.null(dim(col))) {
-        stop("Coordinate column '", name, "' must be numeric", call. = FALSE)
-      }
-      vals <- as.double(col)
-      if (any(is.infinite(vals))) {
-        stop("Coordinate column '", name, "' contains non-finite values", call. = FALSE)
-      }
-      vals
-    })
-    for (v in coord_vecs) complete <- complete & !is.na(v)
-    if (sum(complete) < 2L) {
-      stop("SPUR transformation requires at least 2 complete observations", call. = FALSE)
-    }
-    coords <- .canonical_coordinates(
-      do.call(cbind, lapply(coord_vecs, function(v) v[complete])),
-      geographic
-    )
+    spatial_mask <- .complete_coordinate_mask(data, coord_cols)
+    min_rows <- 2L
+    sample_error <- "SPUR transformation requires at least 2 complete observations"
   } else {
     labels <- data[[clustvar]]
-    if (is.null(labels)) {
+    if (is.null(labels) || !is.null(dim(labels))) {
       stop("clustvar must name a column of site labels", call. = FALSE)
     }
-    complete <- complete & !is.na(labels)
-    if (sum(complete) < 1L) {
-      stop("Cluster transformation requires at least 1 complete observation", call. = FALSE)
-    }
-    kept_labels <- labels[complete]
+    spatial_mask <- !is.na(labels)
+    min_rows <- 1L
+    sample_error <- "Cluster transformation requires at least 1 complete observation"
+  }
+  if (sum(spatial_mask) < min_rows) stop(sample_error, call. = FALSE)
+
+  spatial_rows <- which(spatial_mask)
+  sample <- data[spatial_rows, , drop = FALSE]
+  y_all <- .transform_inputs(formula, sample)
+  outputs <- paste0(prefix, colnames(y_all))
+  if (!replace && any(outputs %in% names(data))) {
+    stop("The requested output columns already exist", call. = FALSE)
+  }
+  if (any(is.infinite(y_all))) {
+    stop("Response contains non-finite values", call. = FALSE)
+  }
+  y <- y_all[stats::complete.cases(y_all), , drop = FALSE]
+  rows <- spatial_rows[match(rownames(y), rownames(sample))]
+  n_obs <- length(rows)
+  if (n_obs < min_rows) stop(sample_error, call. = FALSE)
+
+  coords <- groups <- NULL
+  if (is.null(clustvar)) {
+    coords <- .read_coordinates(data[rows, , drop = FALSE], coord_cols, geographic)
+  } else {
+    kept_labels <- labels[rows]
     groups <- match(kept_labels, unique(kept_labels)) - 1L
   }
-  y <- y_all[complete, , drop = FALSE]
-  tr_res <- .handle_native_result(.Call(wrap__rust_run_spur_transform, transformation, sum(complete),
+  tr_res <- .handle_native_result(.Call(wrap__rust_run_spur_transform, transformation, n_obs,
     y, coords, geographic, radius, groups, execution$nthreads_requested))
-  out_mat <- matrix(NA_real_, nrow = nrow(data), ncol = length(columns))
-  out_mat[complete, ] <- tr_res$transformed
+  out_mat <- matrix(NA_real_, nrow = nrow(data), ncol = length(outputs))
+  out_mat[rows, ] <- tr_res$transformed
   data[outputs] <- as.data.frame(out_mat)
-  isolated_rows <- which(complete)[tr_res$isolated_rows]
+  isolated_rows <- rows[tr_res$isolated_rows]
   attr(data, "spatial_spur") <- list(
     transformation = transformation,
     whitening_rank = tr_res$whitening_rank,
     isolated_rows = isolated_rows,
     isolated_count = length(isolated_rows),
-    n_obs = sum(complete),
-    n_excluded = nrow(data) - sum(complete),
+    n_obs = n_obs,
+    n_excluded = nrow(data) - n_obs,
     distance_units = if (!is.null(tr_res$distance_units)) tr_res$distance_units else if (geographic) "meters" else "input_units",
     execution = execution
   )
@@ -473,7 +465,8 @@ spur <- function(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   cvs <- .scalar_logical(cvs, "cvs")
   avc <- .scalar_double(avc, "avc", gt = 0, lt = 1)
   execution <- .execution(backend, nthreads)
-  coord_data <- .complete_coordinate_data(data, lon, lat, coords_euclidean)
+  coord_cols <- .coordinate_columns(lon, lat, coords_euclidean)
+  coord_data <- data[.complete_coordinate_mask(data, coord_cols), , drop = FALSE]
   fit <- .spur_fit(formula, coord_data)
   const_cols <- which(apply(fit$x, 2L, function(col) col[1L] != 0 && all(col == col[1L])))
   if (length(const_cols) != 1L || ncol(fit$x) < 2L) {
@@ -483,8 +476,8 @@ spur <- function(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   intercept <- const_cols[1L]
   q <- .integer_option(q, "q", 2, nrow(fit$x) - ncol(fit$x))
   numeric_inputs <- cbind(fit$y, fit$x[, -intercept, drop = FALSE])
-  coords <- .spur_coords(fit$sample, lon, lat, coords_euclidean)
   geographic <- !is.null(lon)
+  coords <- .read_coordinates(fit$sample, coord_cols, geographic)
   sim <- .draw_blocks(q, nrep, nrep_tune, seed, draws, tuning_draws, TRUE, execution$rng_id)
   out <- .handle_native_result(.Call(wrap__rust_run_spur_pipeline, coords, geographic, fit$y, fit$x,
     as.integer(q), sim$nrep, sim$nrep_tune, sim$seed, sim$draws, sim$tuning_draws,

@@ -88,6 +88,21 @@ def test_complete_tied_blocks_and_geographic_colocation():
         scpc(model, coords=coordinates, geographic=True, nthreads=1)
 
 
+def test_scpc_reports_retained_tie_blocks_and_decay_calibration():
+    theta = np.linspace(0, 2 * np.pi, 12, endpoint=False)
+    data = pd.DataFrame(
+        {"x": np.cos(theta), "s": np.sin(theta), "y": np.sin(2 * theta) + 0.3 * np.cos(3 * theta)}
+    )
+    fit = smf.ols("y ~ 1", data).fit()
+    out = scpc(fit, data, coords_euclidean=["x", "s"], uncond=True, avc=0.1, nthreads=1)
+    assert out.q == 6
+    assert out.basis_metadata["retained_tie_count"] == 3
+    cal = out.mesh_summary["calibration"]
+    assert cal["criterion"] in {"residual_tolerance", "bracket_width"}
+    assert cal["bracket_norm"][0] <= out.c0_norm <= cal["bracket_norm"][1]
+    assert abs(cal["residual"]) < 1e-12
+
+
 def test_dense_reference_for_clustered_conditional_ols():
     d = fixture(18)
     d["s"] = np.repeat(np.arange(9), 2)
@@ -199,7 +214,9 @@ def test_v01_40_duplicates_p_ci_consistency_and_avc_domain():
 
 
 def test_v02_four_site_conditional_degeneracy_and_strict_ols_support():
-    df = pd.DataFrame({"s": [0.0, 0.0, 1.0, 1.0], "x": [1.0, 3.0, -3.0, -1.0], "y": [1.0, 7.0, -5.0, -3.0]})
+    df = pd.DataFrame(
+        {"s": [0.0, 0.0, 1.0, 1.0], "x": [1.0, 3.0, -3.0, -1.0], "y": [1.0, 7.0, -5.0, -3.0]}
+    )
     fit = smf.ols("y ~ x", df).fit()
     with pytest.raises(ValueError, match="(?i)zero|degenerate|variance|calibration"):
         scpc(fit, df, coords_euclidean=["s"], avc=0.5, nthreads=1)
@@ -209,7 +226,12 @@ def test_v02_four_site_conditional_degeneracy_and_strict_ols_support():
 
     d = fixture(32)
     with pytest.raises(ValueError, match="unweighted Statsmodels OLS"):
-        scpc(CustomOLS(d.y, sm.add_constant(d[["x"]])).fit(), d, coords_euclidean=["a", "b"], nthreads=1)
+        scpc(
+            CustomOLS(d.y, sm.add_constant(d[["x"]])).fit(),
+            d,
+            coords_euclidean=["a", "b"],
+            nthreads=1,
+        )
     reg_fit = smf.ols("y ~ x", d).fit_regularized(alpha=0.1)
     with pytest.raises(ValueError, match="unweighted Statsmodels OLS"):
         scpc(reg_fit, d, coords_euclidean=["a", "b"], nthreads=1)

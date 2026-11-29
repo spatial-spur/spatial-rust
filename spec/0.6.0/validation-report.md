@@ -1,56 +1,46 @@
 # Specification 0.6.0 Empirical Validation Report
 
-This report records the empirical validation gates executed on branch `impl/methods-0.6.0` under `spec/0.6.0/verification.md` (`V04` via `scripts/validate_v04_scpc.py`, `V08` via `cargo test -p spatial-core --release v08_release_gate -- --ignored --nocapture`, plus `V09` and `V10`) and summarizes the accompanying Rust, Python, R, and Stata verification results.
+The V04 SCPC, V08 half-life, and V09 partial-landmark checks below were replayed for the 0.6.0 review fixes. The I(0) grid and Chetty B=100,000 comparisons retain the original release measurements.
 
 ## 1. Executive Summary
 
 | Gate / Check | Scope | Result | Key Evidence |
 | --- | --- | --- | --- |
-| **V04 — SCPC grid & prefix** | `n=80` ordinary, concentrated-leverage, and clustered OLS across `avc` in `{0.0001, 0.003, 0.008, 0.03, 0.1}`, full feasible prefix `q=1..79`, plus Chetty (`n=709`) exact vs Nyström | Pass | `q_sel` matches unrestricted `q=1..79` optimum (`0.000` gap for `avc >= 0.003`, `<= 2.571e-4` rel. gap at `avc=0.0001` from `cv_tolerance = 0.001`); `1.10` vs `1.025` conditional `cv` delta `<= 5.61e-10`, `dp <= 5.55e-17` |
-| **V04 — I(0) grid (`B=100,000`)** | Ordinary (`n=80`), clustered (`n=80`), close-pair (`n=80`), Chetty geographic (`n=709`) at `q=15`, `B=100,000` | Pass | `|p_1.10 - p_1.05| = 0.00e+00` and `|cv05_1.10 - cv05_1.05| = 0.00e+00` across all 4 geometries with matched descending `mr` & draws; Rust wall time `0.05s–0.07s` per call |
-| **V08 — Half-life search (`B=100,000`)** | Ordinary, clustered, close-pair, borderline Matern/exp (`n=80`), and Chetty (`n=709`) at `q=15`, `seed=42`, `B=100,000` | Pass | Both `0.6.0` (`276–332` evals, `2.39s–4.50s`) and shipped `0.5.0` (`356–1,107` evals, `3.69s–10.85s`) attain `0` omitted accepted probes and `0` missed rejection gaps against the `782–949`-pt dense (`24/doubling`) oracle; `0.6.0` is `1.2x–3.6x` faster |
-| **V09 — Nystrom `A_r^{-1/2}` & ties** | 6x6 exact-tied lattice (`q=8`), `1e-14` near-tied lattice (`q=8`), general `n=80, m=32`, and Chetty (`n=709`) exact vs Nystrom (`landmarks=150, samples=10`) | Pass | `||P(A_r^{-1/2}) - P(block_mean)||_F <= 3.86e-15` and `|dL| <= 1.11e-15`; Chetty Nystrom runs in `67.45 ms` (`q=8`, `p=0.00909` vs exact `p=0.00953`) |
+| **V04 — SCPC grid & prefix** | Three conditional OLS fixtures across five `avc` values and all 79 location prefixes | Pass | Largest relative length gap 2.571e-4. Largest 1.025-grid cutoff and p-value deltas 2.20e-6 and 6.82e-8. |
+| **V04 — I(0) grid (`B=100,000`)** | Ordinary, clustered, close-pair, and Chetty at `q=15` | Original measurement | The 1.10 and 1.05 meshes produced identical p-values and 95% cutoffs with the same basis and draws. |
+| **V08 — Half-life search** | Five fixtures at `B=100,000` with the 0.5.0 replay and dense comparison | Pass | Zero omitted accepted probes or missed rejection gaps. 0.6.0 evaluated 276–332 points and the legacy schedule evaluated 566–2,106. |
+| **V09 — Nyström local scaling and ties** | Partial-landmark near-tied blocks, as well as the full-landmark and Chetty comparisons | Pass | Partial-landmark production and dense projectors differed by 6.167e-16 in Frobenius norm. Block-mean averaging changed the projector by 5.472e-13. |
 | **V10 — Chetty cross-host parity** | `am ~ fracblack`, `n=709`, `lon`/`lat`, `q=15`, `B=100,000`, `seed=42` across Python, R, and Stata | Pass | Python and R match bit-for-bit across SCPC, SPUR (`i0/i1/i0resid/i1resid`), LBM-GLS transformed SCPC, half-life `(330,986.71 m, Inf]`, and NN/ISO transforms; Stata matches `q`, `rank`, `cv05`, and SPUR p-values to all 14 digits (`~1e-7` slope/endpoint diff from CSV `float32` column default) |
 
 ---
 
 ## 2. V04 — SCPC Grid and Prefix Gate
 
-### 2.1 Conditional OLS Prefix (`1..79`) & Mesh Comparison (`n=80`)
+Run `python -m scripts.validate_v04_scpc` from the repository root with the installed Python extension. The script compares all 79 candidate location prefixes and independently constructs both the location and conditional slope covariance families. Each cutoff or p-value is the worst case across those two families. Imhof integration and Brent root finding use the dense matrices. The 0.5.0 replay holds the selected basis fixed and uses the finite 1.05 grid and average-correlation tail rule from `c41aaaca`. The 0.6.0 and 1.025 grids extend through the same upper decay and include the exact co-location endpoint.
 
-Three `n=80` 2D spatial fixtures were evaluated across `avc in {0.0001, 0.003, 0.008, 0.03, 0.1}` via `scripts/validate_v04_scpc.py`:
-1. `ordinary_n80`: uniform `[0, 1]^2` sites, `x ~ N(0, 1)`, `y = 0.5 x + eps`.
-2. `concentrated_leverage_n80`: uniform `[0, 1]^2` sites with two dominant leverage points (`x[0] = 6.0`, `x[1] = -5.5`, remaining `x ~ N(0, 0.3^2)`), `y = 0.5 x + eps`.
-3. `clustered_n80`: 8 Gaussian clusters (SD `0.02`, 10 sites/cluster).
+The gate requires relative length loss at most 0.002, independent reproduction of the reported cutoff within 0.001 and p-value within 0.000002, dense-grid cutoff difference at most 0.01 and 0.5%, dense-grid p-value difference at most 0.002, and rejection probability at most 0.052 at the off-grid probes. The probes include log-rate midpoints and refinements around sampled interior peaks. They assess mesh sensitivity on these fixtures.
 
-SCPC selects `q` once by minimizing the regression-invariant location expected-length objective `L_loc(q) = cv_loc(q) * E|T_q|` across the full feasible prefix `q in 1..(n-1)` (`1..79`), using `cv_tolerance = 0.001`. Conditional weights for slope `x` compare the `1.10` mesh against denser `1.05` and `1.025` grids using `scipy.integrate.quad` Imhof integration and Brent bisection.
+| Geometry | `avc` | Selected / best `q` | Relative length gap | 1.10 cutoff | Cutoff delta vs 0.5.0 | P-value delta vs 0.5.0 | Absolute cutoff delta vs 1.025 | Absolute p-value delta vs 1.025 | Largest off-grid tail | Rust ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 0.0001 | 75 / 77 | 2.571e-04 | 2.0493682 | +0.00e+00 | +0.00e+00 | 0.00e+00 | 0.00e+00 | 0.0499430 | 1653.1 |
+| Ordinary | 0.003 | 25 / 25 | 0.000e+00 | 2.1530262 | -1.95e-10 | +4.93e-10 | 8.88e-16 | 1.11e-16 | 0.0497235 | 579.1 |
+| Ordinary | 0.008 | 14 / 14 | 0.000e+00 | 2.2617686 | +0.00e+00 | +0.00e+00 | 0.00e+00 | 0.00e+00 | 0.0488064 | 58.1 |
+| Ordinary | 0.03 | 9 / 9 | 0.000e+00 | 2.6304608 | +0.00e+00 | +0.00e+00 | 0.00e+00 | 0.00e+00 | 0.0473325 | 126.6 |
+| Ordinary | 0.1 | 6 / 6 | 0.000e+00 | 3.4967957 | +0.00e+00 | +0.00e+00 | 0.00e+00 | 0.00e+00 | 0.0464528 | 36.5 |
+| Concentrated leverage | 0.0001 | 75 / 77 | 2.571e-04 | 4.3157044 | +5.58e-05 | +6.11e-08 | 3.80e-10 | 5.55e-17 | 0.0499731 | 756.6 |
+| Concentrated leverage | 0.003 | 25 / 25 | 0.000e+00 | 3.8822326 | +9.84e-05 | +1.77e-07 | 1.16e-09 | 0.00e+00 | 0.0499776 | 425.7 |
+| Concentrated leverage | 0.008 | 14 / 14 | 0.000e+00 | 3.9606651 | +1.49e-04 | +7.55e-07 | 3.85e-09 | 5.55e-17 | 0.0499901 | 29.4 |
+| Concentrated leverage | 0.03 | 9 / 9 | 0.000e+00 | 4.0528021 | +9.29e-05 | +6.72e-07 | 2.65e-09 | 5.55e-17 | 0.0499700 | 31.8 |
+| Concentrated leverage | 0.1 | 6 / 6 | 0.000e+00 | 4.6493817 | -1.22e-06 | -7.26e-08 | 2.20e-06 | 6.82e-08 | 0.0499991 | 34.5 |
+| Clustered | 0.0001 | 74 / 75 | 1.014e-05 | 2.0659718 | +0.00e+00 | +0.00e+00 | 0.00e+00 | 0.00e+00 | 0.0498754 | 640.0 |
+| Clustered | 0.003 | 22 / 22 | 0.000e+00 | 2.2207650 | +3.76e-04 | +7.78e-05 | 2.06e-09 | 2.22e-16 | 0.0499154 | 150.9 |
+| Clustered | 0.008 | 15 / 15 | 0.000e+00 | 2.3065300 | +7.04e-04 | +1.56e-04 | 5.68e-10 | 2.78e-16 | 0.0499905 | 27.0 |
+| Clustered | 0.03 | 7 / 7 | 0.000e+00 | 2.4694618 | +0.00e+00 | +0.00e+00 | 0.00e+00 | 0.00e+00 | 0.0495565 | 45.4 |
+| Clustered | 0.1 | 6 / 6 | 0.000e+00 | 2.7756808 | +0.00e+00 | +0.00e+00 | 0.00e+00 | 0.00e+00 | 0.0482438 | 34.9 |
 
-| Geometry | `avc` | `q_sel` | `q_best` (`1..79`) | `L_loc` rel. gap | `|cv_1.10 - cv_1.05|` | `|cv_1.10 - cv_1.025|` | `|p_1.10 - p_1.025|` | Rust `ms` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `ordinary_n80` | 0.0001 | 75 | 77 | `+2.571e-04` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 1188.2 |
-| `ordinary_n80` | 0.003 | 25 | 25 | `+0.000e+00` | `2.95e-09` | `5.61e-10` | `5.55e-17` | 412.4 |
-| `ordinary_n80` | 0.008 | 14 | 14 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `5.55e-17` | 64.6 |
-| `ordinary_n80` | 0.03 | 9 | 9 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 66.2 |
-| `ordinary_n80` | 0.1 | 6 | 6 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 74.8 |
-| `concentrated_leverage_n80` | 0.0001 | 75 | 77 | `+2.571e-04` | `0.00e+00` | `0.00e+00` | `5.55e-17` | 1179.0 |
-| `concentrated_leverage_n80` | 0.003 | 25 | 25 | `+0.000e+00` | `2.95e-09` | `5.61e-10` | `5.55e-17` | 407.8 |
-| `concentrated_leverage_n80` | 0.008 | 14 | 14 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 64.0 |
-| `concentrated_leverage_n80` | 0.03 | 9 | 9 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 67.9 |
-| `concentrated_leverage_n80` | 0.1 | 6 | 6 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 71.7 |
-| `clustered_n80` | 0.0001 | 74 | 75 | `+1.014e-05` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 2001.4 |
-| `clustered_n80` | 0.003 | 22 | 22 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 374.6 |
-| `clustered_n80` | 0.008 | 15 | 15 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 59.5 |
-| `clustered_n80` | 0.03 | 7 | 7 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 59.1 |
-| `clustered_n80` | 0.1 | 6 | 6 | `+0.000e+00` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 106.7 |
+The greatest absolute dense-grid differences were 2.20e-6 for the cutoff and 6.82e-8 for the p-value. At concentrated-leverage `avc=0.03`, the independently calibrated slope cutoff was 4.0528021. The solver returned 4.0537109.
 
-Notes:
-- At `avc = 0.0001`, SCPC automatically expands beyond the old `40`-cap to `q_sel = 75` (`ordinary_n80`, `concentrated_leverage_n80`) and `74` (`clustered_n80`), staying within `+2.571e-4` relative `L_loc` of the global `q in 1..79` minimum.
-- Conditional critical values across the `1.10`, `1.05`, and `1.025` meshes agree within `2.95e-09`, and conditional p-values agree within `5.55e-17`.
-
-### 2.2 Unit-Diameter Normalization & Geographic Inverse-Meter Conversion
-
-- **Euclidean `100x` coordinate scaling (`ordinary_n80`, `avc=0.03`):** `q` diff = `0`, max `p` diff = `1.110e-16`, `c0_phys` ratio = `100.0`, `|c0_norm - c0_norm_scaled| = 3.553e-15`.
-- **Chetty geographic OLS (`am ~ fracblack`, `n=709`, `avc=0.03`):** `distance_units = "meters"`, `rate_units = "1/m"`, `diameter = 8,446,806.096 m`, `c0_phys = 5.033364e-06 1/m`, `c0_norm = 42.515854` (`|c0_norm - c0_phys * diameter| = 0.0`), `q = 8`, `m_pts = 59`, runtime = `52.52 ms`.
+The ordinary fixture at `avc=0.03` retained its selected dimension and inference under a 100-fold coordinate rescaling. Both Chetty fits (`am ~ fracblack`, `n=709`) verified geographic units and `c0_phys * diameter = c0_norm` at relative tolerance 1e-14. Their slope p-values were 0.009530 for exact SCPC and 0.009091 for Nyström.
 
 ---
 
@@ -58,7 +48,7 @@ Notes:
 
 Evaluated across `ordinary_n80`, `clustered_n80` (8 clusters, SD `0.02`), `close_pair_n80` (pair separation `1e-4`), and `chetty_n709` (`am`, `lon`/`lat`) at `B = 100,000` inference and tuning draws (`seed = 42` for baseline `1.10` Rust timing and shared `e_inf` with descending eigenvectors `evecs[:, -q:][:, ::-1]` for the `1.10` vs `1.05` density comparison).
 
-| Geometry | `n` | `m_1.10` | `m_1.05` | `p_1.10` | `p_1.05` | `|p_1.10 - p_1.05|` | `cv05_1.10` | `cv05_1.05` | `|cv05_1.10 - cv05_1.05|` | Rust `B=100k` time (s) |
+| Geometry | `n` | `m_1.10` | `m_1.05` | `p_1.10` | `p_1.05` | Absolute p-value delta | `cv05_1.10` | `cv05_1.05` | Absolute cutoff delta | Rust `B=100k` time (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `ordinary_n80` | 80 | 64 | 123 | 0.299167 | 0.299167 | `0.00e+00` | 1.029522 | 1.029522 | `0.00e+00` | 0.053 |
 | `clustered_n80` | 80 | 62 | 118 | 0.040730 | 0.040730 | `0.00e+00` | 1.042420 | 1.042420 | `0.00e+00` | 0.056 |
@@ -69,21 +59,43 @@ Conclusion: Increasing the I(0) nuisance mesh from ratio `1.10` (`59–110` poin
 
 ---
 
-## 4. V08 — Half-Life Search Gate (`B = 100,000`, `q = 15`, `seed = 42`, `normdist = True`)
+## 4. V08 — Half-Life Search Gate
 
-Compared the 0.6.0 uniform log-`h` search (`run_spur_halflife`: 8 probes/doubling + 20-step bisections) against two alternatives executed inside `v08_release_gate_060_vs_050_vs_oracle` (`crates/spatial-core/src/spur_op/tests.rs`) through the same `PreparedHalfLife` evaluator:
-- **Shipped 0.5.0 schedule (`spec/0.5.0/README.md`):** 256-step `t`-grid (`h / (1 + h)`), 16 close-pair and 16 large-scale logarithmic probes, 3 adaptive midpoint refinement rounds on sign-changing or borderline (`|p - 0.05| <= 0.03`) intervals, and 20-step bisection.
-- **Dense oracle schedule:** 24 uniform log-`h` probes/doubling (`782–949` total probes + 20-step bisections).
+Run `cargo test -p spatial-core --release v08_release_gate -- --ignored --nocapture`. Each schedule uses the same point-null implementation, basis, quadrature, draws and exact acceptance rule at `q=15`, `B=100,000`, `seed=42`, and 95% confidence.
 
-| Geometry | 0.6.0 Evals (Time s) | 0.6.0 Omitted / Gaps | Comps | Shipped 0.5.0 Evals (Time s) | 0.5.0 Omitted / Gaps | Dense Oracle Pts (Time s) |
-| --- | --- | ---: | ---: | --- | ---: | --- |
-| `ordinary_n80` | `276` (2.39) | `0 / 0` | 1 | `392` (3.69) | `0 / 0` | `782` (6.28) |
-| `clustered_n80` | `285` (2.76) | `0 / 0` | 1 | `413` (4.17) | `0 / 0` | `808` (7.36) |
-| `close_pair_n80` | `332` (4.50) | `0 / 0` | 1 | `356` (5.23) | `0 / 0` | `949` (11.97) |
-| `borderline_matern_exp_n80` | `276` (2.53) | `0 / 0` | 1 | `391` (3.89) | `0 / 0` | `782` (6.65) |
-| `chetty_n709` | `287` (3.03) | `0 / 0` | 1 | `1107` (10.85) | `0 / 0` | `815` (7.98) |
+- The 0.5.0 replay uses the schedule at `c41aaaca`. It combines the 256-step compact grid with 8 probes per doubling below its first interior point and 4 above its last. It uses three adaptive rounds on eligible same-decision intervals, then bisects crossing brackets to the original width tolerance.
+- The 0.6.0 schedule uses 8 probes per doubling between `d_min/32` and `10^6`, with exact zero and infinity and 20 bisection steps.
+- The dense comparison uses 24 probes per doubling over that log range plus 256 uniform compact-scale steps and 24 bisection steps.
 
-Notes: Both 0.6.0 and the shipped 0.5.0 schedule attain `0` omitted dense accepted probes and `0` missed rejection gaps across all five geometries, while 0.6.0 eliminates multi-round adaptive unpredictability and finishes in `2.39s–4.50s` (`276–332` evals vs `356–1,107` evals / `3.69s–10.85s` under the 0.5.0 schedule).
+Each schedule found one component in every fixture. The columns for omissions and gaps count accepted dense probes outside the detected set and rejected dense probes inside it. Elapsed times are local observations and include preparation.
+
+| Geometry | 0.6.0 evals (s) | Omitted / gaps | 0.5.0 evals (s) | Omitted / gaps | Dense evals (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 276 (2.64) | 0/0 | 566 (5.62) | 0/0 | 1041 (9.66) |
+| Clustered | 285 (3.83) | 0/0 | 668 (8.10) | 0/0 | 1067 (16.58) |
+| Close pair | 332 (5.47) | 0/0 | 2094 (28.94) | 0/0 | 1208 (17.70) |
+| Borderline Matérn/exp | 276 (3.21) | 0/0 | 617 (7.33) | 0/0 | 1041 (10.74) |
+| Chetty | 287 (3.22) | 0/0 | 2106 (22.51) | 0/0 | 1074 (18.42) |
+
+For the ordinary fixture, the component runs from exact zero to the upper bracket bound. For the other fixtures it runs from the lower bracket bound to exact infinity. The table gives compactified bounds `t`, normalized half-lives `h_norm = t/(1-t)`, and physical half-lives `h_phys = diameter * h_norm`, in coordinate units for the synthetic fixtures and meters for Chetty. The test prints unrounded brackets and component bounds.
+
+| Geometry | Schedule | Compactified `t` | Normalized `h` | Physical `h` |
+| --- | --- | --- | --- | --- |
+| Ordinary | 0.6.0 | [0.15214815425, 0.15214816485] | [0.17945134520, 0.17945135995] | [0.23052065788, 0.23052067682] |
+| Ordinary | 0.5.0 | [0.15214812756, 0.15214815736] | [0.17945130807, 0.17945134952] | [0.23052061017, 0.23052066343] |
+| Ordinary | Dense | [0.15214815497, 0.15214815515] | [0.17945134621, 0.17945134645] | [0.23052065917, 0.23052065948] |
+| Clustered | 0.6.0 | [0.11564710705, 0.11564711532] | [0.13077031576, 0.13077032633] | [0.11590213680, 0.11590214617] |
+| Clustered | 0.5.0 | [0.11564710736, 0.11564713717] | [0.13077031615, 0.13077035426] | [0.11590213715, 0.11590217093] |
+| Clustered | Dense | [0.11564710964, 0.11564710976] | [0.13077031907, 0.13077031922] | [0.11590213974, 0.11590213987] |
+| Close pair | 0.6.0 | [0.08295682223, 0.08295682847] | [0.09046119555, 0.09046120297] | [0.11620517131, 0.11620518084] |
+| Close pair | 0.5.0 | [0.08295682073, 0.08295685053] | [0.09046119376, 0.09046122920] | [0.11620516901, 0.11620521453] |
+| Close pair | Dense | [0.08295682427, 0.08295682440] | [0.09046119797, 0.09046119813] | [0.11620517442, 0.11620517462] |
+| Borderline Matérn/exp | 0.6.0 | [0.07073563236, 0.07073563772] | [0.07612003088, 0.07612003708] | [0.09778271417, 0.09778272214] |
+| Borderline Matérn/exp | 0.5.0 | [0.07073563337, 0.07073566318] | [0.07612003205, 0.07612006657] | [0.09778271568, 0.09778276001] |
+| Borderline Matérn/exp | Dense | [0.07073563534, 0.07073563545] | [0.07612003433, 0.07612003446] | [0.09778271860, 0.09778271877] |
+| Chetty | 0.6.0 | [0.03770728162, 0.03770728472] | [0.03918483524, 0.03918483859] | [330986.705164, 330986.733443] |
+| Chetty | 0.5.0 | [0.03770726919, 0.03770729899] | [0.03918482182, 0.03918485400] | [330986.591786, 330986.863635] |
+| Chetty | Dense | [0.03770728234, 0.03770728241] | [0.03918483602, 0.03918483609] | [330986.711759, 330986.712332] |
 
 ---
 
@@ -91,15 +103,19 @@ Notes: Both 0.6.0 and the shipped 0.5.0 schedule attain `0` omitted dense accept
 
 ### 5.1 Subspace Projector & `L(q)` Gate (`avc = 0.03`, `q = 8`)
 
-Compared actual `A_r^{-1/2} = diag(lambda_r^{-1/2})` local scaling against block-mean eigenvalue averaging inside `64 * eps * m * lambda_max` tie blocks:
+Compared actual `A_r^{-1/2} = diag(lambda_r^{-1/2})` local scaling against block-mean eigenvalue averaging inside the tested tie blocks:
 
-| Case | `n` | `m` | `tol` | `min_gap` | `||P(A_r^{-1/2}) - P(block_mean)||_F` | `L(A_r^{-1/2})` | `L(block_mean)` | `|dL|` |
+| Case | `n` | `m` | `tol` | `min_gap` | Frobenius distance between projectors | `L(A_r^{-1/2})` | `L(block_mean)` | Absolute length delta |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `exact_tied_6x6` | 36 | 36 | `9.186e-13` | `0.0` | `3.041e-15` | 1.872735139 | 1.872735139 | `0.0` |
 | `near_tied_1e14_6x6` | 36 | 36 | `9.186e-13` | `3.619e-14` | `3.864e-15` | 1.872735139 | 1.872735139 | `1.110e-15` |
 | `general_n80_m32` | 80 | 32 | `9.322e-13` | `1.219e-02` | `0.0` | 1.887118784 | 1.887118784 | `0.0` |
 
-### 5.2 Chetty Nyström vs Exact (`n = 709`, `am ~ fracblack`, `lon`/`lat`, `landmarks = 150`, `samples = 10`, `seed = 7`)
+### 5.2 Partial landmarks with tied local eigenvalue blocks
+
+The Rust test `v09_partial_landmarks_with_near_tied_local_spectra` uses two concentric four-point subsets, each containing four of eight sites. Both local operators retain the leading near-tied block at `q=2`. It independently constructs the pooled projector by dense cross-kernel multiplication and compares actual local scaling with block-mean scaling. The production projector's Frobenius distance from the dense actual-scaling projector was 6.167e-16. The change from block-mean scaling was 5.472e-13. Both expected-length objectives were 3.747346905 at displayed precision.
+
+### 5.3 Chetty Nyström vs Exact (`n = 709`, `am ~ fracblack`, `lon`/`lat`, `landmarks = 150`, `samples = 10`, `seed = 7`)
 
 - **Exact SCPC:** `q = 8`, `se = 5.342853`, `cv_95 = 3.291016`, `p = 0.009530`
 - **Nyström SCPC:** `q = 8`, `se = 5.251014`, `cv_95 = 3.316406`, `p = 0.009091`, runtime = `67.45 ms`
@@ -136,7 +152,7 @@ Stata's `~1e-7` relative differences on `coef`, `se`, `c_end`, and half-life end
 ### Intended Methodological Differences from 0.5.0 / Legacy Fixtures
 
 1. **Unified single-solve `1.10` log-rate mesh & `K(infinity)`:** Replaces the legacy 0.5.0 multi-table lookup / fixed dense grids with the single exact-endpoint mesh `[c0, max(c0, 36/d_min)]` (`<= 512` steps) plus `K(infinity)` for both SCPC and SPUR `I(0)`.
-2. **True Brownian geometry & complete-block invariance:** Uses the unit-diameter centered Brownian covariance `-0.5 P (D / Delta) P` with symmetric `Omega^{1/2}` coloring (replacing non-orthogonal Cholesky coloring and eliminating eigenvector orientation artifacts) and expands `q` to complete tied blocks under `64 * eps * m_op * lambda_max`.
+2. **True Brownian geometry & complete-block invariance:** Uses the unit-diameter centered Brownian covariance `-0.5 P (D / Delta) P` with symmetric `Omega^{1/2}` coloring (replacing non-orthogonal Cholesky coloring and eliminating eigenvector orientation artifacts) and expands `q` to complete tied blocks under the shared rank and gap rules in the numerical profile.
 3. **SPUR `I(0)` / `I(1)` normalization and tuning:** Normalizes covariance shapes by trace (`Omega / tr(Omega)`), performs 20-candidate bounded strength tuning in `[0, 1]` with `B_tune = 100,000` independent tuning draws by default, and enforces uninformative-family detection (`PointNull` on degenerate `I(1)` alternatives, `UninformativeWithinProfile` when shape separation is within tolerance).
 4. **Half-life uniform log-`h` search and exact endpoints:** Replaces the coarse `0.5.0` grid with 8 uniform log-`h` probes per doubling on `[max(d_min/32, ...), ...]` plus 20-step bisections, explicit `exact_zero` / `exact_inf` evaluation, and explicit `heuristic_complete` status rather than implying certified continuity.
 5. **Physical coordinate & rate units:** Reports geographic distances in exact great-circle arc `meters` (radius `6,371,008.8 m`) and decay rates in `1/m`; reports Euclidean inputs in canonical `input_units` / `1/input_units`.
@@ -145,13 +161,19 @@ Stata's `~1e-7` relative differences on `coef`, `se`, `c_end`, and half-life end
 
 ## 7. Automated Verification Summary
 
-- **Rust workspace & core checks:**
-  - `cargo fmt --all -- --check`
-  - `cargo clippy --workspace --exclude spatial-r --all-targets --release -- -D warnings`
-  - `cargo test --workspace --release --exclude spatial-r` (`spatial-core`, `spec_060_verification`, `spatial-stata`)
-  - `cargo test -p spatial-core --release --features portable`
-  - `cargo test -p spatial-r --release`
-- **Host integration suites:**
-  - Python: `pytest tests/python` — `29 passed`; reproducible V04 gate driver `scripts/validate_v04_scpc.py` (passed); V08 gate via `cargo test -p spatial-core --release v08_release_gate -- --ignored` (passed)
-  - R: `Rscript r/spatialSpur/tests/installed.R` + `gctorture(TRUE)` `spurhalflife` smoke test + CRAN source archive (`3.49 MB`) — passed
-  - Stata: `stata-se -b do tests/stata/installed.do` — `Stata installed integration checks passed`
+| Check | Observed result |
+| --- | --- |
+| `cargo fmt --all -- --check` and release Clippy with warnings denied | Both passed |
+| `cargo test --workspace --release --exclude spatial-r` | 129 passed, 0 failed, 3 ignored |
+| `cargo test -p spatial-core --release --features portable` | 114 passed, 0 failed, 3 ignored |
+| `cargo test -p spatial-r --release` | 5 passed, 0 failed, 0 ignored |
+| `pytest tests/python` with current dependencies | 34 passed, 0 failed, 0 skipped |
+| `pytest tests/python` with Statsmodels 0.14.4 and SciPy 1.15.3 | 28 passed, 0 failed, 6 skipped because PyFixest was absent |
+| R installed integration and calibration under `gctorture(TRUE)` | 1 installed integration script and 1 smoke check passed |
+| Stata installed integration | 1 installed integration script passed |
+| Cross-host Chetty parity with shared draws | 52 fits per host passed across Python, R, and Stata |
+| V04 SCPC grid and prefix gate | 15 fixture/correlation combinations and 2 Chetty fits passed |
+| V08 half-life release gate | 1 gate passed across 5 fixtures |
+| V11 release benchmarks | 2 passed, 0 failed |
+
+The default Rust suites leave the V08 release gate and both V11 benchmarks for explicit runs. The installed R and Stata scripts stop on assertion failure and report success for the whole script.
