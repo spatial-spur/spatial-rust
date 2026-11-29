@@ -448,7 +448,10 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
     if !flavor.is_residual() && (k_x_raw != 0 || include_intercept) {
         return Err(format!("{ctx} requires k_x_raw=0 and include_intercept=0"));
     }
-    if flavor.is_residual() && k_x_raw + usize::from(include_intercept) == 0 {
+    let k_x_checked = k_x_raw
+        .checked_add(usize::from(include_intercept))
+        .ok_or_else(|| format!("{ctx} regressor count overflow"))?;
+    if flavor.is_residual() && k_x_checked == 0 {
         return Err(format!(
             "{ctx} requires at least one regressor or intercept"
         ));
@@ -468,7 +471,11 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
         ctx,
     )?;
 
-    let obs = check_plugin_vars(d + 1 + k_x_raw, ctx)?;
+    let expected_vars = d
+        .checked_add(1)
+        .and_then(|v| v.checked_add(k_x_raw))
+        .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
+    let obs = check_plugin_vars(expected_vars, ctx)?;
     let n = obs.len();
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
@@ -568,7 +575,10 @@ fn parse_hl_common(
         ));
     }
     require_non_empty(emat_path, "emat_path", ctx)?;
-    let obs = check_plugin_vars(d + 1, ctx)?;
+    let expected_vars = d
+        .checked_add(1)
+        .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
+    let obs = check_plugin_vars(expected_vars, ctx)?;
     let n = obs.len();
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
@@ -834,7 +844,11 @@ pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
         parse_spur_metric(d, latlong)?
     };
     let cl_vars = usize::from(has_cluster);
-    let expected_vars = d + cl_vars + 2 * n_y;
+    let expected_vars = n_y
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(cl_vars))
+        .and_then(|v| v.checked_add(d))
+        .ok_or_else(|| format!("{CTX} varlist count overflow"))?;
     let actual_vars = plugin_var_count();
     if actual_vars != expected_vars {
         return Err(format!(
@@ -918,16 +932,27 @@ pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
         CTX,
     )?;
 
-    let n_vars_tr = 1 + k_x_raw;
-    let obs = check_plugin_vars(d + 2 * n_vars_tr, CTX)?;
+    let n_vars_tr = 1usize
+        .checked_add(k_x_raw)
+        .ok_or_else(|| format!("{CTX} regressor count overflow"))?;
+    let expected_vars = n_vars_tr
+        .checked_mul(2)
+        .and_then(|v| d.checked_add(v))
+        .ok_or_else(|| format!("{CTX} varlist count overflow"))?;
+    let obs = check_plugin_vars(expected_vars, CTX)?;
     let n = obs.len();
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let y_and_x = read_var_matrix(&obs, 1 + d, n_vars_tr, "spur variables (depvar indepvars)")?;
     let draws = resolve_stata_spur_draws(q, nrep, nrep_tune_raw, args[7], args[9], args[10])?;
 
-    let k_x = k_x_raw + usize::from(include_intercept);
+    let k_x = k_x_raw
+        .checked_add(usize::from(include_intercept))
+        .ok_or_else(|| format!("{CTX} regressor count overflow"))?;
+    let x_len = n
+        .checked_mul(k_x)
+        .ok_or_else(|| format!("{CTX} regressor matrix dimensions overflow"))?;
     let mut y = Vec::with_capacity(n);
-    let mut x_in = Vec::with_capacity(n * k_x);
+    let mut x_in = Vec::with_capacity(x_len);
     for row in y_and_x.chunks_exact(n_vars_tr) {
         y.push(row[0]);
         if include_intercept {
@@ -1093,30 +1118,49 @@ mod tests {
         .unwrap_err()
         .contains("level must lie strictly in (0, 100)"));
 
+        assert!(dispatch(&[
+            "spur_halflife_point",
+            "18446744073709551615",
+            "0",
+            "15",
+            "100",
+            "42",
+            "1",
+            "0.5",
+            "95",
+            "-1",
+            "_",
+            "out"
+        ])
+        .unwrap_err()
+        .contains("overflow"));
+
         // Invalid transform combinations
         assert!(dispatch(&["spur_transform", "2", "iso", "1", "0", "0", "1", "-1"]).is_err());
         assert!(dispatch(&["spur_transform", "2", "cluster", "0", "-1", "0", "1", "-1"]).is_err());
         assert!(dispatch(&["spur_transform", "2", "bogus", "0", "-1", "0", "1", "-1"]).is_err());
 
-        // Invalid pipeline k_x_raw=0
-        assert!(dispatch(&[
-            "spur_pipeline",
-            "2",
-            "0",
-            "1",
-            "1",
-            "15",
-            "100",
-            "-1",
-            "42",
-            "-1",
-            "_",
-            "_",
-            "d",
-            "c",
-            "t"
-        ])
-        .is_err());
+        // Invalid pipeline k_x_raw=0 or overflowing usize::MAX
+        for bad_kx in ["0", "18446744073709551615"] {
+            assert!(dispatch(&[
+                "spur_pipeline",
+                "2",
+                bad_kx,
+                "1",
+                "1",
+                "15",
+                "100",
+                "-1",
+                "42",
+                "-1",
+                "_",
+                "_",
+                "d",
+                "c",
+                "t"
+            ])
+            .is_err());
+        }
     }
 
     #[test]

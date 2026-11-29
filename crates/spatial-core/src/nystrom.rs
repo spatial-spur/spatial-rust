@@ -36,14 +36,24 @@ pub(crate) fn generate_landmarks(
     size: usize,
     samples: usize,
     seed: u32,
-) -> Vec<Vec<usize>> {
-    if size >= n {
-        return vec![(0..n).collect()];
+) -> Result<Vec<Vec<usize>>, CoreError> {
+    if samples == 0 || size == 0 {
+        return Err(CoreError::invalid_input(
+            "invalid Nystrom landmark or sampling parameters",
+        ));
     }
+    if size >= n {
+        return Ok(vec![(0..n).collect()]);
+    }
+    let _ = checked_len(&[samples, size])?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(samples)
+        .map_err(|_| CoreError::resource_limit("Nystrom landmark subset allocation failed"))?;
     let mut rng = rng_for_stream(seed, RngStream::NystromSubsets);
-    (0..samples)
-        .map(|_| sample_without_replacement(n, size, &mut rng))
-        .collect()
+    for _ in 0..samples {
+        out.push(sample_without_replacement(n, size, &mut rng));
+    }
+    Ok(out)
 }
 
 /// Controls the landmark Nyström approximation.
@@ -80,7 +90,7 @@ pub fn landmark_basis(
     let geom = UnitDiameterGeometry::new(coords, n, width, metric, false)?;
     let cal = crate::calibration::calibrate_geometry(&geom, request.avc)?;
     let l = request.landmarks.min(n);
-    let subsets = generate_landmarks(n, l, request.samples, request.seed);
+    let subsets = generate_landmarks(n, l, request.samples, request.seed)?;
     landmark_basis_prepared(
         &geom,
         &subsets,
@@ -137,7 +147,7 @@ pub(crate) fn landmark_basis_prepared(
 
     let pairs = checked_len(&[m, m - 1])? / 2;
     let samples = subsets.len();
-    let mut sub_distances = vec![0.0; checked_len(&[samples, pairs])?];
+    let mut sub_distances = crate::zeroed(&[samples, pairs], "landmark pairwise distances")?;
     if !crate::threads::use_parallel() || samples == 1 {
         for (block, subset) in sub_distances.chunks_exact_mut(pairs).zip(subsets) {
             let mut k = 0;
@@ -358,9 +368,10 @@ pub(crate) fn combine_landmarks(
     let eigen = basis::symmetric_eigenpairs_with_op_size(&gram, columns, retained, n)?;
     let mut blocks = positive_blocks(&eigen.values, eigen.next_value, n);
     let rank = blocks.ends.last().copied().unwrap_or(0);
-    let mut weights = vec![(n as f64).sqrt().recip(); checked_len(&[n, q + 1])?];
+    let mut weights = crate::zeroed(&[n, q + 1], "landmark weights")?;
+    let col0 = (n as f64).sqrt().recip();
     for row in weights.chunks_exact_mut(q + 1) {
-        row[1..].fill(0.0);
+        row[0] = col0;
     }
     if rank == 0 {
         if blocks.cutoff_tied {
@@ -489,9 +500,9 @@ mod tests {
 
     #[test]
     fn landmark_sampling_is_reproducible_and_without_replacement() {
-        let subsets = generate_landmarks(16, 8, 3, 42);
-        assert_eq!(subsets, generate_landmarks(16, 8, 3, 42));
-        assert_ne!(subsets, generate_landmarks(16, 8, 3, 43));
+        let subsets = generate_landmarks(16, 8, 3, 42).unwrap();
+        assert_eq!(subsets, generate_landmarks(16, 8, 3, 42).unwrap());
+        assert_ne!(subsets, generate_landmarks(16, 8, 3, 43).unwrap());
         for subset in subsets {
             assert_eq!(
                 subset
@@ -533,7 +544,7 @@ mod tests {
         let geom =
             UnitDiameterGeometry::new(&coords, n, 2, Metric::GreatCircleLonLat, true).unwrap();
         let cal = crate::calibration::calibrate_geometry(&geom, 0.1).unwrap();
-        let subsets = generate_landmarks(n, n, 1, 7);
+        let subsets = generate_landmarks(n, n, 1, 7).unwrap();
         let lb =
             landmark_basis_prepared(&geom, &subsets, cal.c_norm, cal.c_phys, 3, false).unwrap();
         let dm = geom.dense_norm_matrix().unwrap();
@@ -672,5 +683,14 @@ mod tests {
         assert_eq!(blocks2.ends, vec![2]);
         assert!(!blocks2.cutoff_tied);
         assert_eq!(meta2.q_effective, 2);
+    }
+
+    #[test]
+    fn generate_landmarks_rejects_zero_and_huge_samples() {
+        let err_zero = generate_landmarks(10, 12, 0, 1).unwrap_err();
+        assert_eq!(err_zero.kind(), crate::ErrorKind::InvalidInput);
+        let huge = isize::MAX as usize / std::mem::size_of::<Vec<usize>>() + 1;
+        let err_huge = generate_landmarks(20, 1, huge, 1).unwrap_err();
+        assert_eq!(err_huge.kind(), crate::ErrorKind::ResourceLimit);
     }
 }

@@ -72,7 +72,13 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let n_obs = rows.len();
     let nx = p - usize::from(has_cons);
     let cluster_cols = usize::from(cluster);
-    if plugin_var_count() != d + 1 + cluster_cols + nx + excluded {
+    let expected_vars = d
+        .checked_add(1)
+        .and_then(|v| v.checked_add(cluster_cols))
+        .and_then(|v| v.checked_add(nx))
+        .and_then(|v| v.checked_add(excluded))
+        .ok_or_else(|| "fitted input variable count overflow".to_string())?;
+    if plugin_var_count() != expected_vars {
         return Err("fitted input variables and regression columns disagree".into());
     }
     let coords = read_var_matrix(&rows, 1, d, "spatial coordinates")?;

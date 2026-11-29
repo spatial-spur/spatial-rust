@@ -1211,7 +1211,7 @@ fn run_scpc_with_projection(
             samples,
         } => {
             let m = landmarks.min(n);
-            (false, m - 1, Some(generate_landmarks(n, m, samples, seed)))
+            (false, m - 1, Some(generate_landmarks(n, m, samples, seed)?))
         }
     };
 
