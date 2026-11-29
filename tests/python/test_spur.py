@@ -1,4 +1,5 @@
 import warnings
+from itertools import product
 
 import numpy as np
 import pandas as pd
@@ -169,19 +170,24 @@ def test_i1_gaussian_calibration_against_independent_angular_ratio():
 
     rng = np.random.default_rng(713)
     d = pd.DataFrame(rng.normal(size=(36, 3)), columns=["a", "b", "y"])
-    normals = rng.standard_normal((8, 253))
+    # Dense and native eigensolvers may choose opposite eigenvector signs.
+    # Complete sign orbits give both providers the same finite-draw ranks.
+    signs = np.array(list(product((-1.0, 1.0), repeat=4)))
+    inference, tuning = [
+        (draws * signs).reshape(-1, 4).T for draws in rng.standard_normal((2, 16, 1, 4))
+    ]
     result = spurtest_i1(
         "y",
         d,
         coords_euclidean=["a", "b"],
         q=4,
         nthreads=1,
-        draws=normals[:4],
-        tuning_draws=normals[4:],
+        draws=inference,
+        tuning_draws=tuning,
     )
     dmat = distances(d[["a", "b"]].to_numpy())
     rate = np.inf if result.alternative_is_exact_limit else result.c_a_norm
-    lr, pvalue, cutoffs = i1_calibration(d.y.to_numpy(), dmat, 4, rate, normals[:4])
+    lr, pvalue, cutoffs = i1_calibration(d.y.to_numpy(), dmat, 4, rate, inference)
     assert result.pvalue == pvalue
     np.testing.assert_allclose(result.lr, lr, rtol=1e-11)
     np.testing.assert_allclose(result.cvalue, cutoffs, rtol=1e-11)
