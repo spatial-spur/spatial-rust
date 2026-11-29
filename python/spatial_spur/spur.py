@@ -1015,7 +1015,7 @@ def standardize(data: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
     """Center and scale columns using their sample standard deviations."""
     _require_dataframe(data)
     if isinstance(columns, str):
-        raise ValueError("columns must be a sequence of column names")
+        raise ValueError("columns must be a sequence of column names")  # noqa: TRY004
     cols = list(columns)
     missing = [col for col in cols if col not in data]
     if missing:

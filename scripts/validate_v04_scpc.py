@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Reproducible V04 SCPC full-prefix (q = 1..79) and mesh validation gate."""
 
 from __future__ import annotations
@@ -9,8 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import statsmodels.formula.api as smf
 import spatial_spur
+import statsmodels.formula.api as smf
 from scipy.optimize import brentq, minimize_scalar
 from scipy.special import gammaln
 
@@ -36,8 +35,8 @@ def _worst_cv(omegas):
 
     for om in omegas:
 
-        def objective(c):
-            return rejection(om, c) - ALPHA
+        def objective(c, omega=om):
+            return rejection(omega, c) - ALPHA
 
         if objective(cv) > 0:
             hi = max(1.0, cv * 2)
