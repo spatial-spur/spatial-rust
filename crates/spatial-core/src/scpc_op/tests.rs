@@ -8,6 +8,87 @@ fn run_scpc(req: ScpcRequest<'_>) -> Result<ScpcOutput, CoreError> {
     run_scpc_prepared(req, None)
 }
 
+#[test]
+fn v09_partial_landmarks_with_near_tied_local_spectra() {
+    let (n, m, q) = (8, 4, 2);
+    let stretch = 1.0 + 8e-12;
+    let coords = [
+        stretch, 0.0, 0.0, 1.0, -stretch, 0.0, 0.0, -1.0,
+        2.0 * stretch, 0.0, 0.0, 2.0, -2.0 * stretch, 0.0, 0.0, -2.0,
+    ];
+    let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, false).unwrap();
+    let mesh = DecayMesh::build(&geom, 0.2, false).unwrap();
+    let cal = mesh.summary.calibration.unwrap();
+    let subsets: Vec<Vec<_>> = vec![(0..m).collect(), (m..n).collect()];
+    // Both subsets omit half the sites, including when the shortcut is allowed.
+    let actual = landmark_basis_prepared(&geom, &subsets, cal.c_norm, cal.c_phys, q, true).unwrap();
+    assert_eq!(actual.candidates, vec![2]);
+    assert_eq!(actual.metadata.retained_tie_count, 1);
+
+    let mut weighted_pool = vec![0.0; n * n];
+    let mut block_mean_pool = vec![0.0; n * n];
+    let geom_ref = &geom;
+    for subset in &subsets {
+        let local_dist: Vec<_> = subset.iter().flat_map(|&i| {
+            subset.iter().map(move |&j| geom_ref.dist_norm(i, j))
+        }).collect();
+        let local = scpc_basis_with_op_size(&local_dist, m, cal.c_norm, q, m).unwrap();
+        assert_eq!(local.candidates, vec![2]);
+        let lambda = &local.eigenvalues;
+        let gap = lambda[0] - lambda[1];
+        assert!(gap > 1e-14 && gap < crate::basis::eigen_gap_tolerance(lambda[0], m));
+        let mean = (lambda[0] + lambda[1]) / 2.0;
+        for (spectrum, pool) in [(lambda.as_slice(), &mut weighted_pool), (&[mean, mean], &mut block_mean_pool)] {
+            let mut columns: Vec<Vec<f64>> = spectrum.iter().enumerate().map(|(j, &value)| {
+                (0..n).map(|i| {
+                    let cross_product: f64 = subset.iter().enumerate().map(|(k, &s)| {
+                        (-cal.c_norm * geom.dist_norm(i, s)).exp() * local.weights[k * (q + 1) + 1 + j]
+                    }).sum();
+                    cross_product / value.sqrt()
+                }).collect()
+            }).collect();
+            for col in &mut columns {
+                let mean = col.iter().sum::<f64>() / n as f64;
+                col.iter_mut().for_each(|v| *v -= mean);
+            }
+            let mass: f64 = columns.iter().flatten().map(|v| v * v).sum();
+            for (i, row) in pool.chunks_exact_mut(n).enumerate() {
+                for (j, entry) in row.iter_mut().enumerate() {
+                    *entry += columns.iter().map(|col| col[i] * col[j]).sum::<f64>() / mass;
+                }
+            }
+        }
+    }
+    let pool_weights = |pool: &[f64]| {
+        let eigen = crate::basis::symmetric_eigenpairs(pool, n, q).unwrap();
+        (0..n).flat_map(|i| [(n as f64).sqrt().recip(), eigen.vectors[i], eigen.vectors[n + i]]).collect::<Vec<_>>()
+    };
+    let weighted = pool_weights(&weighted_pool);
+    let block_mean = pool_weights(&block_mean_pool);
+    let projector = |w: &[f64]| {
+        (0..n).flat_map(|i| (0..n).map(move |j| {
+            (1..=q).map(|k| w[i * (q + 1) + k] * w[j * (q + 1) + k]).sum::<f64>()
+        })).collect::<Vec<_>>()
+    };
+    let diff = |w: &[f64], other: &[f64]| {
+        scaled_norm(projector(w).into_iter().zip(projector(other)).map(|(a, b)| a - b))
+    };
+    let error = diff(&actual.weights, &weighted);
+    let mean_difference = diff(&weighted, &block_mean);
+    let width = q + 1;
+    let omegas = project_mesh_omegas(&geom, &[&actual.weights, &block_mean], &[width; 2], &mesh.rates_norm).unwrap();
+    let expected_length = |om: &[f64]| {
+        let selected = select_final_q(om, width, &[q], 1e-7).unwrap().unwrap();
+        selected.solution.cv * (std::f64::consts::PI / 8.0).sqrt()
+    };
+    let length_actual = expected_length(&omegas[0]);
+    let length_mean = expected_length(&omegas[1]);
+    println!("V09 partial landmarks n={n} m={m} q={q} projector error={error:.3e} block-mean delta={mean_difference:.3e} L(actual)={length_actual:.9} L(mean)={length_mean:.9}");
+    assert!(error < 1e-13);
+    assert!(mean_difference < 1e-10);
+    assert!((length_actual - length_mean).abs() < 1e-7);
+}
+
 fn ln_gamma_test(z: f64) -> f64 {
     const COEFFS: [f64; 9] = [
         0.9999999999998099,
