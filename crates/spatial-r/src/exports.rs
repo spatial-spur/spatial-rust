@@ -807,6 +807,18 @@ unsafe fn run_spur_test_r_impl(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn wrap__rust_canonical_lonlat(coords: SEXP) -> SEXP {
+    wrap_call(|| {
+        let coords = as_f64_matrix(coords, "coords")?;
+        let (n, d) = (coords.nrows, coords.ncols);
+        let rows = col_major_to_row_major(coords.data, n, d)?;
+        let canonical =
+            spatial_core::distance::canonical_coordinates(&rows, n, d, Metric::GreatCircleLonLat)?;
+        Ok(make_real_matrix_col_major_from_row_major(&canonical, n, d)?)
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn wrap__rust_build_info() -> SEXP {
     wrap_call(|| {
         let mut b = RListBuilder::new();

@@ -219,15 +219,7 @@
 .canonical_coordinates <- function(coords, geographic) {
   coords <- .real_matrix(coords, "Coordinates")
   if (geographic) {
-    if (ncol(coords) != 2L || any(abs(coords[, 2L]) > 90)) {
-      stop("Geographic coordinates require longitude and latitude within [-90, 90]",
-           call. = FALSE)
-    }
-    longitude <- coords[, 1L]
-    wrap <- longitude < -180 | longitude >= 180
-    longitude[wrap] <- (longitude[wrap] + 180) %% 360 - 180
-    longitude[abs(coords[, 2L]) == 90] <- 0
-    coords[, 1L] <- longitude
+    coords[] <- .handle_native_result(.Call(wrap__rust_canonical_lonlat, coords))
   }
   coords
 }

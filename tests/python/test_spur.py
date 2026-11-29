@@ -90,6 +90,21 @@ def test_pipeline_and_residual_diagnostics_preserve_formula_terms():
     ]
     assert result.levels.observations.equals(data.index.delete(14))
     assert "h_squared(x)" in result.transformed_data
+    transform_options = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    separate = spurtransform(formula, data, **transform_options)
+    columns = result.transformed_data.columns[len(data.columns) :]
+    assert separate.columns[len(data.columns) :].equals(columns)
+    np.testing.assert_allclose(
+        separate.loc[result.observations, columns], result.transformed_data[columns]
+    )
+    no_intercept = spurtransform("y ~ 0 + C(group) + x", data, **transform_options)
+    assert no_intercept.columns[len(data.columns) :].tolist() == [
+        "h_y",
+        "h_C(group)[a]",
+        "h_C(group)[b]",
+        "h_C(group)[c]",
+        "h_x",
+    ]
     direct = spurtest_i1resid(formula, data, **options)
     assert direct.pvalue == result.tests["i1resid"].pvalue
     np.testing.assert_allclose(direct.lr, result.tests["i1resid"].lr)
@@ -102,6 +117,34 @@ def test_pipeline_and_residual_diagnostics_preserve_formula_terms():
     assert spurtest_i0resid("y ~ 0 + C(group) + x", data, **options).n_obs == len(clean_row_check)
     with pytest.raises(ValueError, match="separable nonzero constant"):
         spur("y ~ 0 + C(group) + x", data, **options)
+
+
+def test_spurtransform_fits_stateful_terms_on_the_spatial_sample():
+    rng = np.random.default_rng(654)
+    data = pd.DataFrame(rng.normal(size=(40, 3)), columns=["s", "y", "x"])
+    data.index = pd.Index([f"row-{i}" for i in range(len(data))], name="id")
+    data["group"] = np.tile(["a", "b"], 20)
+    excluded = data.index[5]
+    data.loc[excluded, ["s", "group", "x"]] = [np.nan, None, 1000.0]
+    formula = "y ~ standardize(x)"
+    columns = ["h_y", "h_standardize(x)"]
+
+    options = {"coords_euclidean": ["s"], "nthreads": 1}
+    fit = spur(formula, data, q=4, nrep=99, nrep_tune=31, uncond=True, **options)
+    separate = spurtransform(formula, data, **options)
+    assert separate.index.equals(data.index)
+    assert separate.loc[excluded, columns].isna().all()
+    np.testing.assert_allclose(
+        separate.loc[fit.observations, columns], fit.transformed_data[columns]
+    )
+
+    cluster_options = {"transformation": "cluster", "clustvar": "group", "nthreads": 1}
+    cluster = spurtransform(formula, data, **cluster_options)
+    clean = data.drop(index=excluded).copy()
+    clean["scaled"] = (clean.x - clean.x.mean()) / clean.x.std(ddof=0)
+    expected = spurtransform(["y", "scaled"], clean, **cluster_options)
+    assert cluster.loc[excluded, columns].isna().all()
+    np.testing.assert_allclose(cluster.loc[clean.index, columns], expected[["h_y", "h_scaled"]])
 
 
 def test_half_life_saved_units_and_components():

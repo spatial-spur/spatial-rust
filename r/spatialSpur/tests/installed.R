@@ -233,6 +233,49 @@ stopifnot(
   ))
 )
 
+stateful <- d[1:40, ]
+stateful$y <- stateful$w + stateful$x
+stateful$lon[5L] <- NA_real_
+stateful$g_fac <- factor(stateful$g)
+stateful$g_fac[5L] <- NA
+stateful$x[5L] <- 1000
+stateful_fml <- y ~ g_fac + scale(x)
+stateful_options <- list(lon = "lon", lat = "lat", nthreads = 1L)
+stateful_fit <- do.call(spur, c(list(stateful_fml, stateful, q = 4L, nrep = 99L,
+                                    nrep_tune = 31L, uncond = TRUE), stateful_options))
+stateful_tr <- do.call(spurtransform, c(list(stateful_fml, stateful), stateful_options))
+stateful_names <- colnames(stateful_fit$transformed_vars)
+stopifnot(identical(tail(names(stateful_tr), length(stateful_names)), stateful_names),
+          identical(row.names(stateful_tr), row.names(stateful)),
+          all(is.na(stateful_tr[5L, stateful_names])),
+          isTRUE(all.equal(as.matrix(stateful_tr[-5L, stateful_names]),
+                           stateful_fit$transformed_vars, tolerance = 1e-12)))
+full_indicators <- do.call(spurtransform, c(list(y ~ 0 + g_fac, stateful), stateful_options))
+stopifnot(identical(tail(names(full_indicators), 8L), c("h_y", paste0("h_g_fac", 1:7))))
+
+cluster_tr <- spurtransform(y ~ scale(x), stateful, transformation = "cluster", clustvar = "g_fac")
+cluster_data <- transform(stateful[-5L, ], scaled = as.numeric(scale(x)))
+cluster_expected <- spurtransform(c("y", "scaled"), cluster_data, transformation = "cluster", clustvar = "g_fac")
+stopifnot(is.na(cluster_tr[["h_scale(x)"]][5L]),
+          isTRUE(all.equal(cluster_tr[["h_scale(x)"]][-5L], cluster_expected$h_scaled, tolerance = 1e-12)))
+
+# Some data.frame subclasses, including tibbles, regenerate row names on slicing.
+`[.reset_rows_frame` <- function(x, ...) {
+  out <- NextMethod()
+  if (is.data.frame(out)) rownames(out) <- NULL
+  out
+}
+reset_rows <- data.frame(y = c(1, 9, 4, 11, 8), g = c("a", NA, "a", "b", "b"))
+class(reset_rows) <- c("reset_rows_frame", "data.frame")
+adjusted <- spurtransform(y ~ 1, reset_rows, transformation = "cluster", clustvar = "g")
+stopifnot(identical(adjusted$h_y, c(-1.5, NA_real_, 1.5, 1.5, -1.5)))
+
+for (longitudes in list(c(180 + 2^-45, -180 + 2^-45), c(1e18, -80), c(2^1010, -176))) {
+  equivalent <- data.frame(lon = c(longitudes, longitudes[2L] + 1), lat = 0, y = c(0, 2, 8))
+  tr <- spurtransform("y", equivalent, lon = "lon", lat = "lat", transformation = "nn", nthreads = 1L)
+  stopifnot(identical(tr$h_y, c(-8, -6, 7)))
+}
+
 d1d <- data.frame(s = seq(0, 1, length.out = 24L), y = sin(seq(0.2, 2.7, length.out = 24L)))
 d1d_rev <- d1d[rev(seq_len(nrow(d1d))), ]
 set.seed(81)

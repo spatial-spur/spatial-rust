@@ -315,8 +315,7 @@ def _coordinates(frame, lon, lat, coords_euclidean):
     return canonical_coordinates(coordinates_from_frame(frame, columns), geographic), geographic
 
 
-def _complete_coordinate_sample(data, lon, lat, coords_euclidean):
-    columns = coordinate_columns(lon, lat, coords_euclidean)
+def _complete_coordinate_mask(data, columns):
     mask = np.ones(len(data), dtype=bool)
     for col in columns:
         if col not in data:
@@ -327,7 +326,7 @@ def _complete_coordinate_sample(data, lon, lat, coords_euclidean):
         if np.isinf(vals).any():
             raise ValueError(f"Coordinate column {col!r} contains non-finite values")
         mask &= ~np.isnan(vals)
-    return data.loc[mask]
+    return mask
 
 
 def _require_dataframe(data: pd.DataFrame) -> None:
@@ -754,7 +753,7 @@ def spurhalflife_point(
 def _transform_inputs(
     formula: str | Sequence[str], data: pd.DataFrame, environment: EvalEnvironment
 ) -> tuple[tuple[str, ...], pd.DataFrame]:
-    work = _coerce_masked_columns(data).reset_index(drop=True)
+    work = _coerce_masked_columns(data)
     if isinstance(formula, str):
         stripped = formula.strip()
         if stripped in work:
@@ -768,25 +767,23 @@ def _transform_inputs(
                 raise ValueError("SPUR transformation does not support offsets")
             try:
                 desc = ModelDesc.from_formula(formula)
-                terms = [
-                    term
-                    for term in desc.lhs_termlist + desc.rhs_termlist
-                    if term != INTERCEPT
-                ]
-                if not terms:
-                    raise ValueError("Supply at least one response variable to transform")
-                pos_work = work.reset_index(drop=True)
-                design = dmatrix(
-                    ModelDesc([], terms),
-                    pos_work,
-                    eval_env=environment,
-                    NA_action="drop",
-                    return_type="dataframe",
+                options = {"eval_env": environment, "return_type": "dataframe"}
+                matrices = (
+                    dmatrices(desc, work, **options)
+                    if desc.lhs_termlist
+                    else (dmatrix(desc, work, **options),)
                 )
-                design = design.reindex(pos_work.index)
-                design.index = work.index
             except PatsyError as exc:
                 raise ValueError(f"Invalid SPUR transformation formula: {exc}") from exc
+            designs = []
+            for matrix in matrices:
+                intercept = matrix.design_info.term_slices.get(INTERCEPT)
+                designs.append(
+                    matrix if intercept is None else matrix.drop(columns=matrix.columns[intercept])
+                )
+            design = pd.concat(designs, axis=1)
+            if design.shape[1] == 0:
+                raise ValueError("Supply at least one response variable to transform")
             return tuple(design.columns), design
     else:
         columns = tuple(formula)
@@ -838,7 +835,26 @@ def spurtransform(
     if radius is not None:
         radius = real_float(radius, "radius", gt=0.0)
 
-    columns, selected = _transform_inputs(formula, data, EvalEnvironment.capture(1))
+    # Use positions for row restoration even when the caller's labels repeat.
+    work = data.reset_index(drop=True)
+    if clustvar is None:
+        coord_cols = coordinate_columns(lon, lat, coords_euclidean)
+        geographic = lon is not None
+        spatial_mask = _complete_coordinate_mask(work, coord_cols)
+        min_rows = 2
+        sample_error = "SPUR transformation requires at least 2 complete observations"
+    else:
+        if not isinstance(clustvar, str) or clustvar not in work:
+            raise ValueError(f"Spatial cluster column {clustvar!r} is missing")
+        geographic = False
+        spatial_mask = ~work[clustvar].isna().to_numpy()
+        min_rows = 1
+        sample_error = "Cluster transformation requires at least 1 complete observation"
+
+    sample = work.loc[spatial_mask]
+    if len(sample) < min_rows:
+        raise ValueError(sample_error)
+    columns, selected = _transform_inputs(formula, sample, EvalEnvironment.capture(1))
     if not columns or len(set(columns)) != len(columns):
         raise ValueError("Supply distinct response columns and a nonempty output prefix")
     outputs = [prefix + name for name in columns]
@@ -848,45 +864,24 @@ def spurtransform(
     resp_raw = selected.to_numpy(dtype=float, na_value=np.nan)
     if np.isinf(resp_raw).any():
         raise ValueError("Response contains non-finite values")
-    valid_mask = ~np.isnan(resp_raw).any(axis=1)
+    complete = ~np.isnan(resp_raw).any(axis=1)
+    valid_rows = selected.index[complete].to_numpy()
+    if len(valid_rows) < min_rows:
+        raise ValueError(sample_error)
 
     if clustvar is None:
-        coord_cols = coordinate_columns(lon, lat, coords_euclidean)
-        geographic = lon is not None
-        work = data.reset_index(drop=True)
-        for col in coord_cols:
-            if col not in work:
-                raise ValueError(f"Coordinate column {col!r} is missing")
-            if not is_real_numeric_dtype(work[col]):
-                raise ValueError(f"Coordinate column {col!r} must be numeric")
-            vals = work[col].to_numpy(dtype=float, na_value=np.nan)
-            if np.isinf(vals).any():
-                raise ValueError(f"Coordinate column {col!r} contains non-finite values")
-            valid_mask &= ~np.isnan(vals)
-        valid_rows = np.flatnonzero(valid_mask)
-        min_rows = 2
-        if len(valid_rows) < min_rows:
-            raise ValueError("SPUR transformation requires at least 2 complete observations")
         coords = canonical_coordinates(
             coordinates_from_frame(work.iloc[valid_rows], coord_cols), geographic
         )
         groups = None
     else:
-        if not isinstance(clustvar, str) or clustvar not in data:
-            raise ValueError(f"Spatial cluster column {clustvar!r} is missing")
-        geographic = False
-        cluster_series = data[clustvar].reset_index(drop=True)
-        valid_mask &= ~cluster_series.isna().to_numpy()
-        valid_rows = np.flatnonzero(valid_mask)
-        if len(valid_rows) < 1:
-            raise ValueError("Cluster transformation requires at least 1 complete observation")
         coords = None
-        groups, _ = factor_codes(cluster_series.iloc[valid_rows], "Spatial cluster")
+        groups, _ = factor_codes(work[clustvar].iloc[valid_rows], "Spatial cluster")
 
     native = _native.run_spur_transform(
         transformation,
         len(valid_rows),
-        np.ascontiguousarray(resp_raw[valid_rows]),
+        np.ascontiguousarray(resp_raw[complete]),
         coords=coords,
         latlong=geographic,
         radius=radius,
@@ -939,7 +934,8 @@ def spur(
     _require_dataframe(data)
     execution = native_info(backend, nthreads)
     avc = real_float(avc, "avc", gt=0.0, lt=1.0)
-    coord_sample = _complete_coordinate_sample(data, lon, lat, coords_euclidean)
+    coord_cols = coordinate_columns(lon, lat, coords_euclidean)
+    coord_sample = data.loc[_complete_coordinate_mask(data, coord_cols)]
     response, design, sample = _formula_design(formula, coord_sample, EvalEnvironment.capture(1))
     y, x = response.to_numpy(), design.to_numpy()
     const_cols = [
