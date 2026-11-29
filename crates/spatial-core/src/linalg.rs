@@ -280,13 +280,22 @@ struct ScaledVariances {
 
 impl ScaledVariances {
     fn new(numerator: f64, denominator: f64) -> Self {
+        Self::with_covariance(numerator, 0.0, denominator).0
+    }
+
+    fn with_covariance(numerator: f64, covariance: f64, denominator: f64) -> (Self, f64) {
         let en = variance_exponent(numerator);
         let ed = variance_exponent(denominator);
-        Self {
-            numerator: (numerator * 2.0_f64.powi(-en)) * 2.0_f64.powi(-en),
-            denominator: (denominator * 2.0_f64.powi(-ed)) * 2.0_f64.powi(-ed),
-            cutoff_exponent: ed - en,
-        }
+        let sn = 2.0_f64.powi(-en);
+        let sd = 2.0_f64.powi(-ed);
+        (
+            Self {
+                numerator: (numerator * sn) * sn,
+                denominator: (denominator * sd) * sd,
+                cutoff_exponent: ed - en,
+            },
+            (covariance * sn) * sd,
+        )
     }
 
     fn scaled_cutoff(self, cv: f64) -> f64 {
@@ -330,7 +339,7 @@ impl ScaledVariances {
 
 /// Certify zero 2x2 minors exactly. Comparing only the rounded products can
 /// misclassify a genuinely positive but tiny variance as an atom.
-fn equal_products(a: f64, b: f64, c: f64, d: f64) -> bool {
+pub(crate) fn equal_products(a: f64, b: f64, c: f64, d: f64) -> bool {
     let p = a * b;
     if !p.is_finite() || p != c * d {
         return false;
@@ -355,9 +364,8 @@ struct BivariateLaw {
 impl BivariateLaw {
     fn new(a: f64, b: f64, d: f64, symmetric: bool) -> Result<Self, CoreError> {
         check_bivariate_psd(a, b, d)?;
-        let variances = ScaledVariances::new(a, d);
+        let (variances, bn) = ScaledVariances::with_covariance(a, b, d);
         let (an, dn) = (variances.numerator, variances.denominator);
-        let bn = (b * 2.0_f64.powi(-variance_exponent(a))) * 2.0_f64.powi(-variance_exponent(d));
         let ad = an * dn;
         let bb = bn * bn;
         let determinant = if bb > 2.0 * ad {
@@ -480,9 +488,7 @@ fn isolated_coupling(
     if d <= 0.0 {
         return None;
     }
-    let pair = ScaledVariances::new(a, d);
-    let b = (omega[i * width] * 2.0_f64.powi(-variance_exponent(a)))
-        * 2.0_f64.powi(-variance_exponent(d));
+    let (pair, b) = ScaledVariances::with_covariance(a, omega[i * width], d);
     equal_products(pair.numerator, pair.denominator, b, b).then_some((i, pair))
 }
 
