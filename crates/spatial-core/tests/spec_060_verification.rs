@@ -559,6 +559,69 @@ fn v02_four_site_conditional_degeneracy_fails_upfront_with_calibration_failed() 
 }
 
 #[test]
+fn v02_colocation_classification_is_invariant_to_site_order() {
+    let coords = [0.0, 0.0, 1.0, 1.0];
+    let x = [1.0, 3.0, -3.0, -1.0];
+    let y = [1.0, 0.0, 0.0, 0.0];
+    for geometry in [
+        ScpcGeometry::Exact,
+        ScpcGeometry::Nystrom {
+            seed: 1,
+            landmarks: 4,
+            samples: 1,
+        },
+    ] {
+        for first in 0..4 {
+            for second in (0..4).filter(|&i| i != first) {
+                for third in (0..4).filter(|&i| i != first && i != second) {
+                    let order = [first, second, third, 6 - first - second - third];
+                    let ordered_x: Vec<_> = order.into_iter().flat_map(|i| [1.0, x[i]]).collect();
+                    let err = scpc_ols(
+                        &order.map(|i| coords[i]),
+                        1,
+                        Metric::Euclidean,
+                        &ordered_x,
+                        &order.map(|i| y[i]),
+                        0.5,
+                        geometry,
+                        ScpcInference::ConditionalOls,
+                        None,
+                        false,
+                        Some(1),
+                    )
+                    .unwrap_err();
+                    assert_eq!(
+                        err.kind(),
+                        ErrorKind::CalibrationFailed,
+                        "{geometry:?} {order:?}: {err}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn v02_small_positive_colocation_variance_has_an_accuracy_error() {
+    let coords = [0.0, 0.0, 1.0, 1.0];
+    // At x_0 = 0 the centered regressor is (1, 3, -3, -1). The
+    // nonzero x_0 here breaks the exact symmetry before binary64 centering.
+    let x = [1.0, 2.0_f64.powi(-85), 1.0, 2.0, 1.0, -4.0, 1.0, -2.0];
+    let y = [1.0, 0.0, 0.0, 0.0];
+    let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NumericalAccuracy, "{err}");
+}
+
+#[test]
+fn v02_reflected_colocation_groups_can_have_more_than_two_sites() {
+    let coords = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let x = [1.0, 1.0, 1.0, 3.0, 1.0, 4.0, 1.0, -4.0, 1.0, -1.0, 1.0, -3.0];
+    let y = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::CalibrationFailed, "{err}");
+}
+
+#[test]
 fn v03_v04_unified_110_mesh_and_i0_floor_regimes() {
     let coords: Vec<f64> = (0..12).map(|i| (i as f64) / 11.0).collect();
     let y: Vec<f64> = coords.iter().map(|&s| s + 0.2 * (5.0 * s).sin()).collect();

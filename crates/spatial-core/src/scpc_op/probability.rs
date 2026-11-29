@@ -1,15 +1,15 @@
 //! Gaussian rejection probabilities, error-aware integration, and bidirectional critical-value calibration.
 
-use crate::linalg::{EigenWorkspace, RejectionOutcome, TailKind};
+use crate::linalg::{EigenWorkspace, PreparedCovariance, RejectionOutcome, TailKind};
 use crate::quadrature::RULE;
 use crate::CoreError;
 use std::f64::consts::{FRAC_2_PI, FRAC_PI_2};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ProbabilityEval {
-    pub probability: f64,
-    pub error_estimate: f64,
+struct ProbabilityEval {
+    probability: f64,
+    error_estimate: f64,
 }
 
 fn log_one_plus_exp(x: f64) -> f64 {
@@ -149,8 +149,34 @@ pub(super) struct CriticalSolution {
     pub max_index: usize,
 }
 
+/// The fixed covariance laws for a single basis prefix and decay family.
+pub(super) struct ProbabilityFamily {
+    q: usize,
+    laws: Vec<PreparedCovariance>,
+}
+
+impl ProbabilityFamily {
+    pub(super) fn new(omegas: &[f64], width: usize, q: usize) -> Result<Self, CoreError> {
+        let matrices = omegas.chunks_exact(width * width);
+        if matrices.len() == 0 {
+            return Err(CoreError::invalid_input("empty SCPC covariance family"));
+        }
+        let mut laws = Vec::with_capacity(matrices.len());
+        let mut eigensolver = EigenWorkspace::new(q + 1);
+        for (idx, omega) in matrices.enumerate() {
+            let law = eigensolver.prepare(omega, width)?;
+            if law.has_zero_denominator() {
+                return Err(CoreError::calibration("SCPC benchmark covariance has zero denominator variance and positive numerator variance").with_message(format!(
+                    "SCPC benchmark covariance point {idx} has positive numerator variance and identically zero denominator variance (infinite cutoff)."
+                )));
+            }
+            laws.push(law);
+        }
+        Ok(Self { q, laws })
+    }
+}
+
 pub(super) struct ProbabilityWorkspace {
-    eigensolver: EigenWorkspace,
     ratios: Vec<f64>,
     logs: Vec<f64>,
 }
@@ -158,23 +184,19 @@ pub(super) struct ProbabilityWorkspace {
 impl ProbabilityWorkspace {
     pub(super) fn new(q: usize) -> Self {
         Self {
-            eigensolver: EigenWorkspace::new(q + 1),
             ratios: Vec::with_capacity(q),
             logs: Vec::with_capacity(q),
         }
     }
 
-    pub(super) fn evaluate_with_tail(
+    fn evaluate_with_tail(
         &mut self,
-        omega: &[f64],
-        width: usize,
+        law: &PreparedCovariance,
         cv: f64,
         tail: TailKind,
         rel_tol_scale: f64,
     ) -> Result<ProbabilityEval, CoreError> {
-        match self.eigensolver.rejection_eigen_ratios_checked(
-            omega,
-            width,
+        match law.rejection_eigen_ratios(
             cv,
             tail,
             &mut self.ratios,
@@ -254,7 +276,8 @@ impl ProbabilityWorkspace {
         width: usize,
         cv: f64,
     ) -> Result<f64, CoreError> {
-        self.evaluate_with_tail(omega, width, cv, TailKind::Strict, 1.0)
+        let law = EigenWorkspace::new(width).prepare(omega, width)?;
+        self.evaluate_with_tail(&law, cv, TailKind::Strict, 1.0)
             .map(|ev| ev.probability)
     }
 
@@ -265,33 +288,26 @@ impl ProbabilityWorkspace {
         width: usize,
         cv: f64,
     ) -> Result<f64, CoreError> {
-        self.evaluate_with_tail(omega, width, cv, TailKind::Inclusive, 1.0)
+        let law = EigenWorkspace::new(width).prepare(omega, width)?;
+        self.evaluate_with_tail(&law, cv, TailKind::Inclusive, 1.0)
             .map(|ev| ev.probability)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn maximum_with_tail(
+    fn maximum_with_tail(
         &mut self,
-        omegas: &[f64],
-        width: usize,
+        family: &ProbabilityFamily,
         cv: f64,
         tail: TailKind,
-        known: Option<(ProbabilityEval, usize)>,
-        rel_tol_scale: f64,
         upper_error_aware: bool,
     ) -> Result<(ProbabilityEval, usize), CoreError> {
-        let mut best_idx = 0usize;
+        let mut best_idx = 0;
         let mut best_eval = ProbabilityEval {
             probability: -1.0,
             error_estimate: 0.0,
         };
         let mut best_score = -1.0_f64;
-        for (i, omega) in omegas.chunks_exact(width * width).enumerate() {
-            let ev = if let Some((kev, _ki)) = known.filter(|&(_, index)| index == i) {
-                kev
-            } else {
-                self.evaluate_with_tail(omega, width, cv, tail, rel_tol_scale)?
-            };
+        for (i, law) in family.laws.iter().enumerate() {
+            let ev = self.evaluate_with_tail(law, cv, tail, 1.0)?;
             let score = if upper_error_aware {
                 ev.probability + ev.error_estimate
             } else {
@@ -308,89 +324,43 @@ impl ProbabilityWorkspace {
 
     pub(super) fn maximum(
         &mut self,
-        omegas: &[f64],
-        width: usize,
+        family: &ProbabilityFamily,
         cv: f64,
         tail: TailKind,
-        known: Option<(f64, usize)>,
     ) -> Result<(f64, usize), CoreError> {
-        let known_eval = known.map(|(p, idx)| {
-            (
-                ProbabilityEval {
-                    probability: p,
-                    error_estimate: 0.0,
-                },
-                idx,
-            )
-        });
-        let (ev, idx) = self.maximum_with_tail(omegas, width, cv, tail, known_eval, 1.0, false)?;
+        let (ev, idx) = self.maximum_with_tail(family, cv, tail, false)?;
         Ok((ev.probability, idx))
-    }
-
-    /// Pre-check every covariance in `omegas` so zero-denominator degeneracy is caught
-    /// before any critical-value root finding.
-    pub(super) fn check_family_nondegenerate(
-        &mut self,
-        omegas: &[f64],
-        width: usize,
-    ) -> Result<(), CoreError> {
-        for (idx, omega) in omegas.chunks_exact(width * width).enumerate() {
-            if self.eigensolver.rejection_eigen_ratios_checked(
-                omega,
-                width,
-                1.0,
-                TailKind::Strict,
-                &mut self.ratios,
-                &mut self.logs,
-            )? == RejectionOutcome::ZeroDenomPosNum
-            {
-                return Err(CoreError::calibration("SCPC benchmark covariance has zero denominator variance and positive numerator variance").with_message(format!(
-                    "SCPC benchmark covariance point {idx} has positive numerator variance and identically zero denominator variance (infinite cutoff)."
-                )));
-            }
-        }
-        Ok(())
     }
 
     fn eval_refined(
         &mut self,
-        omega: &[f64],
-        width: usize,
+        law: &PreparedCovariance,
         cv: f64,
         level: f64,
     ) -> Result<ProbabilityEval, CoreError> {
-        let mut ev = self.evaluate_with_tail(omega, width, cv, TailKind::Strict, 1.0)?;
+        let mut ev = self.evaluate_with_tail(law, cv, TailKind::Strict, 1.0)?;
         for scale in [0.05, 0.005] {
             if ev.probability + ev.error_estimate <= level
                 || ev.probability - ev.error_estimate > level
             {
                 break;
             }
-            ev = self.evaluate_with_tail(omega, width, cv, TailKind::Strict, scale)?;
+            ev = self.evaluate_with_tail(law, cv, TailKind::Strict, scale)?;
         }
         Ok(ev)
     }
 
-    /// Warm-started bidirectional error-aware critical-value solver over `omegas` (NO Student-t floor).
+    /// Warm-started bidirectional error-aware critical-value solver over the prepared family (NO Student-t floor).
     pub(super) fn critical_with_hint(
         &mut self,
-        omegas: &[f64],
-        width: usize,
-        q: usize,
+        family: &ProbabilityFamily,
         level: f64,
         tolerance: f64,
         cv_hint_t: Option<f64>,
     ) -> Result<CriticalSolution, CoreError> {
-        let root_q = (q as f64).sqrt();
+        let root_q = (family.q as f64).sqrt();
         let tol = tolerance / root_q;
-        let matrix_size = width * width;
-        let grid_count = omegas.len() / matrix_size;
-        if grid_count == 0 {
-            return Err(CoreError::invalid_input("empty SCPC covariance family"));
-        }
-
-        // First validate every covariance point (catches zero-denominator / PSD errors up front).
-        self.check_family_nondegenerate(omegas, width)?;
+        let grid_count = family.laws.len();
 
         let start = cv_hint_t
             .filter(|&v| v.is_finite() && v > 0.0)
@@ -403,15 +373,10 @@ impl ProbabilityWorkspace {
 
         // Check global family at `start` to establish an initial direction cleanly.
         let (init_max, init_idx) =
-            self.maximum_with_tail(omegas, width, start, TailKind::Strict, None, 1.0, true)?;
+            self.maximum_with_tail(family, start, TailKind::Strict, true)?;
         let init_refined = (!is_valid_upper(init_max))
             .then(|| {
-                self.eval_refined(
-                    &omegas[init_idx * matrix_size..(init_idx + 1) * matrix_size],
-                    width,
-                    start,
-                    level,
-                )
+                self.eval_refined(&family.laws[init_idx], start, level)
             })
             .transpose()?
             .filter(|&ev| is_valid_lower(ev));
@@ -426,15 +391,7 @@ impl ProbabilityWorkspace {
             let mut low_idx = init_idx;
             for _ in 0..2048 {
                 if lower <= f64::MIN_POSITIVE {
-                    let (zmax, zidx) = self.maximum_with_tail(
-                        omegas,
-                        width,
-                        0.0,
-                        TailKind::Strict,
-                        None,
-                        1.0,
-                        true,
-                    )?;
+                    let (zmax, zidx) = self.maximum_with_tail(family, 0.0, TailKind::Strict, true)?;
                     if is_valid_upper(zmax) {
                         return Ok(CriticalSolution {
                             cv: 0.0,
@@ -447,25 +404,12 @@ impl ProbabilityWorkspace {
                     found_lower = true;
                     break;
                 }
-                let (m_eval, m_idx) = self.maximum_with_tail(
-                    omegas,
-                    width,
-                    lower,
-                    TailKind::Strict,
-                    None,
-                    1.0,
-                    true,
-                )?;
+                let (m_eval, m_idx) = self.maximum_with_tail(family, lower, TailKind::Strict, true)?;
                 if is_valid_upper(m_eval) {
                     upper = lower;
                     lower *= 0.5;
                 } else {
-                    let refined = self.eval_refined(
-                        &omegas[m_idx * matrix_size..(m_idx + 1) * matrix_size],
-                        width,
-                        lower,
-                        level,
-                    )?;
+                    let refined = self.eval_refined(&family.laws[m_idx], lower, level)?;
                     if is_valid_lower(refined) {
                         low_idx = m_idx;
                         found_lower = true;
@@ -486,10 +430,10 @@ impl ProbabilityWorkspace {
         let mut final_idx = active;
 
         for _ in 0..=grid_count + 8 {
-            let omega = &omegas[active * matrix_size..(active + 1) * matrix_size];
+            let law = &family.laws[active];
 
             // Expand cv1 upward if needed until `active` satisfies upper error-aware bound.
-            let mut ev1 = self.eval_refined(omega, width, cv1, level)?;
+            let mut ev1 = self.eval_refined(law, cv1, level)?;
             for iter in 0..1024 {
                 if is_valid_upper(ev1) {
                     break;
@@ -509,7 +453,7 @@ impl ProbabilityWorkspace {
                         "SCPC critical value upper bracket overflowed",
                     ));
                 }
-                ev1 = self.eval_refined(omega, width, cv1, level)?;
+                ev1 = self.eval_refined(law, cv1, level)?;
             }
             if !is_valid_upper(ev1) {
                 return Err(CoreError::calibration(
@@ -525,7 +469,7 @@ impl ProbabilityWorkspace {
                         "SCPC critical value bisection stagnated before meeting tolerance",
                     ));
                 }
-                let ev_mid = self.eval_refined(omega, width, mid, level)?;
+                let ev_mid = self.eval_refined(law, mid, level)?;
                 if is_valid_lower(ev_mid) {
                     cv0 = mid;
                 } else if is_valid_upper(ev_mid) {
@@ -542,16 +486,15 @@ impl ProbabilityWorkspace {
             let mut worst_fail: Option<(usize, ProbabilityEval)> = None;
             let mut worst_ok_idx = active;
             let mut worst_ok_score = ev1.probability + ev1.error_estimate;
-            for i in 0..grid_count {
+            for (i, law) in family.laws.iter().enumerate() {
                 let ev = if i == active {
                     ev1
                 } else {
-                    let om_i = &omegas[i * matrix_size..(i + 1) * matrix_size];
-                    let raw = self.evaluate_with_tail(om_i, width, cv1, TailKind::Strict, 1.0)?;
+                    let raw = self.evaluate_with_tail(law, cv1, TailKind::Strict, 1.0)?;
                     if is_valid_upper(raw) {
                         raw
                     } else {
-                        self.eval_refined(om_i, width, cv1, level)?
+                        self.eval_refined(law, cv1, level)?
                     }
                 };
                 let score = ev.probability + ev.error_estimate;

@@ -348,6 +348,41 @@ fn rejection_probability_respects_exchangeability_and_strict_singular_boundary()
 }
 
 #[test]
+fn rounded_rank_one_cutoff_is_not_an_exact_atom() {
+    let omega = [1.0; 9];
+    let mut ws = ProbabilityWorkspace::new(2);
+    // The exact cutoff is irrational. Its closest binary64 value lies above it.
+    let rounded = std::f64::consts::FRAC_1_SQRT_2;
+    let below = f64::from_bits(rounded.to_bits() - 1);
+    assert_eq!(ws.evaluate_inclusive(&omega, 3, rounded).unwrap(), 0.0);
+    assert_eq!(ws.evaluate(&omega, 3, below).unwrap(), 1.0);
+}
+
+#[test]
+fn correlated_singular_covariance_can_have_bounded_support_without_an_atom() {
+    // G_0 = 3 G_1 + 4 G_2 for independent standard Gaussian G_1 and G_2.
+    // The ratio is bounded by 5, and attains 5 only on a line of measure zero.
+    let omega = [25.0, 3.0, 4.0, 3.0, 1.0, 0.0, 4.0, 0.0, 1.0];
+    let mut ws = ProbabilityWorkspace::new(2);
+    assert_eq!(ws.evaluate(&omega, 3, 6.0).unwrap(), 0.0);
+    assert_eq!(ws.evaluate_inclusive(&omega, 3, 5.0).unwrap(), 0.0);
+
+    // G_0 = G_1 with a correlated G_2. The boundary form is -G_2².
+    let omega = [1.0, 1.0, 0.5, 1.0, 1.0, 0.5, 0.5, 0.5, 1.0];
+    assert_eq!(ws.evaluate_inclusive(&omega, 3, 1.0).unwrap(), 0.0);
+}
+
+#[test]
+fn bivariate_probability_preserves_a_representable_subnormal_tail() {
+    let omega = [2.0, 0.0, 0.0, 4.0];
+    let cv = f64::MAX;
+    let mut ws = ProbabilityWorkspace::new(1);
+    let expected = FRAC_2_PI * (std::f64::consts::FRAC_1_SQRT_2 / cv);
+    let tail = ws.evaluate(&omega, 2, cv).unwrap();
+    assert!((tail - expected).abs() <= 64.0 * f64::from_bits(1), "{tail}");
+}
+
+#[test]
 fn identity_covariance_probability_matches_student_t_and_near_zero_tail() {
     for q in [1usize, 2, 5, 10] {
         let width = q + 1;
@@ -407,6 +442,43 @@ fn identity_covariance_probability_matches_student_t_and_near_zero_tail() {
         "got p={}, expected={expected_p}",
         out.scpcstats[3]
     );
+}
+
+#[test]
+fn positive_tiny_denominator_mode_prevents_a_boundary_atom() {
+    let omega = [1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1e-20];
+    let mut ws = ProbabilityWorkspace::new(2);
+    let cv = f64::from_bits(1.0_f64.to_bits() - 1);
+    // For independent Z and U, the form is (1 - cv²) Z² - cv² 1e-20 U².
+    let expected = FRAC_2_PI * (((1.0 - cv) * (1.0 + cv)).sqrt() / (cv * 1e-10)).atan();
+    let inclusive = ws.evaluate_inclusive(&omega, 3, 1.0).unwrap();
+    let strict = ws.evaluate(&omega, 3, cv).unwrap();
+    assert!(
+        inclusive == 0.0 && (strict - expected).abs() < 1e-12,
+        "inclusive at 1: {inclusive}; strict below 1: {strict}, expected {expected}"
+    );
+}
+
+#[test]
+fn rotated_tiny_denominator_mode_does_not_invent_a_near_boundary_probability() {
+    let mut ws = ProbabilityWorkspace::new(2);
+    for exponent in [-32, -40] {
+        let small = 2.0_f64.powi(exponent);
+        // (G_1,G_2) is the (3/5,4/5) rotation of (5 Z,5 sqrt(small) U).
+        let omega = [
+            25.0, 15.0, 20.0,
+            15.0, 9.0 + 16.0 * small, 12.0 - 12.0 * small,
+            20.0, 12.0 - 12.0 * small, 16.0 + 9.0 * small,
+        ];
+        for cv in [1.0, f64::from_bits(1.0_f64.to_bits() - 1)] {
+            let expected = FRAC_2_PI
+                * (((1.0 - cv) * (1.0 + cv)).sqrt() / (cv * small.sqrt())).atan();
+            match ws.evaluate_inclusive(&omega, 3, cv) {
+                Ok(p) => assert!((p - expected).abs() < 1e-9, "cv={cv}, p={p}, expected {expected}"),
+                Err(e) => assert_eq!(e.kind(), crate::ErrorKind::NumericalAccuracy),
+            }
+        }
+    }
 }
 
 #[test]
@@ -2110,13 +2182,12 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         test_covariance_grids(&dm, 6, &[&out6.wfin], &[out6.q + 1], &dense_steps, &locs)
             .unwrap()
             .remove(0);
+    let family = ProbabilityFamily::new(&omega_grid, out6.q + 1, out6.q).unwrap();
     let (max_p, _) = ws
         .maximum(
-            &omega_grid,
-            out6.q + 1,
+            &family,
             out6.cvfin / (out6.q as f64).sqrt(),
             TailKind::Strict,
-            None,
         )
         .unwrap();
     assert!(
@@ -2214,9 +2285,10 @@ fn critical_bracket_endpoints_satisfy_analytic_t2_criterion() {
     ];
     let t2_tail = |t: f64| 1.0 - t / (t * t + 2.0).sqrt();
     let mut ws = ProbabilityWorkspace::new(2);
+    let family = ProbabilityFamily::new(&omega, 3, 2).unwrap();
     for hint in [None, Some(4.302652729986)] {
         let sol = ws
-            .critical_with_hint(&omega, 3, 2, 0.05, 0.001, hint)
+            .critical_with_hint(&family, 0.05, 0.001, hint)
             .unwrap();
         assert!(
             t2_tail(sol.bracket[0]) > 0.05,

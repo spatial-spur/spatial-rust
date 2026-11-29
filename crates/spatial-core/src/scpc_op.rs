@@ -14,7 +14,7 @@ use crate::{checked_len, CoreError};
 use rayon::prelude::*;
 
 mod probability;
-use probability::{CriticalSolution, ProbabilityWorkspace};
+use probability::{CriticalSolution, ProbabilityFamily, ProbabilityWorkspace};
 
 const EXTRA_CV_LEVELS: [f64; 3] = [0.32, 0.10, 0.01];
 const SCALE_REL_TOL: f64 = 1e-12;
@@ -144,33 +144,47 @@ fn project_mesh_omegas(
     Ok(grid)
 }
 
+struct SelectedPrefix {
+    q: usize,
+    solution: CriticalSolution,
+    family: ProbabilityFamily,
+    objective: f64,
+}
+
 fn select_final_q(
     oms: &[f64],
     width: usize,
     candidates: &[usize],
     tolerance: f64,
-) -> Result<Option<(usize, CriticalSolution)>, CoreError> {
+) -> Result<Option<SelectedPrefix>, CoreError> {
     if candidates.is_empty() {
         return Ok(None);
     }
-    let mut best: Option<(usize, CriticalSolution, f64)> = None;
-    let results = map_indices(candidates.len(), |idx| {
-        let q = candidates[idx];
-        let mut ws = ProbabilityWorkspace::new(q);
-        let sol = ws.critical_with_hint(oms, width, q, 0.05, tolerance, None)?;
-        let len_obj = expected_length_objective(q, sol.cv);
-        Ok((q, sol, len_obj))
-    })?;
-    for (q, sol, len_obj) in results {
-        let replace = match &best {
-            None => true,
-            Some((bq, _, bl)) => len_obj < *bl || (len_obj == *bl && q < *bq),
-        };
-        if replace {
-            best = Some((q, sol, len_obj));
-        }
+    let solve = |&q: &usize| {
+        let family = ProbabilityFamily::new(oms, width, q)?;
+        let solution = ProbabilityWorkspace::new(q).critical_with_hint(&family, 0.05, tolerance, None)?;
+        Ok(SelectedPrefix {
+            q,
+            objective: expected_length_objective(q, solution.cv),
+            solution,
+            family,
+        })
+    };
+    let choose = |a: SelectedPrefix, b: SelectedPrefix| {
+        Ok(if b.objective < a.objective || (b.objective == a.objective && b.q < a.q) {
+            b
+        } else {
+            a
+        })
+    };
+    if use_parallel() && candidates.len() > 1 {
+        // Reduce as each prefix finishes so only the winning law is carried forward.
+        candidates.par_iter().map(solve).try_reduce_with(choose).transpose()
+    } else {
+        let mut solutions = candidates.iter().map(solve);
+        let first = solutions.next().unwrap()?;
+        solutions.try_fold(first, |best, result| choose(best, result?)).map(Some)
     }
-    Ok(best.map(|(q, sol, _)| (q, sol)))
 }
 
 fn scaled_norm(values: impl Iterator<Item = f64> + Clone) -> f64 {
@@ -386,169 +400,51 @@ fn conditional_basis(
     Ok(wx)
 }
 
-#[derive(Clone, Copy)]
-struct Dd(f64, f64);
-
-impl Dd {
-    const ZERO: Self = Self(0.0, 0.0);
-    #[inline]
-    fn add(self, o: Self) -> Self {
-        let s = self.0 + o.0;
-        let v = s - self.0;
-        let e = (self.0 - (s - v)) + (o.0 - v) + self.1 + o.1;
-        let z = s + e;
-        Self(z, e - (z - s))
-    }
-    #[inline]
-    fn neg(self) -> Self {
-        Self(-self.0, -self.1)
-    }
-    #[inline]
-    fn mul(self, o: Self) -> Self {
-        let p = self.0 * o.0;
-        let e = self.0.mul_add(o.0, -p) + self.0 * o.1 + self.1 * o.0;
-        let z = p + e;
-        Self(z, e - (z - p))
-    }
-    #[inline]
-    fn div(self, o: Self) -> Self {
-        let q1 = self.0 / o.0;
-        let r = self.add(o.neg().mul(Self(q1, 0.0)));
-        Self(q1, 0.0).add(Self(r.0 / o.0, 0.0))
-    }
-}
-
-fn dd_orth_col(
-    q_dd: &[Dd],
-    p: usize,
-    col_limit: usize,
-    v: &mut [Dd],
-    mut r_col: Option<&mut [Dd]>,
-) {
-    for prev in 0..col_limit {
-        let mut dot = Dd::ZERO;
-        for i in 0..v.len() {
-            dot = dot.add(q_dd[i * p + prev].mul(v[i]));
-        }
-        if let Some(ref mut r) = r_col {
-            r[prev * p] = dot;
-        }
-        for i in 0..v.len() {
-            v[i] = v[i].add(q_dd[i * p + prev].mul(dot).neg());
-        }
-    }
-}
-
-fn dd_exact_colocation_zero(
-    wfin: &[f64],
+/// Certify reflected OLS groups using the supplied design and score direction.
+fn has_reflected_ols_groups(
     common: &ScpcRequest<'_>,
     locations: &Locations,
     col_j: usize,
-    x_raw: &[f64],
-    p: usize,
-    bread: &[f64],
-) -> Option<bool> {
-    let xjs = common.xjs?;
-    let k_use = common.coef.len();
-    let n = locations.ids.len();
-    let d_loc = locations.distinct_count();
-    let q = wfin.len().checked_div(n)?.checked_sub(1)?;
-    if x_raw.len() != n * p || bread.len() != k_use * p {
-        return None;
+) -> bool {
+    let Some((x, 2, bread)) = common.raw_ols else {
+        return false;
+    };
+    if locations.distinct_count() != 2 {
+        return false;
     }
-    // Group-average B_q to remove binary64 eigensolver noise among co-located rows.
-    let width = q + 1;
-    let mut b_grp = vec![0.0_f64; d_loc * q];
-    let mut g_cnt = vec![0usize; d_loc];
-    for (i, &g) in locations.ids.iter().enumerate() {
-        g_cnt[g] += 1;
-        for c in 0..q {
-            b_grp[g * q + c] += wfin[i * width + 1 + c];
-        }
+    let Some(constant) = (0..2).find(|&j| {
+        x[j] != 0.0 && x.chunks_exact(2).all(|row| row[j] == x[j])
+    }) else {
+        return false;
+    };
+    let slope = 1 - constant;
+    if bread[2 * col_j + constant] != 0.0 || bread[2 * col_j + slope] == 0.0 {
+        return false;
     }
-    for g in 0..d_loc {
-        for c in 0..q {
-            b_grp[g * q + c] /= g_cnt[g] as f64;
-        }
+    let mut groups = [Vec::new(), Vec::new()];
+    for (i, row) in x.chunks_exact(2).enumerate() {
+        let site = common.cluster_id.map_or(i, |ids| ids[i]);
+        groups[locations.ids[site]].push(row[slope]);
     }
-    // Modified Gram-Schmidt QR of X in double-double precision.
-    let mut q_dd = vec![Dd::ZERO; n * p];
-    let mut r_dd = vec![Dd::ZERO; p * p];
-    for col in 0..p {
-        let mut v: Vec<Dd> = (0..n).map(|i| Dd(x_raw[i * p + col], 0.0)).collect();
-        dd_orth_col(&q_dd, p, col, &mut v, Some(&mut r_dd[col..]));
-        let ss = v.iter().fold(Dd::ZERO, |a, &x| a.add(x.mul(x)));
-        let norm_hi = (ss.0 + ss.1).sqrt();
-        if !norm_hi.is_finite() || norm_hi == 0.0 {
-            return None;
-        }
-        let n0 = Dd(norm_hi, 0.0);
-        let norm = n0.add(ss.add(Dd(-n0.mul(n0).0, -n0.mul(n0).1)).div(n0.add(n0)));
-        r_dd[col * p + col] = norm;
-        for i in 0..n {
-            q_dd[i * p + col] = v[i].div(norm);
-        }
+    let [left, right] = &mut groups;
+    let sign = left[0].signum();
+    if left.len() != right.len() || left.iter().any(|&v| sign * v <= 0.0) {
+        return false;
     }
-    // Recover exact OLS direction X (X^T X)^{-1} e_c from bread_j.
-    let b_row = &bread[col_j * p..(col_j + 1) * p];
-    let xtxb: Vec<f64> = (0..p)
-        .map(|k| {
-            (0..n)
-                .map(|i| {
-                    x_raw[i * p + k] * (0..p).map(|m| x_raw[i * p + m] * b_row[m]).sum::<f64>()
-                })
-                .sum()
-        })
-        .collect();
-    let best_c = (0..p).max_by(|&a, &b| xtxb[a].abs().total_cmp(&xtxb[b].abs()))?;
-    if !xtxb
-        .iter()
-        .enumerate()
-        .all(|(k, &v)| (v - f64::from(k == best_c)).abs() < 1e-6)
-    {
-        return None;
-    }
-    let mut z = vec![Dd::ZERO; p];
-    for i in 0..p {
-        let mut s = if i == best_c { Dd(1.0, 0.0) } else { Dd::ZERO };
-        for k in 0..i {
-            s = s.add(r_dd[k * p + i].mul(z[k]).neg());
-        }
-        z[i] = s.div(r_dd[i * p + i]);
-    }
-    for i in (0..p).rev() {
-        for k in (i + 1)..p {
-            z[i] = z[i].add(r_dd[i * p + k].mul(z[k]).neg());
-        }
-        z[i] = z[i].div(r_dd[i * p + i]);
-    }
-    let xj_dd: Vec<Dd> = (0..n)
-        .map(|i| (0..p).fold(Dd::ZERO, |a, k| a.add(Dd(x_raw[i * p + k], 0.0).mul(z[k]))))
-        .collect();
 
-    let mut grp_sums = vec![Dd::ZERO; d_loc * q];
-    let mut raw_sq = 0.0_f64;
-    for c in 0..q {
-        let mut v: Vec<Dd> = (0..n)
-            .map(|i| xj_dd[i].mul(Dd(b_grp[locations.ids[i] * q + c], 0.0)))
-            .collect();
-        dd_orth_col(&q_dd, p, p, &mut v, None);
-        for (i, &g) in locations.ids.iter().enumerate() {
-            let wx = v[i].mul(Dd(xjs[i * k_use + col_j], 0.0));
-            let val = wx.0 + wx.1;
-            raw_sq += val * val;
-            grp_sums[g * q + c] = grp_sums[g * q + c].add(wx);
-        }
-    }
-    Some(scaled_norm(grp_sums.iter().map(|d| (d.0 + d.1).abs())) <= 1e-26 * raw_sq.sqrt())
+    // The only centered spatial direction R contrasts the two groups. For
+    // centered, reflected x, diag(x) R is unchanged by exchanging matched
+    // rows and is orthogonal to x. Removing its intercept leaves both group
+    // sums zero, and the score signs are constant within each group.
+    left.sort_unstable_by(f64::total_cmp);
+    right.sort_unstable_by(f64::total_cmp);
+    left.iter().zip(right.iter().rev()).all(|(&a, &b)| a == -b)
 }
 
 /// Detect algebraic co-location group cancellation in conditional weights before root finding
 /// or covariance projection (`spec/0.6.0/scpc.md` §5, `verification.md` V02).
-#[allow(clippy::too_many_arguments)]
 fn check_colocation_group_degeneracy(
     wx: &[f64],
-    wfin: &[f64],
     common: &ScpcRequest<'_>,
     col_j: usize,
     locations: &Locations,
@@ -573,13 +469,7 @@ fn check_colocation_group_degeneracy(
     if num_group_norm > 0.0
         && den_group_frob <= 64.0 * f64::EPSILON * (n as f64).sqrt() * den_raw_frob
     {
-        let algebraically_zero = match common.raw_ols {
-            Some((x_raw, p, bread)) => {
-                dd_exact_colocation_zero(wfin, common, locations, col_j, x_raw, p, bread)
-            }
-            None => Some(den_group_frob == 0.0),
-        };
-        if algebraically_zero == Some(true) {
+        if width == 2 && has_reflected_ols_groups(common, locations, col_j) {
             return Err(CoreError::calibration("SCPC conditional benchmark has zero denominator variance and positive numerator variance").with_message(format!(
                 "Coefficient {col_j}: conditional denominator weights sum to zero within every co-location group (positive numerator variance, zero denominator variance across all decays)."
             )));
@@ -818,9 +708,7 @@ fn compute_uncond_stats(
 fn finalize_scpc_output(
     k_use: usize,
     q: usize,
-    width: usize,
-    oms_full: &[f64],
-    full_width: usize,
+    location_family: &ProbabilityFamily,
     cv_loc_sol: CriticalSolution,
     coef: &[f64],
     se_vec: &[f64],
@@ -840,22 +728,14 @@ fn finalize_scpc_output(
     // Observed two-sided p-values MUST use inclusive tails at genuine atoms (`scpc.md` §5).
     let p_u = map_indices(k_use, |j| {
         let mut ws = ProbabilityWorkspace::new(q);
-        ws.maximum(
-            oms_full,
-            full_width,
-            tau_vec[j].abs() / q_root,
-            TailKind::Inclusive,
-            None,
-        )
+        ws.maximum(location_family, tau_vec[j].abs() / q_root, TailKind::Inclusive)
     })?;
 
     let cvs_uncond: Option<[f64; 4]> = if cvs {
         let vals = map_indices(EXTRA_CV_LEVELS.len(), |idx| {
             let mut ws = ProbabilityWorkspace::new(q);
             ws.critical_with_hint(
-                oms_full,
-                full_width,
-                q,
+                location_family,
                 EXTRA_CV_LEVELS[idx],
                 cv_tolerance,
                 Some(cvfin),
@@ -879,24 +759,16 @@ fn finalize_scpc_output(
 
     if let Some(omsx_list) = omsx_list {
         let cond_results = map_indices(k_use, |j| {
-            let omsx = &omsx_list[j];
+            let family = ProbabilityFamily::new(&omsx_list[j], q + 1, q)?;
             let mut ws = ProbabilityWorkspace::new(q);
-            let cvx_sol = ws.critical_with_hint(omsx, width, q, 0.05, cv_tolerance, Some(cvfin))?;
-            let (p_c, p_idx) = ws.maximum(
-                omsx,
-                width,
-                tau_vec[j].abs() / q_root,
-                TailKind::Inclusive,
-                None,
-            )?;
+            let cvx_sol = ws.critical_with_hint(&family, 0.05, cv_tolerance, Some(cvfin))?;
+            let (p_c, p_idx) = ws.maximum(&family, tau_vec[j].abs() / q_root, TailKind::Inclusive)?;
             let cond_cvs = if cvs {
                 let extra = map_indices(EXTRA_CV_LEVELS.len(), |idx| {
                     let mut inner = ProbabilityWorkspace::new(q);
                     inner
                         .critical_with_hint(
-                            omsx,
-                            width,
-                            q,
+                            &family,
                             EXTRA_CV_LEVELS[idx],
                             cv_tolerance,
                             Some(cvx_sol.cv),
@@ -1001,10 +873,7 @@ fn finalize_scpc_output(
 struct ScpcPhaseOne<'a> {
     geom: UnitDiameterGeometry<'a>,
     mesh: DecayMesh,
-    oms_full: Vec<f64>,
-    full_width: usize,
-    q: usize,
-    cv_loc_sol: CriticalSolution,
+    selected: SelectedPrefix,
     wfin: Vec<f64>,
     basis_metadata: BasisMetadata,
     tied: bool,
@@ -1024,7 +893,7 @@ fn project_conditional_weights(
     let width = q + 1;
     let project_col = |j, host: Option<&Residualize<'_>>| {
         let wx = conditional_basis(wfin, q, common, &xj, xjs, j, host)?;
-        check_colocation_group_degeneracy(&wx, wfin, common, j, geom.locations(), width)?;
+        check_colocation_group_degeneracy(&wx, common, j, geom.locations(), width)?;
         Ok(normalize_covariance_basis(wx))
     };
     if residualize.is_some() {
@@ -1040,11 +909,12 @@ fn finish_scpc_pipeline(
     residualize: Option<&Residualize<'_>>,
 ) -> Result<ScpcOutput, CoreError> {
     let k_use = common.coef.len();
-    let width = phase1.q + 1;
+    let q = phase1.selected.q;
+    let width = q + 1;
     // Host fixed-effect callbacks execute strictly on the initiating thread without requiring Sync.
     let precomputed_wx = (!common.uncond && residualize.is_some())
         .then(|| {
-            project_conditional_weights(&phase1.geom, &phase1.wfin, phase1.q, common, residualize)
+            project_conditional_weights(&phase1.geom, &phase1.wfin, q, common, residualize)
         })
         .transpose()?;
 
@@ -1057,14 +927,14 @@ fn finish_scpc_pipeline(
             Some(project_conditional_weights(
                 &phase1.geom,
                 &phase1.wfin,
-                phase1.q,
+                q,
                 common,
                 None,
             )?)
         };
 
         let (se_vec, tau_vec) =
-            compute_uncond_stats(&phase1.wfin, common.wj, common.n, phase1.q, common.coef)?;
+            compute_uncond_stats(&phase1.wfin, common.wj, common.n, q, common.coef)?;
         let omsx_list = wx_list
             .map(|wx| {
                 let wx_refs: Vec<&[f64]> = wx.iter().map(Vec::as_slice).collect();
@@ -1075,11 +945,9 @@ fn finish_scpc_pipeline(
 
         finalize_scpc_output(
             k_use,
-            phase1.q,
-            width,
-            &phase1.oms_full,
-            phase1.full_width,
-            phase1.cv_loc_sol,
+            q,
+            &phase1.selected.family,
+            phase1.selected.solution,
             common.coef,
             &se_vec,
             &tau_vec,
@@ -1133,9 +1001,9 @@ pub(crate) fn run_scpc_prepared(
             let distmat = exact.then(|| geom.dense_norm_matrix()).transpose()?;
 
             let mut qmax = q_limit.min(INITIAL_PREFIX_LIMIT);
-            let (weights, candidates, tied, mut basis_metadata, oms_full, q, cv_loc_sol) = loop {
+            let (weights, candidates, mut basis_metadata, selected) = loop {
                 qmax = qmax.min(q_limit);
-                let (weights, candidates, cutoff_tied, more_positive, tied, meta) =
+                let (weights, candidates, cutoff_tied, more_positive, meta) =
                     match (distmat.as_deref(), subsets_opt.as_deref()) {
                         (Some(dm), None) => {
                             let b: ScpcBasis = scpc_basis_with_op_size(dm, n, c0_norm, qmax, n)?;
@@ -1145,7 +1013,6 @@ pub(crate) fn run_scpc_prepared(
                                 b.candidates,
                                 b.cutoff_tied,
                                 b.more_positive,
-                                b.tied,
                                 meta,
                             )
                         }
@@ -1158,7 +1025,6 @@ pub(crate) fn run_scpc_prepared(
                                 lb.candidates,
                                 lb.cutoff_tied,
                                 lb.more_positive,
-                                lb.tied,
                                 lb.metadata,
                             )
                         }
@@ -1181,7 +1047,7 @@ pub(crate) fn run_scpc_prepared(
                 let full_width = qmax + 1;
                 let oms = project_mesh_omegas(&geom, &[&weights], &[full_width], &mesh.rates_norm)?
                     .remove(0);
-                let Some((q_opt, cv_sol)) =
+                let Some(selected) =
                     select_final_q(&oms, full_width, &candidates, common.cv_tolerance)?
                 else {
                     let tau = crate::basis::tau_floor(n);
@@ -1193,36 +1059,30 @@ pub(crate) fn run_scpc_prepared(
                     )));
                 };
                 let max_cand = *candidates.last().unwrap();
-                if q_opt == max_cand && more_positive && qmax < q_limit {
+                if selected.q == max_cand && more_positive && qmax < q_limit {
                     qmax = q_limit.min(qmax * 2);
                     continue;
                 }
-                break (weights, candidates, tied, meta, oms, q_opt, cv_sol);
+                break (weights, candidates, meta, selected);
             };
             drop(distmat);
 
+            let q = selected.q;
             basis_metadata.q_effective = q;
-            if exact {
-                let max_pos = *candidates.last().unwrap();
-                if basis_metadata.total_positive_rank.is_some() {
-                    basis_metadata.all_positive_directions_used = Some(q == max_pos);
-                }
-            } else {
-                basis_metadata.all_positive_directions_used =
-                    basis_metadata.total_positive_rank.map(|r| q == r);
-            }
+            basis_metadata.retained_tie_count = crate::basis::retained_tie_count(&candidates, q);
+            basis_metadata.all_positive_directions_used = basis_metadata
+                .total_positive_rank
+                .map(|rank| q == rank)
+                .or(basis_metadata.all_positive_directions_used);
             let full_width = qmax + 1;
             let wfin = trim_basis_columns(&weights, n, full_width, q + 1)?;
             Ok(ScpcPhaseOne {
                 geom,
                 mesh,
-                oms_full,
-                full_width,
-                q,
-                cv_loc_sol,
+                selected,
                 wfin,
                 basis_metadata,
-                tied,
+                tied: basis_metadata.retained_tie_count > 0,
                 approx: !exact,
             })
         },

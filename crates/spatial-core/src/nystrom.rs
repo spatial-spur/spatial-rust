@@ -382,7 +382,7 @@ pub(crate) fn combine_landmarks(
                 positive_rank_lower_bound: 1,
                 total_positive_rank: None,
                 all_positive_directions_used: Some(false),
-                retained_tie_count: usize::from(blocks.tied),
+                retained_tie_count: 0,
             };
             return Ok((weights, blocks, meta));
         }
@@ -461,7 +461,7 @@ pub(crate) fn combine_landmarks(
             positive_rank_lower_bound: 1,
             total_positive_rank: None,
             all_positive_directions_used: Some(false),
-            retained_tie_count: usize::from(blocks.tied),
+            retained_tie_count: 0,
         };
         return Ok((weights, blocks, meta));
     }
@@ -487,7 +487,7 @@ pub(crate) fn combine_landmarks(
             Some(max_pos)
         },
         all_positive_directions_used: Some(!blocks.more_positive && final_rank == max_pos),
-        retained_tie_count: usize::from(blocks.tied),
+        retained_tie_count: basis::retained_tie_count(&blocks.ends, final_rank),
     };
     Ok((weights, blocks, meta))
 }

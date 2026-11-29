@@ -107,9 +107,18 @@ impl ScpcBasis {
             positive_rank_lower_bound: lb,
             total_positive_rank: total,
             all_positive_directions_used: all_used,
-            retained_tie_count: usize::from(self.tied),
+            retained_tie_count: retained_tie_count(&self.candidates, q_effective),
         }
     }
+}
+
+pub(crate) fn retained_tie_count(block_ends: &[usize], q: usize) -> usize {
+    std::iter::once(0)
+        .chain(block_ends.iter().copied())
+        .zip(block_ends.iter().copied())
+        .take_while(|&(_, end)| end <= q)
+        .filter(|&(start, end)| end - start > 1)
+        .count()
 }
 
 /// The leading algebraic eigenvectors of the exponential covariance restricted

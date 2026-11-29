@@ -823,6 +823,7 @@ pub fn run_fitted_scpc(
     let raw_ols = (prep.instruments.is_none()
         && fe_id.is_none()
         && residualize.is_none()
+        && prep.direction_design.is_none()
         && prep.cluster_ids.is_none())
     .then(|| prep.design.map(|x| (x, prep.design_cols, prep.bread)))
     .flatten();
@@ -860,16 +861,6 @@ pub fn run_fitted_scpc(
         );
     };
     let (coords, perm) = normalize_coords(coords, n, d, metric)?;
-    let raw_ols_perm = raw_ols.map(|(x, p, bread)| {
-        let xp: Vec<f64> = perm
-            .iter()
-            .flat_map(|&old| x[old * p..(old + 1) * p].iter().copied())
-            .collect();
-        (xp, p, bread)
-    });
-    let raw_ols_ref = raw_ols_perm
-        .as_ref()
-        .map(|(xp, p, bread)| (xp.as_slice(), *p, *bread));
     let wj: Vec<_> = perm
         .iter()
         .flat_map(|&old| inputs.wj[old * k..(old + 1) * k].iter().copied())
@@ -901,7 +892,7 @@ pub fn run_fitted_scpc(
             proj_u: inputs.proj_u.as_deref(),
             proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
             proj_rank: inputs.proj_rank,
-            raw_ols: raw_ols_ref,
+            raw_ols,
             cv_tolerance: options.cv_tolerance,
             nthreads: options.nthreads,
             mode: ScpcMode::Nystrom {
