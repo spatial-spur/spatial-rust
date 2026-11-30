@@ -408,7 +408,6 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
     let q_i32 = i32::try_from(q)
         .map_err(|_| CoreError::invalid_input("matrix dimension exceeds LAPACK i32 range"))?;
     let mut values = crate::zeroed(&[n], "eigenvalues")?;
-    let mut status = 0;
     let alloc_ints = |len: usize, msg: &'static str| -> Result<Vec<i32>, CoreError> {
         let mut buf = Vec::new();
         buf.try_reserve_exact(len)
@@ -416,59 +415,79 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
         buf.resize(len, 0);
         Ok(buf)
     };
-    let checked_workspaces =
-        |work_q: f64, iwork_q: i32, min_work: Option<usize>, min_iwork: Option<usize>| {
-            if iwork_q < 1 {
-                return Err(CoreError::internal(
-                    "SCPC basis eigensolver workspace query failed",
-                ));
-            }
-            if !work_q.is_finite() || !(1.0..=i32::MAX as f64).contains(&work_q) {
-                return Err(CoreError::invalid_input(
-                    "eigensolver workspace exceeds LAPACK i32 limit",
-                ));
-            }
-            let min_w = min_work.ok_or(CoreError::invalid_input(
-                "eigensolver workspace exceeds LAPACK i32 limit",
-            ))?;
-            let min_iw = min_iwork.ok_or(CoreError::invalid_input(
-                "eigensolver integer workspace exceeds LAPACK i32 limit",
-            ))?;
-            let lwork = (work_q.ceil() as usize).max(min_w);
-            let liwork = (iwork_q as usize).max(min_iw);
-            let lwork_i32 = i32::try_from(lwork).map_err(|_| {
-                CoreError::invalid_input("eigensolver workspace exceeds LAPACK i32 limit")
-            })?;
-            let liwork_i32 = i32::try_from(liwork).map_err(|_| {
-                CoreError::invalid_input("eigensolver integer workspace exceeds LAPACK i32 limit")
-            })?;
-            Ok((lwork, liwork, lwork_i32, liwork_i32))
-        };
-
-    if q == n {
-        let mut work_query = 0.0_f64;
-        let mut iwork_query = 0_i32;
-        let neg1 = -1_i32;
+    let full = q == n;
+    let (mut vectors, mut support) = if full {
+        (Vec::new(), Vec::new())
+    } else {
+        let vectors = crate::zeroed(&[q, n], "eigenvectors")?;
+        let support_len = q.checked_mul(2).ok_or(CoreError::invalid_input(
+            "matrix dimension exceeds LAPACK i32 range",
+        ))?;
+        let support = alloc_ints(support_len, "eigensolver support allocation failed")?;
+        (vectors, support)
+    };
+    let lower = n_i32 - q_i32 + 1;
+    let mut found = 0;
+    let mut decompose = |work: &mut [f64], lwork: i32, iwork: &mut [i32], liwork: i32| {
+        let mut status = 0;
+        // The input and output buffers cover the driver dimensions. Both work
+        // buffers have one element for a query (-1) and the checked sizes for a solve.
         unsafe {
-            dsyevd_(
-                b"V".as_ptr(),
-                b"L".as_ptr(),
-                &n_i32,
-                a.as_mut_ptr(),
-                &n_i32,
-                values.as_mut_ptr(),
-                &mut work_query,
-                &neg1,
-                &mut iwork_query,
-                &neg1,
-                &mut status,
-            );
+            if full {
+                dsyevd_(
+                    b"V".as_ptr(),
+                    b"L".as_ptr(),
+                    &n_i32,
+                    a.as_mut_ptr(),
+                    &n_i32,
+                    values.as_mut_ptr(),
+                    work.as_mut_ptr(),
+                    &lwork,
+                    iwork.as_mut_ptr(),
+                    &liwork,
+                    &mut status,
+                );
+            } else {
+                dsyevr_(
+                    b"V".as_ptr(),
+                    b"I".as_ptr(),
+                    b"L".as_ptr(),
+                    &n_i32,
+                    a.as_mut_ptr(),
+                    &n_i32,
+                    &0.0,
+                    &0.0,
+                    &lower,
+                    &n_i32,
+                    &0.0,
+                    &mut found,
+                    values.as_mut_ptr(),
+                    vectors.as_mut_ptr(),
+                    &n_i32,
+                    support.as_mut_ptr(),
+                    work.as_mut_ptr(),
+                    &lwork,
+                    iwork.as_mut_ptr(),
+                    &liwork,
+                    &mut status,
+                );
+            }
         }
-        if status != 0 {
-            return Err(CoreError::internal(
-                "SCPC basis eigensolver workspace query failed",
-            ));
-        }
+        status
+    };
+    let mut work_query = [0.0];
+    let mut iwork_query = [0];
+    if decompose(&mut work_query, -1, &mut iwork_query, -1) != 0 || iwork_query[0] < 1 {
+        return Err(CoreError::internal(
+            "SCPC basis eigensolver workspace query failed",
+        ));
+    }
+    if !work_query[0].is_finite() || !(1.0..=i32::MAX as f64).contains(&work_query[0]) {
+        return Err(CoreError::invalid_input(
+            "eigensolver workspace exceeds LAPACK i32 limit",
+        ));
+    }
+    let (min_work, min_iwork) = if full {
         let min_work = n
             .checked_mul(n)
             .and_then(|nn| nn.checked_mul(2))
@@ -476,116 +495,38 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
                 n.checked_mul(6)
                     .and_then(|s| s.checked_add(1)?.checked_add(w))
             });
-        let min_iwork = n.checked_mul(5).and_then(|s| s.checked_add(3));
-        let (lwork, liwork, lwork_i32, liwork_i32) =
-            checked_workspaces(work_query, iwork_query, min_work, min_iwork)?;
-        let mut work = crate::zeroed(&[lwork], "eigensolver workspace")?;
-        let mut iwork = alloc_ints(liwork, "eigensolver integer workspace allocation failed")?;
-        unsafe {
-            dsyevd_(
-                b"V".as_ptr(),
-                b"L".as_ptr(),
-                &n_i32,
-                a.as_mut_ptr(),
-                &n_i32,
-                values.as_mut_ptr(),
-                work.as_mut_ptr(),
-                &lwork_i32,
-                iwork.as_mut_ptr(),
-                &liwork_i32,
-                &mut status,
-            );
-        }
-        if status != 0 {
-            return Err(CoreError::internal(
-                "SCPC basis eigensolver failed to converge",
-            ));
-        }
+        (min_work, n.checked_mul(5).and_then(|s| s.checked_add(3)))
+    } else {
+        (n.checked_mul(26), n.checked_mul(10))
+    };
+    let min_work = min_work.ok_or(CoreError::invalid_input(
+        "eigensolver workspace exceeds LAPACK i32 limit",
+    ))?;
+    let min_iwork = min_iwork.ok_or(CoreError::invalid_input(
+        "eigensolver integer workspace exceeds LAPACK i32 limit",
+    ))?;
+    let lwork = (work_query[0].ceil() as usize).max(min_work);
+    let liwork = (iwork_query[0] as usize).max(min_iwork);
+    let lwork_i32 = i32::try_from(lwork)
+        .map_err(|_| CoreError::invalid_input("eigensolver workspace exceeds LAPACK i32 limit"))?;
+    let liwork_i32 = i32::try_from(liwork).map_err(|_| {
+        CoreError::invalid_input("eigensolver integer workspace exceeds LAPACK i32 limit")
+    })?;
+    let mut work = crate::zeroed(&[lwork], "eigensolver workspace")?;
+    let mut iwork = alloc_ints(liwork, "eigensolver integer workspace allocation failed")?;
+    let status = decompose(&mut work, lwork_i32, &mut iwork, liwork_i32);
+    if status != 0 || (!full && found as usize != q) {
+        return Err(CoreError::internal(
+            "SCPC basis eigensolver failed to converge",
+        ));
+    }
+    if full {
         values.reverse();
         let mut vectors = crate::zeroed(&[n, n], "eigenvectors")?;
         for j in 0..n {
             vectors[(n - 1 - j) * n..(n - j) * n].copy_from_slice(&a[j * n..(j + 1) * n]);
         }
         return Ok(Eigenpairs { values, vectors });
-    }
-
-    let mut vectors = crate::zeroed(&[q, n], "eigenvectors")?;
-    let support_len = q.checked_mul(2).ok_or(CoreError::invalid_input(
-        "matrix dimension exceeds LAPACK i32 range",
-    ))?;
-    let mut support = alloc_ints(support_len, "eigensolver support allocation failed")?;
-    let lower = n_i32 - q_i32 + 1;
-    let mut found = 0;
-    let mut work_query = 0.0_f64;
-    let mut iwork_query = 0_i32;
-    let neg1 = -1_i32;
-    unsafe {
-        dsyevr_(
-            b"V".as_ptr(),
-            b"I".as_ptr(),
-            b"L".as_ptr(),
-            &n_i32,
-            a.as_mut_ptr(),
-            &n_i32,
-            &0.0,
-            &0.0,
-            &lower,
-            &n_i32,
-            &0.0,
-            &mut found,
-            values.as_mut_ptr(),
-            vectors.as_mut_ptr(),
-            &n_i32,
-            support.as_mut_ptr(),
-            &mut work_query,
-            &neg1,
-            &mut iwork_query,
-            &neg1,
-            &mut status,
-        );
-    }
-    if status != 0 {
-        return Err(CoreError::internal(
-            "SCPC basis eigensolver workspace query failed",
-        ));
-    }
-    let (lwork, liwork, lwork_i32, liwork_i32) = checked_workspaces(
-        work_query,
-        iwork_query,
-        n.checked_mul(26),
-        n.checked_mul(10),
-    )?;
-    let mut work = crate::zeroed(&[lwork], "eigensolver workspace")?;
-    let mut iwork = alloc_ints(liwork, "eigensolver integer workspace allocation failed")?;
-    unsafe {
-        dsyevr_(
-            b"V".as_ptr(),
-            b"I".as_ptr(),
-            b"L".as_ptr(),
-            &n_i32,
-            a.as_mut_ptr(),
-            &n_i32,
-            &0.0,
-            &0.0,
-            &lower,
-            &n_i32,
-            &0.0,
-            &mut found,
-            values.as_mut_ptr(),
-            vectors.as_mut_ptr(),
-            &n_i32,
-            support.as_mut_ptr(),
-            work.as_mut_ptr(),
-            &lwork_i32,
-            iwork.as_mut_ptr(),
-            &liwork_i32,
-            &mut status,
-        );
-    }
-    if status != 0 || found as usize != q {
-        return Err(CoreError::internal(
-            "SCPC basis eigensolver failed to converge",
-        ));
     }
     values.truncate(q);
     values.reverse();
