@@ -47,12 +47,32 @@ program spurtransform, rclass sortpreserve
         local groups `group'
     }
     if "`radius'" == "" local radius -1
-    if "`separately'" == "" {
+
+    local joint = "`separately'" == ""
+    local variables : word count `varlist'
+    local passes 1
+    local inputs `varlist'
+    local results `source'
+    if `joint' {
         marksample touse
+    }
+    else {
+        marksample selected, novarlist
+        local passes `variables'
+        local variables 1
+    }
+    forvalues i = 1/`passes' {
+        if !`joint' {
+            local inputs : word `i' of `varlist'
+            local results : word `i' of `source'
+            tempvar touse
+            quietly gen byte `touse' = `selected' & !missing(`inputs')
+        }
         if `cluster' {
             quietly replace `touse' = 0 if missing(`groups')
             quietly count if `touse'
-            if r(N) == 0 {
+            local n_kept = r(N)
+            if `n_kept' == 0 {
                 di as error "Too few observations in the selected sample"
                 exit 2001
             }
@@ -67,50 +87,16 @@ program spurtransform, rclass sortpreserve
             _spatial_spur coords, sample(`touse') `latlong'
             local coords `r(coords)'
             local d = r(d)
+            local n_kept = r(n)
         }
-        quietly count if `touse'
-        local n_kept = r(N)
-        local variables : word count `varlist'
-        _spatial_spur invoke, vars("`coords' `groups' `varlist' `source'") sample(`touse') ///
+        _spatial_spur invoke, vars("`coords' `groups' `inputs' `results'") sample(`touse') ///
             command(`"spur_transform `d' `transformation' `ll' "`radius'" `cluster' `variables' "`nthreads'" `rank' `isolated_count'"')
-    }
-    else {
-        marksample selected, novarlist
-        local n_kept .
-        local i = 0
-        foreach v of local varlist {
-            local ++i
-            tempvar touse
-            quietly gen byte `touse' = `selected' & !missing(`v')
-            if `cluster' {
-                quietly replace `touse' = 0 if missing(`groups')
-                quietly count if `touse'
-                if r(N) == 0 {
-                    di as error "Too few observations in the selected sample"
-                    exit 2001
-                }
-            }
-            else {
-                capture unab coord_vars : s_*
-                if !_rc {
-                    foreach cv of local coord_vars {
-                        quietly replace `touse' = 0 if missing(`cv')
-                    }
-                }
-                _spatial_spur coords, sample(`touse') `latlong'
-                local coords `r(coords)'
-                local d = r(d)
-            }
-            local result : word `i' of `source'
-            _spatial_spur invoke, vars("`coords' `groups' `v' `result'") sample(`touse') ///
-                command(`"spur_transform `d' `transformation' `ll' "`radius'" `cluster' 1 "`nthreads'" `rank' `isolated_count'"')
-        }
     }
     local native_dist_units "`r(dist_units)'"
     _spatial_spur commit, outputs("`outputs'") source("`source'") `replace'
     if !missing(scalar(`rank')) return scalar whitening_rank = scalar(`rank')
     return scalar isolated_count = scalar(`isolated_count')
-    if !missing(`n_kept') {
+    if `joint' {
         return scalar n_obs = `n_kept'
         return scalar n_excluded = _N - `n_kept'
     }
