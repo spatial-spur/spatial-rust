@@ -1268,15 +1268,13 @@ impl<'a> PreparedHalfLife<'a> {
                 reason,
             ));
         }
-        let mut advisories = AdvisoryFlags::for_basis(&self.basis_metadata)
-            .with(AdvisoryFlags::HEURISTIC_CONFIDENCE_SET);
-
         let (t_init, h_init) = half_life_search_grid_060(self.geom.d_min_norm)?;
         self.ensure_cached(h_init.iter().copied())?;
 
         let mut trace = Vec::with_capacity(t_init.len());
-        let to_entry =
-            |t: f64, h_norm: f64, count: usize, stage: HalfLifeTraceStage| HalfLifeTraceEntry {
+        let to_entry = |t, h_norm, stage, cache: &BTreeMap<_, _>| {
+            let count = cache[&canonical_h_bits(h_norm)];
+            HalfLifeTraceEntry {
                 t,
                 h_norm,
                 h_phys: h_norm * diameter,
@@ -1285,18 +1283,16 @@ impl<'a> PreparedHalfLife<'a> {
                 pvalue: Some((count + 1) as f64 / (b + 1) as f64),
                 accepted: accept_halflife_level(count, b, level),
                 stage,
-            };
+            }
+        };
 
-        for (i, (&t, &h)) in t_init.iter().zip(&h_init).enumerate() {
-            let stage = if i == 0 {
-                HalfLifeTraceStage::EndpointZero
-            } else if i + 1 == t_init.len() {
-                HalfLifeTraceStage::EndpointInf
-            } else {
-                HalfLifeTraceStage::InitialGrid
+        for (&t, &h) in t_init.iter().zip(&h_init) {
+            let stage = match t {
+                0.0 => HalfLifeTraceStage::EndpointZero,
+                1.0 => HalfLifeTraceStage::EndpointInf,
+                _ => HalfLifeTraceStage::InitialGrid,
             };
-            let cnt = self.point_cache[&canonical_h_bits(h)];
-            trace.push(to_entry(t, h, cnt, stage));
+            trace.push(to_entry(t, h, stage, &self.point_cache));
         }
 
         // Locate every adjacent acceptance sign change and run 20-step bisection in t.
@@ -1323,8 +1319,7 @@ impl<'a> PreparedHalfLife<'a> {
             }
             self.ensure_cached(midpoints.iter().map(|&(_, h)| h))?;
             for ((_, _, lo, hi, left_acc), &(mid, h)) in transitions.iter_mut().zip(&midpoints) {
-                let cnt = self.point_cache[&canonical_h_bits(h)];
-                let entry = to_entry(mid, h, cnt, HalfLifeTraceStage::Bisection);
+                let entry = to_entry(mid, h, HalfLifeTraceStage::Bisection, &self.point_cache);
                 if entry.accepted == *left_acc {
                     *lo = mid;
                 } else {
@@ -1383,46 +1378,35 @@ impl<'a> PreparedHalfLife<'a> {
             ));
         }
 
-        let lower_is_zero = component_details.first().is_some_and(|c| c.lower_is_zero);
-        let upper_is_inf = component_details.last().is_some_and(|c| c.upper_is_inf);
-        let upper_inf_overflow = component_details
-            .last()
-            .is_some_and(|c| c.upper_inf_from_overflow);
-        let lower_closed = component_details.first().is_some_and(|c| c.lower_closed);
-        let upper_closed = component_details.last().is_some_and(|c| c.upper_closed);
-
-        if (lower_is_zero && !exact_zero_entry.accepted)
-            || (upper_is_inf && !exact_inf_entry.accepted)
-        {
-            advisories.insert(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT);
-        }
-
-        let ep_from =
-            |entry: &HalfLifeTraceEntry, bound_is_extreme, inf_from_overflow, endpoint_closed| {
-                HalfLifeEndpointState {
-                    evaluated: true,
-                    bypass_reason: BypassReason::None,
-                    has_count: entry.exceedance_count.is_some(),
-                    exceedance_count: entry.exceedance_count,
-                    b_draws: entry.b_draws,
-                    pvalue: entry.pvalue,
-                    accepted: entry.accepted,
-                    bound_is_extreme,
-                    inf_from_overflow,
-                    endpoint_closed,
-                }
-            };
-        let exact_zero = ep_from(exact_zero_entry, lower_is_zero, false, lower_closed);
+        let ep_from = |entry: &HalfLifeTraceEntry, bound_is_extreme, inf_from_overflow| {
+            HalfLifeEndpointState {
+                evaluated: true,
+                bypass_reason: BypassReason::None,
+                has_count: entry.exceedance_count.is_some(),
+                exceedance_count: entry.exceedance_count,
+                b_draws: entry.b_draws,
+                pvalue: entry.pvalue,
+                accepted: entry.accepted,
+                bound_is_extreme,
+                inf_from_overflow,
+                endpoint_closed: entry.accepted,
+            }
+        };
+        let exact_zero = ep_from(
+            exact_zero_entry,
+            component_details.first().is_some_and(|c| c.lower_is_zero),
+            false,
+        );
+        let upper = component_details.last();
         let exact_inf = ep_from(
             exact_inf_entry,
-            upper_is_inf,
-            upper_inf_overflow,
-            upper_closed,
+            upper.is_some_and(|c| c.upper_is_inf),
+            upper.is_some_and(|c| c.upper_inf_from_overflow),
         );
 
         // Midpoints stay strictly inside disjoint, shrinking intervals.
         trace.sort_unstable_by(|a, b| a.t.total_cmp(&b.t));
-        Ok(SpurHalfLifeOutput {
+        let mut output = SpurHalfLifeOutput {
             max_dist: diameter,
             tied: self.basis_metadata.retained_tie_count > 0,
             all_directions: self
@@ -1441,8 +1425,11 @@ impl<'a> PreparedHalfLife<'a> {
             component_details,
             trace,
             brackets,
-            advisory_flags: advisories,
-        })
+            advisory_flags: AdvisoryFlags::for_basis(&self.basis_metadata)
+                .with(AdvisoryFlags::HEURISTIC_CONFIDENCE_SET),
+        };
+        output.advisory_flags = output.resolved_endpoints(true).2;
+        Ok(output)
     }
 }
 
