@@ -362,29 +362,21 @@ pub(crate) fn solve_decay_analytic(
             ));
         }
 
-        let midpoint = if lo > 0.0 && hi / lo > 4.0 {
-            let geom = (lo * hi).sqrt();
-            if geom > lo && geom < hi && geom.is_finite() {
-                geom
-            } else {
-                lo + 0.5 * (hi - lo)
+        let next = newton(c, f, slope, lo, hi).unwrap_or_else(|| {
+            if lo > 0.0 && hi / lo > 4.0 {
+                let geom = (lo * hi).sqrt();
+                if geom > lo && geom < hi && geom.is_finite() {
+                    return geom;
+                }
             }
-        } else {
             lo + 0.5 * (hi - lo)
-        };
-
-        let next = newton(c, f, slope, lo, hi).unwrap_or(midpoint);
-
-        if next == c || next <= lo || next >= hi {
-            if midpoint == c || midpoint <= lo || midpoint >= hi {
-                return Err(CoreError::calibration(
-                    "decay calibration stagnated before reaching tolerance",
-                ));
-            }
-            c = midpoint;
-        } else {
-            c = next;
+        });
+        if next <= lo || next >= hi {
+            return Err(CoreError::calibration(
+                "decay calibration stagnated before reaching tolerance",
+            ));
         }
+        c = next;
     }
 
     Err(CoreError::calibration("spatial decay calibration did not converge within 128 iterations")
