@@ -31,87 +31,39 @@ static SEXP sp_r_protected_call(SEXP (*fn)(void *), void *arg, int *jumped) {
 
 int sp_r_has_unwound(void) { return sp_r_did_unwind; }
 
-typedef struct { SEXPTYPE tp; R_xlen_t n; } sp_alloc_vec_args;
-static SEXP sp_thunk_alloc_vector(void *p) {
-    sp_alloc_vec_args *a = (sp_alloc_vec_args *) p;
-    return Rf_allocVector(a->tp, a->n);
-}
-SEXP sp_r_alloc_vector(SEXPTYPE tp, R_xlen_t n, int *jumped) {
-    sp_alloc_vec_args a = { tp, n };
-    return sp_r_protected_call(sp_thunk_alloc_vector, &a, jumped);
-}
-
-typedef struct { SEXPTYPE tp; int nrow; int ncol; } sp_alloc_mat_args;
-static SEXP sp_thunk_alloc_matrix(void *p) {
-    sp_alloc_mat_args *a = (sp_alloc_mat_args *) p;
-    return Rf_allocMatrix(a->tp, a->nrow, a->ncol);
-}
-SEXP sp_r_alloc_matrix(SEXPTYPE tp, int nrow, int ncol, int *jumped) {
-    sp_alloc_mat_args a = { tp, nrow, ncol };
-    return sp_r_protected_call(sp_thunk_alloc_matrix, &a, jumped);
-}
-
-#define SP_DEF_SEXP_CALL(name, arg_type, r_fn) \
-    static SEXP sp_thunk_##name(void *p) { return r_fn(*(arg_type *) p); } \
-    SEXP name(arg_type arg, int *jumped) { \
-        return sp_r_protected_call(sp_thunk_##name, &arg, jumped); \
+#define SP_ARGS(...) __VA_ARGS__
+#define SP_DEF_SEXP_CALL(name, fields, params, values, call) \
+    typedef struct { SP_ARGS fields } name##_args; \
+    static SEXP name##_thunk(void *p) { \
+        const name##_args *a = p; \
+        return call; \
+    } \
+    SEXP name(SP_ARGS params, int *jumped) { \
+        name##_args a = { SP_ARGS values }; \
+        return sp_r_protected_call(name##_thunk, &a, jumped); \
     }
 
-SP_DEF_SEXP_CALL(sp_r_scalar_real, double, Rf_ScalarReal)
-SP_DEF_SEXP_CALL(sp_r_scalar_int, int, Rf_ScalarInteger)
-SP_DEF_SEXP_CALL(sp_r_scalar_lgl, int, Rf_ScalarLogical)
-SP_DEF_SEXP_CALL(sp_r_scalar_str, SEXP, Rf_ScalarString)
-SP_DEF_SEXP_CALL(sp_r_protect, SEXP, Rf_protect)
+#define SP_SEXP1(name, t1, call) \
+    SP_DEF_SEXP_CALL(name, (t1 x;), (t1 x), (x), call)
+#define SP_SEXP2(name, t1, t2, call) \
+    SP_DEF_SEXP_CALL(name, (t1 x; t2 y;), (t1 x, t2 y), (x, y), call)
+#define SP_SEXP3(name, t1, t2, t3, call) \
+    SP_DEF_SEXP_CALL(name, (t1 x; t2 y; t3 z;), (t1 x, t2 y, t3 z), (x, y, z), call)
 
-typedef struct { const char *s; int len; } sp_mk_char_args;
-static SEXP sp_thunk_mk_char(void *p) {
-    sp_mk_char_args *a = (sp_mk_char_args *) p;
-    return Rf_mkCharLenCE(a->s, a->len, CE_UTF8);
-}
-SEXP sp_r_mk_char_utf8(const char *s, int len, int *jumped) {
-    sp_mk_char_args a = { s, len };
-    return sp_r_protected_call(sp_thunk_mk_char, &a, jumped);
-}
-
-typedef struct { SEXP vec; SEXP name; SEXP val; } sp_set_attrib_args;
-static SEXP sp_thunk_set_attrib(void *p) {
-    sp_set_attrib_args *a = (sp_set_attrib_args *) p;
-    return Rf_setAttrib(a->vec, a->name, a->val);
-}
-SEXP sp_r_set_attrib(SEXP vec, SEXP name, SEXP val, int *jumped) {
-    sp_set_attrib_args a = { vec, name, val };
-    return sp_r_protected_call(sp_thunk_set_attrib, &a, jumped);
-}
-
-typedef struct { SEXP fun; SEXP arg1; } sp_lang2_args;
-static SEXP sp_thunk_lang2(void *p) {
-    sp_lang2_args *a = (sp_lang2_args *) p;
-    return Rf_lang2(a->fun, a->arg1);
-}
-SEXP sp_r_lang2(SEXP fun, SEXP arg1, int *jumped) {
-    sp_lang2_args a = { fun, arg1 };
-    return sp_r_protected_call(sp_thunk_lang2, &a, jumped);
-}
-
-typedef struct { SEXP expr; SEXP env; int *err; } sp_eval_args;
-static SEXP sp_thunk_try_eval_silent(void *p) {
-    sp_eval_args *a = (sp_eval_args *) p;
-    return R_tryEvalSilent(a->expr, a->env, a->err);
-}
-SEXP sp_r_try_eval_silent(SEXP expr, SEXP env, int *err_flag, int *jumped) {
-    sp_eval_args a = { expr, env, err_flag };
-    return sp_r_protected_call(sp_thunk_try_eval_silent, &a, jumped);
-}
+SP_SEXP1(sp_r_scalar_real, double, Rf_ScalarReal(a->x))
+SP_SEXP1(sp_r_scalar_int, int, Rf_ScalarInteger(a->x))
+SP_SEXP1(sp_r_scalar_lgl, int, Rf_ScalarLogical(a->x))
+SP_SEXP1(sp_r_scalar_str, SEXP, Rf_ScalarString(a->x))
+SP_SEXP1(sp_r_protect, SEXP, Rf_protect(a->x))
+SP_SEXP2(sp_r_alloc_vector, SEXPTYPE, R_xlen_t, Rf_allocVector(a->x, a->y))
+SP_SEXP3(sp_r_alloc_matrix, SEXPTYPE, int, int, Rf_allocMatrix(a->x, a->y, a->z))
+SP_SEXP2(sp_r_mk_char_utf8, const char *, int, Rf_mkCharLenCE(a->x, a->y, CE_UTF8))
+SP_SEXP3(sp_r_set_attrib, SEXP, SEXP, SEXP, Rf_setAttrib(a->x, a->y, a->z))
+SP_SEXP2(sp_r_lang2, SEXP, SEXP, Rf_lang2(a->x, a->y))
+SP_SEXP3(sp_r_try_eval_silent, SEXP, SEXP, int *, R_tryEvalSilent(a->x, a->y, a->z))
+SP_SEXP2(sp_r_string_elt, SEXP, R_xlen_t, STRING_ELT(a->x, a->y))
 
 typedef struct { SEXP x; R_xlen_t i; SEXP v; } sp_str_elt_args;
-static SEXP sp_thunk_string_elt(void *p) {
-    sp_str_elt_args *a = (sp_str_elt_args *) p;
-    return STRING_ELT(a->x, a->i);
-}
-SEXP sp_r_string_elt(SEXP x, R_xlen_t i, int *jumped) {
-    sp_str_elt_args a = { x, i, R_NilValue };
-    return sp_r_protected_call(sp_thunk_string_elt, &a, jumped);
-}
 static SEXP sp_thunk_set_string_elt(void *p) {
     sp_str_elt_args *a = (sp_str_elt_args *) p;
     SET_STRING_ELT(a->x, a->i, a->v);
