@@ -60,18 +60,31 @@ pub const fn linalg_provider() -> &'static str {
 
 use std::fmt;
 
-/// Categorized error kind so host adapters can distinguish recoverable states
-/// (e.g. tied eigenspaces, degenerate variance, calibration failure) from bugs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErrorKind {
-    InvalidInput,
-    UnsupportedCase,
-    TiedEigenspace,
-    CalibrationFailed,
-    DegenerateVariance,
-    ResourceLimit,
-    NumericalAccuracy,
-    InternalFailure,
+macro_rules! error_kinds {
+    ($(#[$meta:meta])* $($kind:ident => $constructor:ident),+ $(,)?) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum ErrorKind { $($kind),+ }
+
+        impl CoreError {
+            $(pub const fn $constructor(message: &'static str) -> Self {
+                Self::new(ErrorKind::$kind, message)
+            })+
+        }
+    };
+}
+
+error_kinds! {
+    /// Categorized error kind so host adapters can distinguish recoverable states
+    /// (e.g. tied eigenspaces, degenerate variance, calibration failure) from bugs.
+    InvalidInput => invalid_input,
+    UnsupportedCase => unsupported,
+    TiedEigenspace => tied,
+    CalibrationFailed => calibration,
+    DegenerateVariance => degenerate,
+    ResourceLimit => resource_limit,
+    NumericalAccuracy => numerical_accuracy,
+    InternalFailure => internal,
 }
 
 /// A numerical input or calculation error, translated by each host adapter.
@@ -87,38 +100,6 @@ impl CoreError {
             kind,
             message: std::borrow::Cow::Borrowed(message),
         }
-    }
-
-    pub const fn invalid_input(message: &'static str) -> Self {
-        Self::new(ErrorKind::InvalidInput, message)
-    }
-
-    pub const fn unsupported(message: &'static str) -> Self {
-        Self::new(ErrorKind::UnsupportedCase, message)
-    }
-
-    pub const fn tied(message: &'static str) -> Self {
-        Self::new(ErrorKind::TiedEigenspace, message)
-    }
-
-    pub const fn calibration(message: &'static str) -> Self {
-        Self::new(ErrorKind::CalibrationFailed, message)
-    }
-
-    pub const fn degenerate(message: &'static str) -> Self {
-        Self::new(ErrorKind::DegenerateVariance, message)
-    }
-
-    pub const fn resource_limit(message: &'static str) -> Self {
-        Self::new(ErrorKind::ResourceLimit, message)
-    }
-
-    pub const fn numerical_accuracy(message: &'static str) -> Self {
-        Self::new(ErrorKind::NumericalAccuracy, message)
-    }
-
-    pub const fn internal(message: &'static str) -> Self {
-        Self::new(ErrorKind::InternalFailure, message)
     }
 
     pub const fn kind(&self) -> ErrorKind {
