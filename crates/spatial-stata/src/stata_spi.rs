@@ -151,6 +151,27 @@ pub fn active_obs() -> Vec<c_int> {
     obs
 }
 
+fn plugin_var_indices(
+    start: usize,
+    ncols: usize,
+    label: &str,
+    output: bool,
+) -> Result<std::ops::RangeInclusive<c_int>, String> {
+    let output = if output { " output" } else { "" };
+    let nvars = plugin_var_count();
+    let last = start
+        .checked_add(ncols)
+        .and_then(|end| end.checked_sub(1))
+        .ok_or_else(|| format!("{label}{output} variable index overflow"))?;
+    if start == 0 || last > nvars {
+        return Err(format!(
+            "{label} requires plugin{output} varlist indices {start}..={last}, but only {nvars} variables were passed"
+        ));
+    }
+    // Nonempty column ranges fit c_int because SF_nvars reports a c_int.
+    Ok(start as c_int..=last as c_int)
+}
+
 /// Read `ncols` contiguous variables from the `plugin call` varlist starting at
 /// 1-based `var_1based_start` across `obs`, returning row-major `obs.len() x ncols`.
 pub fn read_var_matrix(
@@ -162,32 +183,16 @@ pub fn read_var_matrix(
     if ncols == 0 {
         return Ok(Vec::new());
     }
-    let nvars = plugin_var_count();
-    let last_var = var_1based_start
-        .checked_add(ncols)
-        .and_then(|end| end.checked_sub(1))
-        .ok_or_else(|| format!("{label} variable index overflow"))?;
-    if var_1based_start == 0 || last_var > nvars {
-        return Err(format!(
-            "{label} requires plugin varlist indices {var_1based_start}..={last_var}, but only {nvars} variables were passed"
-        ));
-    }
-    if c_int::try_from(last_var).is_err() {
-        return Err(format!(
-            "{label} variable index {last_var} exceeds c_int range"
-        ));
-    }
+    let vars = plugin_var_indices(var_1based_start, ncols, label, false)?;
 
-    let n = obs.len();
-    let total = n
+    let total = obs
+        .len()
         .checked_mul(ncols)
         .ok_or_else(|| format!("{label} buffer size overflow"))?;
-    let mut out = vec![0.0; total];
+    let mut out = Vec::with_capacity(total);
 
-    for (row_idx, &st_obs) in obs.iter().enumerate() {
-        for col_idx in 0..ncols {
-            let var_idx = c_int::try_from(var_1based_start + col_idx)
-                .map_err(|_| format!("{label} variable index exceeds c_int range"))?;
+    for &st_obs in obs {
+        for (col_idx, var_idx) in vars.clone().enumerate() {
             let mut val: c_double = 0.0;
             let rc = unsafe { st_vdata(var_idx, st_obs, &mut val) };
             if rc != STATA_OK {
@@ -201,7 +206,7 @@ pub fn read_var_matrix(
                     col_idx + 1
                 ));
             }
-            out[row_idx * ncols + col_idx] = val;
+            out.push(val);
         }
     }
     Ok(out)
@@ -279,16 +284,7 @@ pub fn write_var_matrix(
     if ncols == 0 {
         return Ok(());
     }
-    let nvars = plugin_var_count();
-    let last_var = var_1based_start
-        .checked_add(ncols)
-        .and_then(|end| end.checked_sub(1))
-        .ok_or_else(|| format!("{label} output variable index overflow"))?;
-    if var_1based_start == 0 || last_var > nvars {
-        return Err(format!(
-            "{label} requires plugin output varlist indices {var_1based_start}..={last_var}, but only {nvars} variables were passed"
-        ));
-    }
+    let vars = plugin_var_indices(var_1based_start, ncols, label, true)?;
     let expected = obs
         .len()
         .checked_mul(ncols)
@@ -300,8 +296,6 @@ pub fn write_var_matrix(
             obs.len()
         ));
     }
-    c_int::try_from(last_var)
-        .map_err(|_| format!("{label} output variable index exceeds c_int range"))?;
     if obs.iter().any(|&row| row <= 0) {
         return Err(format!(
             "{label} output observation indices must be positive"
@@ -314,10 +308,8 @@ pub fn write_var_matrix(
             index % ncols + 1
         ));
     }
-    for (row_idx, &st_obs) in obs.iter().enumerate() {
-        for col_idx in 0..ncols {
-            let var_idx = (var_1based_start + col_idx) as c_int;
-            let val = data[row_idx * ncols + col_idx];
+    for (&st_obs, row) in obs.iter().zip(data.chunks_exact(ncols)) {
+        for (var_idx, &val) in vars.clone().zip(row) {
             let rc = unsafe { st_vstore(var_idx, st_obs, val) };
             if rc != STATA_OK {
                 return Err(format!(
