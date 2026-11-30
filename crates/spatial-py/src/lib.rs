@@ -12,11 +12,12 @@ use pyo3::marker::Ungil;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 use spatial_core::rng::{OwnedHalfLifeDraws, OwnedSpurDraws};
+use spatial_core::spur_op::halflife::OwnedSpurHalfLifeRequest;
 use spatial_core::{
     BasisMetadata, CoreError, DecayMeshSummary, DistanceUnits, DrawProvenance, ErrorKind,
     HalfLifeEndpointState, Metric, ScpcOutput, SpurHalfLifeOutput, SpurHalfLifePointOutput,
-    SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurI0Output, SpurI1Output, SpurPipelineRequest,
-    SpurRequest, SpurTransformKind, SpurTransformRequest,
+    SpurI0Output, SpurI1Output, SpurPipelineRequest, SpurRequest, SpurTransformKind,
+    SpurTransformRequest,
 };
 
 // PyO3 0.22's exception macro checks its own `gil-refs` feature in the caller.
@@ -1051,16 +1052,6 @@ py_spur_test_fn!(run_spur_i1(), false, None);
 py_spur_test_fn!(run_spur_i0_resid(x_in), true, Some(x_in));
 py_spur_test_fn!(run_spur_i1_resid(x_in), false, Some(x_in));
 
-type HlParsedInputs = (
-    Vec<f64>,
-    usize,
-    usize,
-    Metric,
-    Vec<f64>,
-    OwnedHalfLifeDraws,
-    Option<usize>,
-);
-
 #[allow(clippy::too_many_arguments)]
 fn parse_hl_inputs<'py>(
     py: Python<'py>,
@@ -1072,14 +1063,25 @@ fn parse_hl_inputs<'py>(
     draws: Option<Bound<'py, PyAny>>,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
-) -> PyResult<HlParsedInputs> {
-    let nthreads_usize = parse_nthreads(nthreads)?;
+    level: f64,
+) -> PyResult<OwnedSpurHalfLifeRequest> {
+    let nthreads = parse_nthreads(nthreads)?;
     let input = NumpyInput::new(py)?;
-    let (coords_vec, n, d, metric) = input.coords(coords, latlong)?;
-    let y_vec = input.vector(y, "y")?;
-    check_rows(y_vec.len(), n, "y length")?;
-    let py_draws = resolve_py_halflife_draws(&input, q, nrep, seed, draws.as_ref())?;
-    Ok((coords_vec, n, d, metric, y_vec, py_draws, nthreads_usize))
+    let (coords, n, d, metric) = input.coords(coords, latlong)?;
+    let y = input.vector(y, "y")?;
+    check_rows(y.len(), n, "y length")?;
+    let draws = resolve_py_halflife_draws(&input, q, nrep, seed, draws.as_ref())?;
+    Ok(OwnedSpurHalfLifeRequest {
+        coords,
+        n,
+        d,
+        metric,
+        y,
+        draws,
+        q,
+        level,
+        nthreads,
+    })
 }
 
 #[pyfunction]
@@ -1098,22 +1100,10 @@ fn run_spur_halflife<'py>(
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (coords_vec, n, d, metric, y_vec, py_draws, nthreads_usize) =
-        parse_hl_inputs(py, coords, y, q, nrep, seed, draws, latlong, nthreads)?;
-    let output = allow_threads_checked(py, || {
-        spatial_core::run_spur_halflife(&SpurHalfLifeRequest {
-            coords: &coords_vec,
-            n,
-            d,
-            metric,
-            y: &y_vec,
-            draws: py_draws.as_borrowed(),
-            q,
-            level,
-            nthreads: nthreads_usize,
-        })
-    })?
-    .map_err(map_core_err)?;
+    let request = parse_hl_inputs(
+        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level,
+    )?;
+    let output = allow_threads_checked(py, || request.confidence_set())?.map_err(map_core_err)?;
     build_spur_halflife_dict(py, output, normdist)
 }
 
@@ -1134,26 +1124,11 @@ fn run_spur_halflife_point<'py>(
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (coords_vec, n, d, metric, y_vec, py_draws, nthreads_usize) =
-        parse_hl_inputs(py, coords, y, q, nrep, seed, draws, latlong, nthreads)?;
-    let output = allow_threads_checked(py, || {
-        spatial_core::run_spur_halflife_point_in_units(
-            &SpurHalfLifePointRequest {
-                coords: &coords_vec,
-                n,
-                d,
-                metric,
-                y: &y_vec,
-                draws: py_draws.as_borrowed(),
-                q,
-                h0_norm: h0,
-                level,
-                nthreads: nthreads_usize,
-            },
-            normdist,
-        )
-    })?
-    .map_err(map_core_err)?;
+    let request = parse_hl_inputs(
+        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level,
+    )?;
+    let output =
+        allow_threads_checked(py, || request.test_point(h0, normdist))?.map_err(map_core_err)?;
     build_spur_halflife_point_dict(py, output)
 }
 

@@ -6,10 +6,10 @@ use crate::stata_spi::{
 };
 use crate::{format_core_error, parse_bool_flag, parse_nthreads, parse_seed, parse_usize};
 use spatial_core::rng::{OwnedHalfLifeDraws, OwnedSpurDraws};
+use spatial_core::spur_op::halflife::OwnedSpurHalfLifeRequest;
 use spatial_core::{
-    run_spur_halflife, run_spur_halflife_point_in_units, run_spur_i0, run_spur_i0_resid,
-    run_spur_i1, run_spur_i1_resid, run_spur_pipeline, run_spur_transform_detailed, DistanceUnits,
-    Metric, SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurPipelineRequest, SpurRequest,
+    run_spur_i0, run_spur_i0_resid, run_spur_i1, run_spur_i1_resid, run_spur_pipeline,
+    run_spur_transform_detailed, DistanceUnits, Metric, SpurPipelineRequest, SpurRequest,
     SpurTransformKind, SpurTransformRequest,
 };
 use std::collections::HashMap;
@@ -486,18 +486,6 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
     }
 }
 
-struct HlCommon {
-    n: usize,
-    d: usize,
-    metric: Metric,
-    q: usize,
-    level_pct: f64,
-    nthreads: Option<usize>,
-    coords: Vec<f64>,
-    y: Vec<f64>,
-    draws: OwnedHalfLifeDraws,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn parse_hl_common(
     ctx: &str,
@@ -509,7 +497,7 @@ fn parse_hl_common(
     level_s: &str,
     nthreads_s: &str,
     emat_path: &str,
-) -> Result<HlCommon, String> {
+) -> Result<OwnedSpurHalfLifeRequest, String> {
     let d = parse_usize(d_s, "d")?;
     let latlong = parse_bool_flag(ll_s, "latlong")?;
     let q = parse_usize(q_s, "q")?;
@@ -541,12 +529,12 @@ fn parse_hl_common(
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
     let draws = resolve_stata_hl_draws(q, nrep, seed_str, emat_path)?;
-    Ok(HlCommon {
+    Ok(OwnedSpurHalfLifeRequest {
         n,
         d,
         metric,
         q,
-        level_pct,
+        level: level_pct / 100.0,
         nthreads,
         coords,
         y,
@@ -574,18 +562,7 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
         CTX,
     )?;
 
-    let out = run_spur_halflife(&SpurHalfLifeRequest {
-        coords: &hl.coords,
-        n: hl.n,
-        d: hl.d,
-        metric: hl.metric,
-        y: &hl.y,
-        draws: hl.draws.as_borrowed(),
-        q: hl.q,
-        level: hl.level_pct / 100.0,
-        nthreads: hl.nthreads,
-    })
-    .map_err(format_core_error)?;
+    let out = hl.confidence_set().map_err(format_core_error)?;
 
     let bounds = out.component_bounds(normdist);
     if bounds.len() > HALF_LIFE_COMPONENT_ROWS {
@@ -701,22 +678,7 @@ pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
         CTX, args[0], args[1], args[2], args[3], args[4], args[7], args[8], args[9],
     )?;
 
-    let out = run_spur_halflife_point_in_units(
-        &SpurHalfLifePointRequest {
-            coords: &hl.coords,
-            n: hl.n,
-            d: hl.d,
-            metric: hl.metric,
-            y: &hl.y,
-            draws: hl.draws.as_borrowed(),
-            q: hl.q,
-            h0_norm: h0_val,
-            level: hl.level_pct / 100.0,
-            nthreads: hl.nthreads,
-        },
-        normdist,
-    )
-    .map_err(format_core_error)?;
+    let out = hl.test_point(h0_val, normdist).map_err(format_core_error)?;
 
     write_matrix_with_infinity(
         out_mat_name,

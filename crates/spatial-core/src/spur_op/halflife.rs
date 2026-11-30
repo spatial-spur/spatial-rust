@@ -11,7 +11,9 @@ use crate::contract::{
 };
 use crate::covariance::Kernel;
 use crate::distance::Metric;
-use crate::rng::{draw_standard_normal_matrix, validate_and_normalize_draws, RngStream};
+use crate::rng::{
+    draw_standard_normal_matrix, validate_and_normalize_draws, OwnedHalfLifeDraws, RngStream,
+};
 use crate::threads::{check_native_process, run_with_threads, use_parallel};
 use crate::{linalg, CoreError};
 use rayon::prelude::*;
@@ -58,6 +60,58 @@ pub struct SpurHalfLifePointRequest<'a> {
     pub h0_norm: f64,
     pub level: f64,
     pub nthreads: Option<usize>,
+}
+
+/// Owned half-life inputs shared by the native host adapters.
+pub struct OwnedSpurHalfLifeRequest {
+    pub coords: Vec<f64>,
+    pub n: usize,
+    pub d: usize,
+    pub metric: Metric,
+    pub y: Vec<f64>,
+    pub draws: OwnedHalfLifeDraws,
+    pub q: usize,
+    pub level: f64,
+    pub nthreads: Option<usize>,
+}
+
+impl OwnedSpurHalfLifeRequest {
+    pub fn confidence_set(&self) -> Result<SpurHalfLifeOutput, CoreError> {
+        run_spur_halflife(&SpurHalfLifeRequest {
+            coords: &self.coords,
+            n: self.n,
+            d: self.d,
+            metric: self.metric,
+            y: &self.y,
+            draws: self.draws.as_borrowed(),
+            q: self.q,
+            level: self.level,
+            nthreads: self.nthreads,
+        })
+    }
+
+    /// Test a half-life in sample diameters when normalized, or in physical units otherwise.
+    pub fn test_point(
+        &self,
+        h0: f64,
+        normalized: bool,
+    ) -> Result<SpurHalfLifePointOutput, CoreError> {
+        run_spur_halflife_point_in_units(
+            &SpurHalfLifePointRequest {
+                coords: &self.coords,
+                n: self.n,
+                d: self.d,
+                metric: self.metric,
+                y: &self.y,
+                draws: self.draws.as_borrowed(),
+                q: self.q,
+                h0_norm: h0,
+                level: self.level,
+                nthreads: self.nthreads,
+            },
+            normalized,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

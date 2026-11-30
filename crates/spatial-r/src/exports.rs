@@ -1,14 +1,14 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use spatial_core::rng::{OwnedHalfLifeDraws, OwnedSpurDraws};
+use spatial_core::spur_op::halflife::OwnedSpurHalfLifeRequest;
 use spatial_core::{
-    run_fitted_scpc, run_spur_halflife, run_spur_halflife_point_in_units, run_spur_i0,
-    run_spur_i0_resid, run_spur_i1, run_spur_i1_resid, run_spur_pipeline,
-    run_spur_transform_detailed, BasisMetadata, DecayMeshSummary, DistanceUnits, DrawProvenance,
-    HalfLifeBracket, HalfLifeComponent, HalfLifeEndpointState, Metric, ScpcGeometry, ScpcInference,
-    ScpcOptions, ScpcOutput, ScpcPreparation, SpurHalfLifeOutput, SpurHalfLifePointOutput,
-    SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurI0Output, SpurI1Output, SpurPipelineRequest,
-    SpurRequest, SpurTransformKind, SpurTransformRequest,
+    run_fitted_scpc, run_spur_i0, run_spur_i0_resid, run_spur_i1, run_spur_i1_resid,
+    run_spur_pipeline, run_spur_transform_detailed, BasisMetadata, DecayMeshSummary, DistanceUnits,
+    DrawProvenance, HalfLifeBracket, HalfLifeComponent, HalfLifeEndpointState, Metric,
+    ScpcGeometry, ScpcInference, ScpcOptions, ScpcOutput, ScpcPreparation, SpurHalfLifeOutput,
+    SpurHalfLifePointOutput, SpurI0Output, SpurI1Output, SpurPipelineRequest, SpurRequest,
+    SpurTransformKind, SpurTransformRequest,
 };
 
 use crate::r_ffi::{
@@ -822,7 +822,7 @@ wrap_r_spur_test!(wrap__rust_run_spur_i1, false);
 wrap_r_spur_test!(wrap__rust_run_spur_i0_resid, true, x_in);
 wrap_r_spur_test!(wrap__rust_run_spur_i1_resid, false, x_in);
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn parse_r_hl_common(
     coords: SEXP,
     latlong: SEXP,
@@ -833,20 +833,7 @@ unsafe fn parse_r_hl_common(
     draws: SEXP,
     level: SEXP,
     nthreads: SEXP,
-) -> Result<
-    (
-        Vec<f64>,
-        usize,
-        usize,
-        Metric,
-        Vec<f64>,
-        usize,
-        OwnedHalfLifeDraws,
-        f64,
-        Option<usize>,
-    ),
-    ScpcError,
-> {
+) -> Result<OwnedSpurHalfLifeRequest, ScpcError> {
     let coords = as_f64_matrix(coords, "coords")?;
     let latlong = as_bool(latlong, "latlong")?;
     let y_slice = as_f64_slice(y, "y")?;
@@ -867,17 +854,17 @@ unsafe fn parse_r_hl_common(
     let metric = metric_from_latlong(latlong);
     let coords_rm = col_major_to_row_major(coords.data, n, d)?;
     let r_draws = resolve_r_halflife_draws(q_usize, nrep_opt, seed_opt, draws)?;
-    Ok((
-        coords_rm,
+    Ok(OwnedSpurHalfLifeRequest {
+        coords: coords_rm,
         n,
         d,
         metric,
-        y_slice.to_vec(),
-        q_usize,
-        r_draws,
+        y: y_slice.to_vec(),
+        q: q_usize,
+        draws: r_draws,
         level,
-        nthreads_usize,
-    ))
+        nthreads: nthreads_usize,
+    })
 }
 
 #[no_mangle]
@@ -895,20 +882,9 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife(
     nthreads: SEXP,
 ) -> SEXP {
     wrap_call(|| {
-        let (coords_rm, n, d, metric, y_vec, q_usize, r_draws, level, nthreads_usize) =
-            parse_r_hl_common(coords, latlong, y, q, nrep, seed, draws, level, nthreads)?;
+        let request = parse_r_hl_common(coords, latlong, y, q, nrep, seed, draws, level, nthreads)?;
         let normdist = as_bool(normdist, "normdist")?;
-        let out = run_spur_halflife(&SpurHalfLifeRequest {
-            coords: &coords_rm,
-            n,
-            d,
-            metric,
-            y: &y_vec,
-            draws: r_draws.as_borrowed(),
-            q: q_usize,
-            level,
-            nthreads: nthreads_usize,
-        })?;
+        let out = request.confidence_set()?;
         Ok(build_r_spur_hl_list(out, normdist)?)
     })
 }
@@ -931,23 +907,8 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife_point(
     wrap_call(|| {
         let h0_val = as_f64(h0, "h0")?;
         let normdist = as_bool(normdist, "normdist")?;
-        let (coords_rm, n, d, metric, y_vec, q_usize, r_draws, level, nthreads_usize) =
-            parse_r_hl_common(coords, latlong, y, q, nrep, seed, draws, level, nthreads)?;
-        let out = run_spur_halflife_point_in_units(
-            &SpurHalfLifePointRequest {
-                coords: &coords_rm,
-                n,
-                d,
-                metric,
-                y: &y_vec,
-                draws: r_draws.as_borrowed(),
-                q: q_usize,
-                h0_norm: h0_val,
-                level,
-                nthreads: nthreads_usize,
-            },
-            normdist,
-        )?;
+        let request = parse_r_hl_common(coords, latlong, y, q, nrep, seed, draws, level, nthreads)?;
+        let out = request.test_point(h0_val, normdist)?;
         Ok(build_r_spur_hl_point_list(out)?)
     })
 }
