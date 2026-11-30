@@ -670,6 +670,7 @@ fn partial_eigenvectors(
     let mut work = vec![0.0; n];
     let mut coefficients = vec![0.0; capacity];
     let mut correction = vec![0.0; capacity];
+    let mut row_major_coefficients = vec![0.0; steps * retained];
     let mut basis = vec![0.0; n * retained];
     let mut product = vec![0.0; n * retained];
     let mut state = 0xa0761d6478bd642f_u64;
@@ -726,14 +727,8 @@ fn partial_eigenvectors(
             }
         }
 
-        let ritz = dense_eigen(&mut projected, steps, retained)?;
-        let row_major_coefficients: Vec<_> = (0..steps)
-            .flat_map(|i| {
-                ritz.vectors
-                    .chunks_exact(steps)
-                    .map(move |vector| vector[i])
-            })
-            .collect();
+        let mut ritz = dense_eigen(&mut projected, steps, retained)?;
+        transpose::transpose(&ritz.vectors, &mut row_major_coefficients, steps, retained);
         linalg::multiply(
             &vectors[..n * steps],
             &row_major_coefficients,
@@ -758,7 +753,6 @@ fn partial_eigenvectors(
                 .sqrt()
                 <= tolerance
         });
-        let transpose = |j| basis.chunks_exact(retained).map(move |row| row[j]);
         if residuals_small {
             linalg::multiply(a, &basis, &mut product, n, n, retained, false);
             let certified = (0..=q).all(|j| {
@@ -783,18 +777,18 @@ fn partial_eigenvectors(
                     })
                 });
             return Ok(
-                (orthonormal && !has_tied_values(&ritz.values[..=q], m_op)).then(|| Eigenpairs {
-                    values: ritz.values[..=q].to_vec(),
-                    vectors: (0..q).flat_map(transpose).collect(),
+                (orthonormal && !has_tied_values(&ritz.values[..=q], m_op)).then(|| {
+                    ritz.values.truncate(q + 1);
+                    Eigenpairs {
+                        values: ritz.values,
+                        vectors: (0..q)
+                            .flat_map(|j| basis.chunks_exact(retained).map(move |row| row[j]))
+                            .collect(),
+                    }
                 }),
             );
         }
-        for (out, value) in vectors[..n * retained]
-            .iter_mut()
-            .zip((0..retained).flat_map(transpose))
-        {
-            *out = value;
-        }
+        transpose::transpose(&basis, &mut vectors[..n * retained], retained, n);
         vectors.copy_within(steps * n..available * n, retained * n);
         available = retained + (available - steps);
         processed = retained;
