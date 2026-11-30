@@ -403,63 +403,33 @@ def _warn_spur_inference(
 
 
 def _diagnostic(test, native, sim, rows, geographic, execution):
-    raw_exc = native.get("max_exceedance_count", native.get("exceedance_count"))
-    raw_mesh_exc = native.get("mesh_exceedances")
+    result = native.copy()
+    if "rho_grid" in result:
+        result["null_grid"] = result.pop("rho_grid")
+        result["null_pvalues"] = result.pop("pvalue_mat")
+        result["exceedance_count"] = result.pop("max_exceedance_count")
+        mesh_exceedances = result["mesh_exceedances"]
+        result["mesh_exceedances"] = (
+            () if mesh_exceedances is None else tuple(map(int, mesh_exceedances[:, 0]))
+        )
+        result["mesh_is_exact_limit"] = tuple(result["mesh_is_exact_limit"])
+        result["worst_mesh_index"] = result["worst_mesh_index"][0]
+    exceedances = result["exceedance_count"]
+    result["exceedance_count"] = None if exceedances is None else int(exceedances[0])
+    for name in ("lr", "pvalue"):
+        result[name] = float(result[name][0])
+    for name in ("reject_10", "reject_05", "reject_01"):
+        result[name] = result[name][0]
+    result["advisories"] = tuple(result["advisories"])
+    result["tuning_evaluations"] = tuple(result["tuning_evaluations"])
     return TestResult(
-        test,
-        float(native["lr"][0]),
-        float(native["pvalue"][0]),
-        native["cvalue"],
-        native["ha_param"],
-        native["best_tuning_power"],
-        native["tied"],
-        native["all_directions"],
-        sim,
-        rows.copy(),
-        "meters" if geographic else "coordinate units",
-        "sample diameter",
-        execution,
-        native.get("rho_grid"),
-        native.get("pvalue_mat"),
-        native.get("cvalue_mat"),
-        reference_tuning_power=native.get("reference_tuning_power"),
-        exceedance_count=None if raw_exc is None else int(raw_exc[0]),
-        reject_10=bool(native["reject_10"][0]),
-        reject_05=bool(native["reject_05"][0]),
-        reject_01=bool(native["reject_01"][0]),
-        alternative_strength=float(native["alternative_strength"]),
-        calibration_status=native["calibration_status"],
-        tuning_status=native["tuning_status"],
-        tuning_candidates_evaluated=int(native["tuning_candidates_evaluated"]),
-        tuning_evaluations=tuple(
-            (float(s), float(p)) for s, p in native.get("tuning_evaluations", ())
-        ),
-        basis_metadata=dict(native["basis_metadata"]),
-        draw_provenance=dict(native["draw_provenance"]),
-        advisory_flags=int(native["advisory_flags"]),
-        advisories=tuple(native["advisories"]),
-        diameter=float(native["diameter"]),
-        distance_units=native["distance_units"],
-        rate_units=native["rate_units"],
-        mesh_rates_norm=native.get("mesh_rates_norm"),
-        mesh_rates_phys=native.get("mesh_rates_phys"),
-        mesh_is_exact_limit=tuple(bool(v) for v in native.get("mesh_is_exact_limit", ())),
-        mesh_exceedances=(
-            tuple(int(v) for v in raw_mesh_exc[:, 0]) if raw_mesh_exc is not None else ()
-        ),
-        worst_mesh_index=(
-            int(native["worst_mesh_index"][0]) if "worst_mesh_index" in native else None
-        ),
-        reference_c_star_norm=native.get("reference_c_star_norm"),
-        reference_c_star_phys=native.get("reference_c_star_phys"),
-        reference_is_exact_limit=native.get("reference_is_exact_limit"),
-        mesh_summary=dict(native.get("mesh_summary", {})),
-        c_ref_norm=native.get("c_ref_norm"),
-        c_ref_phys=native.get("c_ref_phys"),
-        c_a_norm=native.get("c_a_norm"),
-        c_a_phys=native.get("c_a_phys"),
-        achieved_avc=native.get("achieved_avc"),
-        alternative_is_exact_limit=native.get("alternative_is_exact_limit"),
+        test=test,
+        simulation=sim,
+        observations=rows.copy(),
+        coordinate_units="meters" if geographic else "coordinate units",
+        normalization="sample diameter",
+        execution=execution,
+        **result,
     )
 
 
@@ -638,36 +608,19 @@ def spurhalflife(
         all_directions=out["all_directions"],
         advisories=out["advisories"],
     )
-    diameter = out["max_dist"]
+    out["level"] = level
+    out["hl_grid"] = out.pop("hl_grid_ho")
+    out["components"] = np.asarray(out["components"], dtype=float).reshape(-1, 2)
+    out["component_details"] = _scale_component_details(out["component_details"], normdist)
+    out["trace"] = tuple(out["trace"])
+    out["brackets"] = tuple(out["brackets"])
+    out["advisories"] = tuple(out["advisories"])
     return HalfLifeResult(
-        out["ci_lower"],
-        out["ci_upper"],
-        diameter,
-        level,
-        normdist,
-        out["distance_units"],
-        out["pv_mat"],
-        out["hl_grid_ho"],
-        np.asarray(out["components"], dtype=float).reshape(-1, 2),
-        out["tied"],
-        out["all_directions"],
-        sim,
-        data.index.copy(),
-        execution,
-        status=out["status"],
-        quadrature_panels=int(out["quadrature_panels"]),
-        quadrature_nodes=int(out["quadrature_nodes"]),
-        basis_metadata=dict(out["basis_metadata"]),
-        draw_provenance=dict(out["draw_provenance"]),
-        exact_zero=dict(out["exact_zero"]),
-        exact_inf=dict(out["exact_inf"]),
-        exact_inf_accepted=bool(out["exact_inf_accepted"]),
-        upper_bound_is_inf=bool(out["upper_bound_is_inf"]),
-        component_details=_scale_component_details(out["component_details"], normdist),
-        trace=tuple(dict(item) for item in out["trace"]),
-        brackets=tuple(dict(item) for item in out["brackets"]),
-        advisory_flags=int(out["advisory_flags"]),
-        advisories=tuple(out["advisories"]),
+        normdist=normdist,
+        simulation=sim,
+        observations=data.index.copy(),
+        execution=execution,
+        **out,
     )
 
 
@@ -722,29 +675,14 @@ def spurhalflife_point(
         latlong=geographic,
         nthreads=execution["nthreads_requested"],
     )
+    out["level"] = level
+    out["advisories"] = tuple(out["advisories"])
     return HalfLifePointResult(
-        float(out["h0_norm"]),
-        float(out["h0_phys"]),
-        float(out["t0"]),
-        bool(out["has_count"]),
-        out["exceedance_count"],
-        int(out["b_draws"]),
-        float(out["pvalue"]),
-        bool(out["accepted"]),
-        level,
-        normdist,
-        float(out["diameter"]),
-        out["distance_units"],
-        int(out["quadrature_panels"]),
-        int(out["quadrature_nodes"]),
-        dict(out["basis_metadata"]),
-        dict(out["draw_provenance"]),
-        out["bypass_reason"],
-        int(out["advisory_flags"]),
-        tuple(out["advisories"]),
-        sim,
-        data.index.copy(),
-        execution,
+        normdist=normdist,
+        simulation=sim,
+        observations=data.index.copy(),
+        execution=execution,
+        **out,
     )
 
 
