@@ -578,6 +578,34 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
     Ok(Eigenpairs { values, vectors })
 }
 
+#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
+#[inline]
+// The caller validates matrix and vector lengths for the requested orientation.
+unsafe fn accelerate_gemv(
+    matrix: &[f64],
+    [rows, cols]: [i32; 2],
+    x: &[f64],
+    y: &mut [f64],
+    transpose: bool,
+    alpha: f64,
+    beta: f64,
+) {
+    cblas_dgemv(
+        101,
+        if transpose { 112 } else { 111 },
+        rows,
+        cols,
+        alpha,
+        matrix.as_ptr(),
+        cols,
+        x.as_ptr(),
+        1,
+        beta,
+        y.as_mut_ptr(),
+        1,
+    );
+}
+
 fn multiply_vector(a: &[f64], x: &[f64], y: &mut [f64]) {
     let n = x.len();
     assert!(
@@ -590,22 +618,7 @@ fn multiply_vector(a: &[f64], x: &[f64], y: &mut [f64]) {
             return;
         }
         let n_i32 = i32::try_from(n).expect("vector length exceeds CBLAS i32 range");
-        unsafe {
-            cblas_dgemv(
-                101,
-                111,
-                n_i32,
-                n_i32,
-                1.0,
-                a.as_ptr(),
-                n_i32,
-                x.as_ptr(),
-                1,
-                0.0,
-                y.as_mut_ptr(),
-                1,
-            );
-        }
+        unsafe { accelerate_gemv(a, [n_i32, n_i32], x, y, false, 1.0, 0.0) };
     }
     #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
     linalg::multiply(a, x, y, n, n, 1, false);
@@ -634,34 +647,8 @@ fn orthogonalize(
     if count > 0 {
         for projection in [&mut *coefficients, &mut *correction] {
             unsafe {
-                cblas_dgemv(
-                    101,
-                    111,
-                    count,
-                    n,
-                    1.0,
-                    vectors.as_ptr(),
-                    n,
-                    work.as_ptr(),
-                    1,
-                    0.0,
-                    projection.as_mut_ptr(),
-                    1,
-                );
-                cblas_dgemv(
-                    101,
-                    112,
-                    count,
-                    n,
-                    -1.0,
-                    vectors.as_ptr(),
-                    n,
-                    projection.as_ptr(),
-                    1,
-                    1.0,
-                    work.as_mut_ptr(),
-                    1,
-                );
+                accelerate_gemv(vectors, [count, n], work, projection, false, 1.0, 0.0);
+                accelerate_gemv(vectors, [count, n], projection, work, true, -1.0, 1.0);
             }
         }
         for (h, &delta) in coefficients[..count as usize]
