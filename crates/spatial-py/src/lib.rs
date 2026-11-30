@@ -10,7 +10,7 @@ use numpy::{
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::marker::Ungil;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PyModule, PyTuple};
 use spatial_core::rng::{OwnedHalfLifeDraws, OwnedSpurDraws};
 use spatial_core::spur_op::halflife::OwnedSpurHalfLifeRequest;
 use spatial_core::{
@@ -52,20 +52,20 @@ fn check_rows(actual: usize, expected: usize, subject: &str) -> PyResult<()> {
 }
 
 struct NumpyInput<'py> {
+    numpy: Bound<'py, PyModule>,
     require: Bound<'py, PyAny>,
-    float_args: Bound<'py, PyDict>,
+    float_dtype: Bound<'py, PyAny>,
+    requirements: Bound<'py, PyTuple>,
 }
 
 impl<'py> NumpyInput<'py> {
     fn new(py: Python<'py>) -> PyResult<Self> {
-        let np = py.import_bound("numpy")?;
-        let require = np.getattr("require")?;
-        let float_args = PyDict::new_bound(py);
-        float_args.set_item("dtype", np.getattr("float64")?)?;
-        float_args.set_item("requirements", PyTuple::new_bound(py, ["C", "A"]))?;
+        let numpy = py.import_bound("numpy")?;
         Ok(Self {
-            require,
-            float_args,
+            require: numpy.getattr("require")?,
+            float_dtype: numpy.getattr("float64")?,
+            requirements: PyTuple::new_bound(py, ["C", "A"]),
+            numpy,
         })
     }
 
@@ -78,7 +78,7 @@ impl<'py> NumpyInput<'py> {
             return Err(PyTypeError::new_err(format!("{name} must not be None")));
         }
         self.require
-            .call((value,), Some(&self.float_args))?
+            .call1((value, &self.float_dtype, &self.requirements))?
             .extract()
     }
 
@@ -156,9 +156,7 @@ impl<'py> NumpyInput<'py> {
         if obj.is_none() {
             return Err(PyTypeError::new_err(format!("{name} must not be None")));
         }
-        let py = self.require.py();
-        let np_mod = py.import_bound("numpy")?;
-        let raw_arr = np_mod.getattr("asarray")?.call1((obj,))?;
+        let raw_arr = self.numpy.getattr("asarray")?.call1((obj,))?;
         let dtype = raw_arr.getattr("dtype")?;
         let kind: String = dtype.getattr("kind")?.extract()?;
         if kind != "i" && kind != "u" {
@@ -166,21 +164,12 @@ impl<'py> NumpyInput<'py> {
                 "{name} must have an integer dtype (int/uint)"
             )));
         }
-        let int64_dtype = np_mod.getattr("int64")?;
-        let reqs = PyTuple::new_bound(py, ["C", "A"]);
-        let kwargs = PyDict::new_bound(py);
-        kwargs.set_item("dtype", int64_dtype)?;
-        kwargs.set_item("requirements", reqs)?;
-        let aligned = self.require.call((raw_arr,), Some(&kwargs))?;
-        let arr: PyReadonlyArray1<'py, i64> = aligned.extract()?;
-        if !arr.is_empty() && (!arr.is_c_contiguous() || !arr.data().is_aligned()) {
-            return Err(PyValueError::new_err(format!(
-                "{name} must be aligned and C-contiguous"
-            )));
-        }
-        let slice = arr
-            .as_slice()
-            .map_err(|_| PyValueError::new_err(format!("{name} must be C-contiguous")))?;
+        let dtype = self.numpy.getattr("int64")?;
+        let arr: PyReadonlyArray1<'py, i64> = self
+            .require
+            .call1((raw_arr, dtype, &self.requirements))?
+            .extract()?;
+        let slice = contiguous_slice(&arr, name)?;
         let mut out = Vec::with_capacity(slice.len());
         for &val in slice {
             if val < 0 || (val as usize) >= upper_bound {
@@ -194,21 +183,27 @@ impl<'py> NumpyInput<'py> {
     }
 }
 
-fn copy_finite_f64<D: Dimension>(
-    arr: &PyReadonlyArray<'_, f64, D>,
+fn contiguous_slice<'a, T: Element, D: Dimension>(
+    arr: &'a PyReadonlyArray<'_, T, D>,
     name: &str,
-) -> PyResult<Vec<f64>> {
+) -> PyResult<&'a [T]> {
     if arr.is_empty() {
-        return Ok(Vec::new());
+        return Ok(&[]);
     }
     if !arr.is_c_contiguous() || !arr.data().is_aligned() {
         return Err(PyValueError::new_err(format!(
             "{name} must be aligned and C-contiguous"
         )));
     }
-    let data = arr
-        .as_slice()
-        .map_err(|_| PyValueError::new_err(format!("{name} must be C-contiguous")))?;
+    arr.as_slice()
+        .map_err(|_| PyValueError::new_err(format!("{name} must be C-contiguous")))
+}
+
+fn copy_finite_f64<D: Dimension>(
+    arr: &PyReadonlyArray<'_, f64, D>,
+    name: &str,
+) -> PyResult<Vec<f64>> {
+    let data = contiguous_slice(arr, name)?;
     if data.iter().any(|v| !v.is_finite()) {
         return Err(PyValueError::new_err(format!(
             "{name} must contain only finite values"

@@ -31,6 +31,16 @@ def test_geographic_nearest_neighbors_and_iso_radius():
     np.testing.assert_allclose(nn.h_y, [-7, -3, 5, 1])
 
 
+def test_native_cluster_rejects_unaligned_empty_indices():
+    from spatial_spur import _native
+
+    storage = np.empty(2, dtype=np.int64)
+    clusters = np.ndarray((0,), dtype=storage.dtype, buffer=storage, offset=1)
+    assert clusters.ctypes.data % clusters.dtype.alignment != 0
+    with pytest.raises(ValueError, match="cluster_id length mismatch"):
+        _native.run_spur_transform("cluster", 2, [1.0, 2.0], cluster_id=clusters, nthreads=1)
+
+
 def test_stable_neighbors_under_common_offsets():
     d = pd.DataFrame({"s": np.arange(1000), "y": (np.arange(1000) % 13) / 8})
     args = {"coords_euclidean": ["s"], "transformation": "iso", "radius": 2000, "nthreads": 2}
