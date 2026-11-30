@@ -2,7 +2,8 @@
 
 use super::{
     center_columns, factor_omega_spectral, prepare_y_projections, select_leading_basis,
-    shape_frob_distance, SpectralFactor, SpurGeometry, SHAPE_FROB_TOL, TILE_COLS,
+    shape_frob_distance, squared_column_norms, SpectralFactor, SpurGeometry, SHAPE_FROB_TOL,
+    TILE_COLS,
 };
 use crate::contract::{
     accept_halflife_level, halflife_level_unattainable, AdvisoryFlags, BasisMetadata, BypassReason,
@@ -722,13 +723,7 @@ impl ValidatedDrawsHL {
         match self {
             Self::Seeded { seed, b } => {
                 let raw = draw_standard_normal_matrix(q, b, seed, RngStream::SpurHalfLife)?;
-                let mut sq = vec![0.0_f64; b];
-                for r in 0..q {
-                    let row = &raw[r * b..(r + 1) * b];
-                    for c in 0..b {
-                        sq[c] += row[c] * row[c];
-                    }
-                }
+                let sq = squared_column_norms(&raw, b);
                 Ok(prepare_hl_draws(raw, sq, self.provenance()))
             }
             Self::Prepared(p) => Ok(p),

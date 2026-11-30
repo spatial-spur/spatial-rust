@@ -527,6 +527,16 @@ struct TuningEvaluator<'a> {
     cutoff_rank: usize,
 }
 
+fn squared_column_norms(emat: &[f64], cols: usize) -> Vec<f64> {
+    let mut norms = vec![0.0; cols];
+    for row in emat.chunks_exact(cols) {
+        for (norm, &value) in norms.iter_mut().zip(row) {
+            *norm += value * value;
+        }
+    }
+    norms
+}
+
 fn accumulate_quad_forms(
     mat_a: &[f64],
     mat_b: &[f64],
@@ -576,18 +586,11 @@ impl<'a> TuningEvaluator<'a> {
         let cutoff_rank = spur_rank_cutoff_index(b_tune, 20).ok_or_else(|| {
             CoreError::invalid_input("tuning draw count must be at least 19 for a finite 5% cutoff")
         })?;
-        let mut e_sq = vec![0.0_f64; b_tune];
-        for r in 0..q {
-            let row = &emat_tune[r * b_tune..(r + 1) * b_tune];
-            for k in 0..b_tune {
-                e_sq[k] += row[k] * row[k];
-            }
-        }
         Ok(Self {
             q,
             b_tune,
             emat_tune,
-            e_sq,
+            e_sq: squared_column_norms(emat_tune, b_tune),
             ref_factor,
             cutoff_rank,
         })
@@ -1024,6 +1027,12 @@ fn resolve_draws(draws: SpurDraws<'_>, n: usize, q: usize) -> Result<PreparedDra
             "SPUR inference requires 2 <= q < n (requested q={q}, n={n}); q = 1 has no covariance-shape information"
         )));
     }
+    let normalize = |inf, b_inf, tune, b_tune| -> Result<_, CoreError> {
+        let (inf, _) = validate_and_normalize_draws(inf, q, b_inf, 1, "SPUR inference draws")?;
+        let (tune, _) =
+            validate_and_normalize_draws(tune, q, b_tune, MIN_TUNING_DRAWS, "SPUR tuning draws")?;
+        Ok((inf, b_inf, tune, b_tune, None))
+    };
     let (inf, b_inf, tune, b_tune, seed) = match draws {
         SpurDraws::Seeded {
             seed,
@@ -1056,35 +1065,15 @@ fn resolve_draws(draws: SpurDraws<'_>, n: usize, q: usize) -> Result<PreparedDra
                     "emat has wrong dimensions for (2*q) x nrep"
                 }));
             }
-            let (raw_inf, raw_tune) = emat.split_at(q * nrep);
-            let (inf, _) =
-                validate_and_normalize_draws(raw_inf, q, nrep, 1, "SPUR inference draws")?;
-            let (tune, _) = validate_and_normalize_draws(
-                raw_tune,
-                q,
-                nrep,
-                MIN_TUNING_DRAWS,
-                "SPUR tuning draws",
-            )?;
-            (inf, nrep, tune, nrep, None)
+            let (inf, tune) = emat.split_at(q * nrep);
+            normalize(inf, nrep, tune, nrep)?
         }
         SpurDraws::SuppliedSeparate {
             emat_inf,
             b_inf,
             emat_tune,
             b_tune,
-        } => {
-            let (inf, _) =
-                validate_and_normalize_draws(emat_inf, q, b_inf, 1, "SPUR inference draws")?;
-            let (tune, _) = validate_and_normalize_draws(
-                emat_tune,
-                q,
-                b_tune,
-                MIN_TUNING_DRAWS,
-                "SPUR tuning draws",
-            )?;
-            (inf, b_inf, tune, b_tune, None)
-        }
+        } => normalize(emat_inf, b_inf, emat_tune, b_tune)?,
     };
     Ok(PreparedDraws {
         inf,
