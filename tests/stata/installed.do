@@ -314,6 +314,10 @@ preserve
 replace g = . in 1/3
 capture quietly spurtransform y in 1/3, prefix(cl_) transformation(cluster) clustvar(g) replace
 assert _rc == 2001
+// Transform sample expressions can observe the metadata in r().
+capture quietly spurtransform y x if missing(r(specification)) in 2/10, ///
+    prefix(empty_) transformation(nn) separately nthreads(1)
+assert _rc == 2001
 restore
 
 spurtransform y, prefix(h_) replace transformation(lbmgls) latlong nthreads(1)

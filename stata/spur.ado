@@ -28,11 +28,9 @@ program spur, rclass sortpreserve
         exit 198
     }
     marksample touse
-    _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads')
-    local provider "`r(provider)'"
-    local specification "`r(specification)'"
-    local profile_id "`r(profile)'"
-    local rng_id "`r(rng_id)'"
+    _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads') profileid
+    tempname metadata
+    _return hold `metadata'
     _spatial_spur coords, sample(`touse') `latlong'
     local coords `r(coords)'
     local d = r(d)
@@ -136,9 +134,6 @@ program spur, rclass sortpreserve
     return scalar transformed_q = `transformed_q'
     if `"`drawfile'"' == "" return scalar seed = `seed'
     return local outputs "`outputs'"
-    return local backend "rust"
-    return local specification "`specification'"
-    return local profile_id "`profile_id'"
-    return local rng_id "`rng_id'"
-    return local provider "`provider'"
+    _return restore `metadata'
+    return add
 end

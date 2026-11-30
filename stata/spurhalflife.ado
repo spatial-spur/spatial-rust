@@ -12,11 +12,9 @@ program spurhalflife, rclass sortpreserve
         exit 198
     }
     marksample touse
-    _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads')
-    local provider "`r(provider)'"
-    local specification "`r(specification)'"
-    local profile_id "`r(profile)'"
-    local rng_id "`r(rng_id)'"
+    _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads') profileid
+    tempname metadata
+    _return hold `metadata'
     _spatial_spur coords, sample(`touse') `latlong'
     local coords `r(coords)'
     local d = r(d)
@@ -57,11 +55,8 @@ program spurhalflife, rclass sortpreserve
         if `"`drawfile'"' == "" return scalar seed = `seed'
         return local bypass_reason "`native_hl_bypass'"
         return local distance_units "`units'"
-        return local backend "rust"
-        return local specification "`specification'"
-        return local profile_id "`profile_id'"
-        return local rng_id "`rng_id'"
-        return local provider "`provider'"
+        _return restore `metadata'
+        return add
         exit
     }
 
@@ -135,9 +130,6 @@ program spurhalflife, rclass sortpreserve
     return local status "`native_hl_status'"
     return local distance_units "`units'"
     return local normalization "sample diameter"
-    return local backend "rust"
-    return local specification "`specification'"
-    return local profile_id "`profile_id'"
-    return local rng_id "`rng_id'"
-    return local provider "`provider'"
+    _return restore `metadata'
+    return add
 end

@@ -24,11 +24,9 @@ program spurtest, rclass sortpreserve
         exit 198
     }
     marksample touse
-    _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads')
-    local provider "`r(provider)'"
-    local specification "`r(specification)'"
-    local profile_id "`r(profile)'"
-    local rng_id "`r(rng_id)'"
+    _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads') profileid
+    tempname metadata
+    _return hold `metadata'
     _spatial_spur coords, sample(`touse') `latlong'
     local coords `r(coords)'
     local d = r(d)
@@ -94,9 +92,6 @@ program spurtest, rclass sortpreserve
     return local coordinate_units = cond(`ll', "meters", "coordinate units")
     return local calibration_status "`native_cal_status'"
     return local tuning_status "`native_tune_status'"
-    return local backend "rust"
-    return local specification "`specification'"
-    return local profile_id "`profile_id'"
-    return local rng_id "`rng_id'"
-    return local provider "`provider'"
+    _return restore `metadata'
+    return add
 end

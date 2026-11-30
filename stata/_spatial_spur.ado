@@ -4,7 +4,7 @@ program _spatial_spur, rclass
     gettoken operation 0 : 0, parse(" ,")
 
     if "`operation'" == "load" {
-        syntax [, BACKend(string) nthreads(integer -1)]
+        syntax [, BACKend(string) nthreads(integer -1) PROFILEID]
         local backend = lower(trim(`"`backend'"'))
         if !inlist("`backend'", "", "auto", "rust") {
             di as error "backend() must be rust or auto"
@@ -35,10 +35,12 @@ program _spatial_spur, rclass
         }
         quietly plugin call _spatial_spur_plugin, result_metadata
         return local backend "rust"
-        return local provider "`native_provider'"
+        if "`profileid'" == "" return local provider "`native_provider'"
         return local specification "`native_methods'"
-        return local profile "`native_profile'"
+        local profile_name = cond("`profileid'" == "", "profile", "profile_id")
+        return local `profile_name' "`native_profile'"
         return local rng_id "`native_rng'"
+        if "`profileid'" != "" return local provider "`native_provider'"
         exit
     }
 
