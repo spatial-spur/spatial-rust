@@ -31,7 +31,6 @@ pub(crate) fn faer_par() -> faer::Par {
 #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
 #[inline(always)]
 fn fast_exp_block8(x: [f64; 8]) -> [f64; 8] {
-    const INV_LN2: f64 = 1.4426950408889634;
     const LN2_HI: f64 = 0.6931471804855391;
     const LN2_LO: f64 = 7.440617110012397e-11;
     const SHIFT: f64 = 6755399441055744.0;
@@ -50,7 +49,7 @@ fn fast_exp_block8(x: [f64; 8]) -> [f64; 8] {
     let mut out = [0.0_f64; 8];
     for i in 0..8 {
         let z = x[i];
-        let t = z * INV_LN2 + SHIFT;
+        let t = z * std::f64::consts::LOG2_E + SHIFT;
         let kf = t - SHIFT;
         let r = (z - kf * LN2_HI) - kf * LN2_LO;
         let r2 = r * r;
@@ -89,31 +88,15 @@ pub(crate) fn exp_scaled(input: &[f64], scale: f64, output: &mut [f64]) {
         let mut in_chunks = input.chunks_exact(8);
         let mut out_chunks = output.chunks_exact_mut(8);
         for (ich, och) in (&mut in_chunks).zip(&mut out_chunks) {
-            let z = [
-                scale * ich[0],
-                scale * ich[1],
-                scale * ich[2],
-                scale * ich[3],
-                scale * ich[4],
-                scale * ich[5],
-                scale * ich[6],
-                scale * ich[7],
-            ];
-            let fast_ok = (z[0].abs() <= 700.0)
-                & (z[1].abs() <= 700.0)
-                & (z[2].abs() <= 700.0)
-                & (z[3].abs() <= 700.0)
-                & (z[4].abs() <= 700.0)
-                & (z[5].abs() <= 700.0)
-                & (z[6].abs() <= 700.0)
-                & (z[7].abs() <= 700.0);
-            if fast_ok {
-                och.copy_from_slice(&fast_exp_block8(z));
+            let z = <[f64; 8]>::try_from(ich).unwrap().map(|x| scale * x);
+            // A bitwise reduction can vectorize the independent lane comparisons.
+            let fast_ok = z.iter().fold(true, |good, x| good & (x.abs() <= 700.0));
+            let values = if fast_ok {
+                fast_exp_block8(z)
             } else {
-                for j in 0..8 {
-                    och[j] = z[j].exp();
-                }
-            }
+                z.map(f64::exp)
+            };
+            och.copy_from_slice(&values);
         }
         for (value, distance) in out_chunks
             .into_remainder()
