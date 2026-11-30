@@ -56,45 +56,37 @@
     } else {
       0L
     }
-    return(list(
-      draws = NULL,
-      tuning_draws = NULL,
-      seed = seed,
-      nrep = nrep,
-      nrep_tune = if (tune) b_tune else NULL,
-      simulation = list(q = q, requested_draws = nrep,
-                        inference_draws = nrep, tuning_draws = b_tune,
-                        seed = seed, rng_id = rng_id)
-    ))
-  }
-  draws <- .real_matrix(draws, "Inference draws")
-  if (nrow(draws) != q || (!is.null(nrep) &&
-      .integer_option(nrep, "nrep") != ncol(draws))) {
-    stop("Inference draws must have dimensions q by nrep", call. = FALSE)
-  }
-  nrep <- ncol(draws)
-  if (tune) {
-    if (is.null(tuning_draws)) stop("Diagnostics require a separate tuning draw block", call. = FALSE)
-    tuning_draws <- .real_matrix(tuning_draws, "Tuning draws")
-    if (nrow(tuning_draws) != q || (!is.null(nrep_tune) &&
-        .integer_option(nrep_tune, "nrep_tune", 19L) != ncol(tuning_draws))) {
-      stop("Tuning draws must have q rows matching nrep_tune", call. = FALSE)
-    }
-    b_tune <- ncol(tuning_draws)
   } else {
-    if (!is.null(tuning_draws)) stop("Half-life uses one supplied draw block", call. = FALSE)
-    tuning_draws <- NULL
-    b_tune <- 0L
+    draws <- .real_matrix(draws, "Inference draws")
+    if (nrow(draws) != q || (!is.null(nrep) &&
+        .integer_option(nrep, "nrep") != ncol(draws))) {
+      stop("Inference draws must have dimensions q by nrep", call. = FALSE)
+    }
+    nrep <- ncol(draws)
+    if (tune) {
+      if (is.null(tuning_draws)) stop("Diagnostics require a separate tuning draw block", call. = FALSE)
+      tuning_draws <- .real_matrix(tuning_draws, "Tuning draws")
+      if (nrow(tuning_draws) != q || (!is.null(nrep_tune) &&
+          .integer_option(nrep_tune, "nrep_tune", 19L) != ncol(tuning_draws))) {
+        stop("Tuning draws must have q rows matching nrep_tune", call. = FALSE)
+      }
+      b_tune <- ncol(tuning_draws)
+    } else {
+      if (!is.null(tuning_draws)) stop("Half-life uses one supplied draw block", call. = FALSE)
+      b_tune <- 0L
+    }
+    seed <- NULL
+    rng_id <- NULL
   }
   list(
     draws = draws,
     tuning_draws = tuning_draws,
-    seed = NULL,
+    seed = seed,
     nrep = nrep,
     nrep_tune = if (tune) b_tune else NULL,
     simulation = list(q = q, requested_draws = nrep,
                       inference_draws = nrep, tuning_draws = b_tune,
-                      seed = NULL, rng_id = NULL)
+                      seed = seed, rng_id = rng_id)
   )
 }
 
