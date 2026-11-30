@@ -248,25 +248,17 @@ pub fn read_matrix(
         .checked_mul(expected_cols)
         .ok_or_else(|| format!("Stata matrix '{name}' size overflow"))?;
     let mut out = vec![0.0; total];
-    for r in 0..expected_rows {
-        let r_i32 = c_int::try_from(r + 1)
-            .map_err(|_| format!("Stata matrix '{name}' row index overflow"))?;
-        for c in 0..expected_cols {
-            let c_i32 = c_int::try_from(c + 1)
-                .map_err(|_| format!("Stata matrix '{name}' col index overflow"))?;
-            let mut val: c_double = 0.0;
-            let rc = unsafe { st_mat_el(c_name.as_ptr(), r_i32, c_i32, &mut val) };
+    for (r, row) in (1..=mat_rows).zip(out.chunks_exact_mut(expected_cols)) {
+        for (c, cell) in (1..=mat_cols).zip(row) {
+            let rc = unsafe { st_mat_el(c_name.as_ptr(), r, c, cell) };
             if rc != STATA_OK {
+                return Err(format!("SF_mat_el failed for '{name}'[{r},{c}] (rc={rc})"));
+            }
+            if unsafe { st_is_missing(*cell) } != 0 || !cell.is_finite() {
                 return Err(format!(
-                    "SF_mat_el failed for '{name}'[{r_i32},{c_i32}] (rc={rc})"
+                    "missing or non-finite entry in matrix '{name}'[{r},{c}]"
                 ));
             }
-            if unsafe { st_is_missing(val) } != 0 || !val.is_finite() {
-                return Err(format!(
-                    "missing or non-finite entry in matrix '{name}'[{r_i32},{c_i32}]"
-                ));
-            }
-            out[r * expected_cols + c] = val;
         }
     }
     Ok(out)
@@ -455,34 +447,23 @@ fn write_matrix_values(
         }
     }
     let c_name = to_cstring(name, "matrix name")?;
-    let mat_rows = unsafe { st_row(c_name.as_ptr()) };
-    let mat_cols = unsafe { st_col(c_name.as_ptr()) };
-    if mat_rows <= 0 || mat_cols <= 0 {
-        return Err(format!(
-            "Stata matrix '{name}' is missing or empty ({mat_rows}x{mat_cols})"
-        ));
-    }
+    let (mat_rows, mat_cols) = matrix_dims_cstr(name, &c_name)?;
     if mat_rows != rows_i32 || mat_cols != cols_i32 {
         return Err(format!(
             "target Stata matrix '{name}' has dimensions {mat_rows}x{mat_cols}, expected {rows_i32}x{cols_i32}"
         ));
     }
-    for r in 0..rows {
-        let r_i32 = c_int::try_from(r + 1)
-            .map_err(|_| format!("Stata matrix '{name}' row index overflow"))?;
-        for c in 0..cols {
-            let c_i32 = c_int::try_from(c + 1)
-                .map_err(|_| format!("Stata matrix '{name}' col index overflow"))?;
-            let val = data[r * cols + c];
+    for (r, row) in (1..=mat_rows).zip(data.chunks_exact(cols)) {
+        for (c, &val) in (1..=mat_cols).zip(row) {
             let val = if val == f64::INFINITY {
                 unsafe { st_missval() }
             } else {
                 val
             };
-            let rc = unsafe { st_mat_store(c_name.as_ptr(), r_i32, c_i32, val) };
+            let rc = unsafe { st_mat_store(c_name.as_ptr(), r, c, val) };
             if rc != STATA_OK {
                 return Err(format!(
-                    "SF_mat_store failed for '{name}'[{r_i32},{c_i32}] (rc={rc})"
+                    "SF_mat_store failed for '{name}'[{r},{c}] (rc={rc})"
                 ));
             }
         }
@@ -492,17 +473,7 @@ fn write_matrix_values(
 
 /// Save a finite scalar value into a Stata scalar.
 pub fn save_scalar(name: &str, value: f64) -> Result<(), String> {
-    if !storable(value) {
-        return Err(format!(
-            "cannot store non-finite or missing scalar '{name}'"
-        ));
-    }
-    let c_name = to_cstring(name, "scalar name")?;
-    let rc = unsafe { st_scal_save(c_name.as_ptr(), value) };
-    if rc != STATA_OK {
-        return Err(format!("SF_scal_save failed for '{name}' (rc={rc})"));
-    }
-    Ok(())
+    save_scalar_or_missing(name, Some(value))
 }
 
 /// Save a finite scalar value, or Stata's missing value (`SV_missval`) when `None`.
