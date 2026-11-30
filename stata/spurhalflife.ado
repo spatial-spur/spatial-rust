@@ -39,15 +39,11 @@ program spurhalflife, rclass sortpreserve
         local disp_u = cond(`normal', "sample diameters", "`units'")
         di as text "Spatial half-life point test (h0 = " %9.4g `h0_show' " `disp_u'): p = " ///
             as result %7.4f `pt_out'[1,5] as text ", accepted = " as result `pt_out'[1,6]
-        return scalar h0_norm = `pt_out'[1,1]
-        return scalar h0_phys = `pt_out'[1,2]
-        return scalar t0 = `pt_out'[1,3]
-        return scalar exceedance_count = `pt_out'[1,4]
-        return scalar p = `pt_out'[1,5]
-        return scalar accepted = `pt_out'[1,6]
-        return scalar max_dist = `pt_out'[1,7]
-        return scalar quadrature_panels = `pt_out'[1,8]
-        return scalar advisory_flags = `pt_out'[1,9]
+        local col 0
+        foreach key in h0_norm h0_phys t0 exceedance_count p accepted max_dist quadrature_panels advisory_flags {
+            local ++col
+            return scalar `key' = `pt_out'[1,`col']
+        }
         return scalar level = `level'
         return scalar normdist = `normal'
         return scalar q = `q'
@@ -88,18 +84,14 @@ program spurhalflife, rclass sortpreserve
         return matrix components = `components'
     }
     else di as result "Empty confidence set"
-    _spatial_spur loadmat, matrix(`tracemat') file("`tracefile'")
+    _spatial_spur loadmat, matrix(`tracemat') file("`tracefile'") ///
+        colnames("t h_norm h_phys exceedance_count b_draws p accepted stage")
     capture confirm matrix `tracemat'
-    if !_rc {
-        matrix colnames `tracemat' = t h_norm h_phys exceedance_count b_draws p accepted stage
-        return matrix trace = `tracemat'
-    }
-    _spatial_spur loadmat, matrix(`bracketmat') file("`bracketfile'")
+    if !_rc return matrix trace = `tracemat'
+    _spatial_spur loadmat, matrix(`bracketmat') file("`bracketfile'") ///
+        colnames("init_t_lo init_t_hi fin_t_lo fin_t_hi h_lo_norm h_hi_norm h_lo_phys h_hi_phys left_accepted bisection_steps")
     capture confirm matrix `bracketmat'
-    if !_rc {
-        matrix colnames `bracketmat' = init_t_lo init_t_hi fin_t_lo fin_t_hi h_lo_norm h_hi_norm h_lo_phys h_hi_phys left_accepted bisection_steps
-        return matrix brackets = `bracketmat'
-    }
+    if !_rc return matrix brackets = `bracketmat'
     local alldir = `info'[1,2]
     local adv = `info'[1,3]
     _spatial_spur advisory, q(`q') nrep(`nrep') level(`level') alldir(`alldir') flags(`adv')
@@ -112,14 +104,11 @@ program spurhalflife, rclass sortpreserve
     return scalar tied = `info'[1,1]
     return scalar all_directions = `info'[1,2]
     return scalar advisory_flags = `adv'
-    return scalar exact_zero_evaluated = `ep_info'[1,1]
-    return scalar exact_zero_accepted = `ep_info'[1,2]
-    return scalar lower_bound_is_zero = `ep_info'[1,3]
-    return scalar exact_inf_evaluated = `ep_info'[1,4]
-    return scalar exact_inf_accepted = `ep_info'[1,5]
-    return scalar upper_bound_is_inf = `ep_info'[1,6]
-    return scalar quadrature_panels = `ep_info'[1,7]
-    return scalar quadrature_nodes = `ep_info'[1,8]
+    local col 0
+    foreach key in exact_zero_evaluated exact_zero_accepted lower_bound_is_zero exact_inf_evaluated exact_inf_accepted upper_bound_is_inf quadrature_panels quadrature_nodes {
+        local ++col
+        return scalar `key' = `ep_info'[1,`col']
+    }
     return scalar n_obs = `n'
     return scalar n_sites = `n'
     return scalar q = `q'

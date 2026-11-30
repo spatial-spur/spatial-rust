@@ -47,18 +47,14 @@ program _spatial_spur, rclass
     if "`operation'" == "invoke" {
         syntax , VARS(string) SAMPLE(varname) COMMAND(string)
         plugin call _spatial_spur_plugin `vars' if `sample', `command'
-        if "`native_cal_status'" != "" return local cal_status "`native_cal_status'"
-        if "`native_cal_criterion'" != "" return local cal_criterion "`native_cal_criterion'"
-        if "`native_tune_status'" != "" return local tune_status "`native_tune_status'"
-        if "`native_dist_units'" != "" return local dist_units "`native_dist_units'"
-        if "`native_rate_units'" != "" return local rate_units "`native_rate_units'"
-        if "`native_hl_status'" != "" return local hl_status "`native_hl_status'"
-        if "`native_hl_bypass'" != "" return local hl_bypass "`native_hl_bypass'"
+        foreach key in cal_status cal_criterion tune_status dist_units rate_units hl_status hl_bypass {
+            if "`native_`key''" != "" return local `key' "`native_`key''"
+        }
         exit
     }
 
     if "`operation'" == "loadmat" {
-        syntax , MATRIX(name) FILE(string)
+        syntax , MATRIX(name) FILE(string) [COLNames(string)]
         // Stata tempnames can coincide with existing Mata variables.
         local occupied 1
         while `occupied' {
@@ -76,7 +72,10 @@ program _spatial_spur, rclass
         local rc = _rc
         if `rc' capture mata: fclose(`m_fd')
         mata: rmexternal("`m_hdr'"); rmexternal("`m_fmt'"); rmexternal("`m_fd'")
-        exit `rc'
+        if `rc' | "`colnames'" == "" exit `rc'
+        capture confirm matrix `matrix'
+        if !_rc matrix colnames `matrix' = `colnames'
+        exit 0
     }
 
     if "`operation'" == "coords" {

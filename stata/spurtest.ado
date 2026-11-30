@@ -54,32 +54,24 @@ program spurtest, rclass sortpreserve
     local power = `info'[1,3]
     local adv = `info'[1,4]
     _spatial_spur advisory, q(`q') nrep(`nrep') alldir(`alldir') power(`power') testname("SPUR `test'") flags(`adv')
-    _spatial_spur loadmat, matrix(`meshmat') file("`meshfile'")
+    _spatial_spur loadmat, matrix(`meshmat') file("`meshfile'") ///
+        colnames("c_norm c_phys achieved_avc exceedance_count p exact_limit cv01 cv05 cv10")
     capture confirm matrix `meshmat'
-    if !_rc {
-        matrix colnames `meshmat' = c_norm c_phys achieved_avc exceedance_count p exact_limit cv01 cv05 cv10
-        return matrix mesh = `meshmat'
-    }
-    _spatial_spur loadmat, matrix(`tunemat') file("`tunefile'")
+    if !_rc return matrix mesh = `meshmat'
+    _spatial_spur loadmat, matrix(`tunemat') file("`tunefile'") ///
+        colnames("strength power")
     capture confirm matrix `tunemat'
-    if !_rc {
-        matrix colnames `tunemat' = strength power
-        return matrix tuning_evaluations = `tunemat'
-    }
+    if !_rc return matrix tuning_evaluations = `tunemat'
     if !missing(`info'[1,9]) return scalar worst_mesh_index = `info'[1,9]
     return scalar p = scalar(`pvalue')
     return scalar teststat = scalar(`statistic')
     return scalar ha_param = scalar(`alternative')
     return matrix cv = `critical'
-    return scalar tied = `info'[1,1]
-    return scalar all_directions = `info'[1,2]
-    return scalar best_tuning_power = `info'[1,3]
-    return scalar reference_tuning_power = `info'[1,3]
-    return scalar advisory_flags = `info'[1,4]
-    return scalar exceedance_count = `info'[1,5]
-    return scalar reject_01 = `info'[1,6]
-    return scalar reject_05 = `info'[1,7]
-    return scalar reject_10 = `info'[1,8]
+    foreach field in tied:1 all_directions:2 best_tuning_power:3 reference_tuning_power:3 ///
+        advisory_flags:4 exceedance_count:5 reject_01:6 reject_05:7 reject_10:8 {
+        gettoken key col : field, parse(":")
+        return scalar `key' = `info'[1,`=substr("`col'", 2, .)']
+    }
     return scalar n_obs = `n'
     return scalar n_sites = `n'
     return scalar q = `q'

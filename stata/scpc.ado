@@ -81,10 +81,10 @@ program scpc, eclass sortpreserve
     }
 
     _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads')
-    local provider "`r(provider)'"
-    local specification "`r(specification)'"
+    foreach key in provider specification rng_id {
+        local `key' "`r(`key')'"
+    }
     local profile_id "`r(profile)'"
-    local rng_id "`r(rng_id)'"
     tempvar esample residual
     quietly gen byte `esample' = e(sample)
     _spatial_spur coords, sample(`esample') `latlong' minobs(2)
@@ -255,12 +255,12 @@ program scpc, eclass sortpreserve
         matrix rownames `cuts' = `labels'
         matrix colnames `cuts' = cv32 cv10 cv05 cv01
     }
-    mata: st_matrix("e(scpccvs)", J(0, 0, .))
-    mata: st_matrix("e(W)", J(0, 0, .))
-    mata: st_matrix("e(site_rows)", J(0, 0, .))
-    mata: st_numscalar("e(seed)", J(0, 0, .))
-    mata: st_numscalar("e(landmarks)", J(0, 0, .))
-    mata: st_numscalar("e(landmark_samples)", J(0, 0, .))
+    foreach matrix in scpccvs W site_rows {
+        mata: st_matrix("e(`matrix')", J(0, 0, .))
+    }
+    foreach scalar in seed landmarks landmark_samples {
+        mata: st_numscalar("e(`scalar')", J(0, 0, .))
+    }
 
     if "`weights'" != "" {
         local w_n = `meta'[1,7]
@@ -322,20 +322,12 @@ program scpc, eclass sortpreserve
     }
     ereturn matrix scpcstats = `table'
     ereturn matrix critical_95 = `crit'
-    ereturn scalar c0 = `meta'[1,1]
-    ereturn scalar cmax = `meta'[1,2]
-    ereturn scalar c_end = `meta'[1,2]
-    ereturn scalar cv = `meta'[1,3]
-    ereturn scalar q = `meta'[1,4]
-    ereturn scalar tied = `meta'[1,5]
-    ereturn scalar n_obs = `meta'[1,6]
-    ereturn scalar n_sites = `meta'[1,7]
-    ereturn scalar distance_scale = `meta'[1,8]
-    ereturn scalar diameter = `meta'[1,9]
-    ereturn scalar colocation_fraction = `meta'[1,10]
-    ereturn scalar d_min_norm = `meta'[1,11]
-    ereturn scalar advisory_flags = `meta'[1,13]
-    ereturn scalar calibration_residual = `meta'[1,14]
+    foreach field in c0:1 cmax:2 c_end:2 cv:3 q:4 tied:5 n_obs:6 ///
+        n_sites:7 distance_scale:8 diameter:9 colocation_fraction:10 d_min_norm:11 ///
+        advisory_flags:13 calibration_residual:14 {
+        gettoken key col : field, parse(":")
+        ereturn scalar `key' = `meta'[1,`=substr("`col'", 2, .)']
+    }
     matrix `cal_bracket' = (`meta'[1,15], `meta'[1,16])
     ereturn matrix calibration_bracket_norm = `cal_bracket'
     ereturn scalar retained_tie_count = `meta'[1,17]
@@ -353,10 +345,9 @@ program scpc, eclass sortpreserve
     ereturn local inference "`inference'"
     ereturn local method "`method'"
     ereturn local backend "rust"
-    ereturn local specification "`specification'"
-    ereturn local profile_id "`profile_id'"
-    ereturn local rng_id "`rng_id'"
-    ereturn local provider "`provider'"
+    foreach key in specification profile_id rng_id provider {
+        ereturn local `key' "``key''"
+    }
     ereturn local calibration_status "`native_cal_status'"
     ereturn local calibration_criterion "`native_cal_criterion'"
     ereturn local distance_units "`native_dist_units'"
