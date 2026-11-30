@@ -556,6 +556,60 @@ fn log1p_exp(x: f64) -> f64 {
     }
 }
 
+enum SecularCoordinates {
+    LogLambda,
+    NearLowerPole(f64),
+    NearUpperPole,
+}
+
+fn secular_root(
+    mut lo: f64,
+    mut hi: f64,
+    mut x: f64,
+    coordinates: SecularCoordinates,
+    eval: impl Fn(f64) -> (f64, f64),
+) -> f64 {
+    for _ in 0..128 {
+        let tolerance = match coordinates {
+            SecularCoordinates::NearLowerPole(a_hat) => 1e-15 * (a_hat + hi),
+            _ => 1e-15,
+        };
+        if (hi - lo) <= tolerance {
+            break;
+        }
+        let (f, df) = eval(x);
+        if f == 0.0 {
+            return x;
+        }
+        let (raise_lo, usable_slope) = match coordinates {
+            SecularCoordinates::LogLambda => (f > 0.0, df != 0.0),
+            SecularCoordinates::NearLowerPole(_) => (f < 0.0, df > 0.0),
+            SecularCoordinates::NearUpperPole => (f > 0.0, df < 0.0),
+        };
+        if raise_lo {
+            lo = x;
+        } else {
+            hi = x;
+        }
+        let next = if usable_slope && df.is_finite() {
+            x - f / df
+        } else {
+            f64::NAN
+        };
+        x = if next.is_finite() && next > lo && next < hi {
+            next
+        } else if matches!(coordinates, SecularCoordinates::NearLowerPole(_))
+            && lo > 0.0
+            && hi / lo > 16.0
+        {
+            lo.sqrt() * hi.sqrt()
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    0.5 * (lo + hi)
+}
+
 /// Solve `H(u) = s * e^{-u} + sum w_j / (e^u + a_j) - 1 = 0` for `u = ln(lambda_pos) <= 0`.
 /// Returns `Ok(None)` if `s == 0` and `alpha^2 >= sum w_j / mu_j` (no positive eigenvalue).
 fn solve_lambda_pos_ln(
@@ -607,13 +661,13 @@ fn solve_lambda_pos_ln(
         (s_term + sum_t - 1.0, -(s_term + sum_tp))
     };
 
-    let mut u_hi = 0.0_f64;
+    let u_hi = 0.0_f64;
     let (h_hi, _) = eval_h(u_hi);
     if h_hi >= 0.0 {
         return Ok(Some(0.0));
     }
 
-    let mut u_lo = if s > 0.0 {
+    let u_lo = if s > 0.0 {
         let lo = s.ln();
         let (h_lo, _) = eval_h(lo);
         if h_lo <= 0.0 {
@@ -641,32 +695,9 @@ fn solve_lambda_pos_ln(
         }
     };
 
-    let mut u = 0.5 * (u_lo + u_hi);
-    for _ in 0..128 {
-        if (u_hi - u_lo) <= 1e-15 {
-            break;
-        }
-        let (h, dh) = eval_h(u);
-        if h == 0.0 {
-            return Ok(Some(u));
-        }
-        if h > 0.0 {
-            u_lo = u;
-        } else {
-            u_hi = u;
-        }
-        let next = if dh != 0.0 && dh.is_finite() {
-            u - h / dh
-        } else {
-            f64::NAN
-        };
-        if next.is_finite() && next > u_lo && next < u_hi {
-            u = next;
-        } else {
-            u = 0.5 * (u_lo + u_hi);
-        }
-    }
-    Ok(Some(0.5 * (u_lo + u_hi)))
+    let u = 0.5 * (u_lo + u_hi);
+    let root = secular_root(u_lo, u_hi, u, SecularCoordinates::LogLambda, eval_h);
+    Ok(Some(root))
 }
 
 /// Solve the negative root `eta in (a, b)` of
@@ -747,39 +778,16 @@ fn solve_eta_interval(
             }
             t_lo *= 0.25;
         }
-        let mut t_hi = half;
-        let mut t = (0.5 * (t_lo + t_hi)).min(t_lo.sqrt() * t_hi.sqrt().max(t_lo));
-        if !(t > t_lo && t < t_hi) {
-            t = 0.5 * (t_lo + t_hi);
+        let mut t = (0.5 * (t_lo + half)).min(t_lo.sqrt() * half.sqrt().max(t_lo));
+        if !(t > t_lo && t < half) {
+            t = 0.5 * (t_lo + half);
         }
-        for _ in 0..128 {
-            if (t_hi - t_lo) <= 1e-15 * (a_hat + t_hi) {
-                break;
-            }
+        let coordinates = SecularCoordinates::NearLowerPole(a_hat);
+        let t = secular_root(t_lo, half, t, coordinates, |t| {
             let (f, _, df) = eval_near_a(t);
-            if f == 0.0 {
-                return Ok(b * (a_hat + t));
-            }
-            if f < 0.0 {
-                t_lo = t;
-            } else {
-                t_hi = t;
-            }
-            let next = if df > 0.0 && df.is_finite() {
-                t - f / df
-            } else {
-                f64::NAN
-            };
-            if next.is_finite() && next > t_lo && next < t_hi {
-                t = next;
-            } else if t_lo > 0.0 && t_hi / t_lo > 16.0 {
-                t = t_lo.sqrt() * t_hi.sqrt();
-            } else {
-                t = 0.5 * (t_lo + t_hi);
-            }
-        }
-        let eta_hat = a_hat + 0.5 * (t_lo + t_hi);
-        Ok(b * eta_hat)
+            (f, df)
+        });
+        Ok(b * (a_hat + t))
     } else {
         // Root lies in (mid_hat, 1.0); parameterize by t = 1.0 - eta_hat in (0, half).
         let pole_w = active[k].1;
@@ -808,38 +816,13 @@ fn solve_eta_interval(
             (val - rhs, deriv)
         };
 
-        let mut t_lo = 0.0_f64;
-        let mut t_hi = half;
-        let mut t = if rhs > 0.0 {
+        let t = if rhs > 0.0 {
             (pole_w / rhs).clamp(1e-16, 0.5 * half)
         } else {
             0.5 * half
         };
-        for _ in 0..128 {
-            if (t_hi - t_lo) <= 1e-15 {
-                break;
-            }
-            let (f, df) = eval_near_b(t);
-            if f == 0.0 {
-                return Ok(b * (1.0 - t));
-            }
-            if f > 0.0 {
-                t_lo = t;
-            } else {
-                t_hi = t;
-            }
-            let next = if df < 0.0 && df.is_finite() {
-                t - f / df
-            } else {
-                f64::NAN
-            };
-            if next.is_finite() && next > t_lo && next < t_hi {
-                t = next;
-            } else {
-                t = 0.5 * (t_lo + t_hi);
-            }
-        }
-        Ok(b * (1.0 - 0.5 * (t_lo + t_hi)))
+        let t = secular_root(0.0, half, t, SecularCoordinates::NearUpperPole, eval_near_b);
+        Ok(b * (1.0 - t))
     }
 }
 
