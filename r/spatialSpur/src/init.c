@@ -4,123 +4,6 @@
 #include <R_ext/Visibility.h>
 #include <setjmp.h>
 
-extern SEXP wrap__rust_build_info(void);
-extern SEXP wrap__rust_canonical_lonlat(SEXP coords);
-
-extern SEXP wrap__rust_run_spur_i0(
-    SEXP coords,
-    SEXP latlong,
-    SEXP y,
-    SEXP q,
-    SEXP nrep,
-    SEXP nrep_tune,
-    SEXP seed,
-    SEXP draws,
-    SEXP tuning_draws,
-    SEXP nthreads
-);
-
-extern SEXP wrap__rust_run_spur_i1(
-    SEXP coords,
-    SEXP latlong,
-    SEXP y,
-    SEXP q,
-    SEXP nrep,
-    SEXP nrep_tune,
-    SEXP seed,
-    SEXP draws,
-    SEXP tuning_draws,
-    SEXP nthreads
-);
-
-extern SEXP wrap__rust_run_spur_i0_resid(
-    SEXP coords,
-    SEXP latlong,
-    SEXP y,
-    SEXP x_in,
-    SEXP q,
-    SEXP nrep,
-    SEXP nrep_tune,
-    SEXP seed,
-    SEXP draws,
-    SEXP tuning_draws,
-    SEXP nthreads
-);
-
-extern SEXP wrap__rust_run_spur_i1_resid(
-    SEXP coords,
-    SEXP latlong,
-    SEXP y,
-    SEXP x_in,
-    SEXP q,
-    SEXP nrep,
-    SEXP nrep_tune,
-    SEXP seed,
-    SEXP draws,
-    SEXP tuning_draws,
-    SEXP nthreads
-);
-
-extern SEXP wrap__rust_run_spur_halflife(
-    SEXP coords,
-    SEXP latlong,
-    SEXP y,
-    SEXP q,
-    SEXP nrep,
-    SEXP seed,
-    SEXP draws,
-    SEXP level,
-    SEXP normdist,
-    SEXP nthreads
-);
-
-extern SEXP wrap__rust_run_spur_halflife_point(
-    SEXP coords,
-    SEXP latlong,
-    SEXP y,
-    SEXP q,
-    SEXP nrep,
-    SEXP seed,
-    SEXP draws,
-    SEXP h0,
-    SEXP normdist,
-    SEXP level,
-    SEXP nthreads
-);
-
-extern SEXP wrap__rust_run_spur_transform(
-    SEXP kind,
-    SEXP n,
-    SEXP y,
-    SEXP coords,
-    SEXP latlong,
-    SEXP radius,
-    SEXP cluster_id,
-    SEXP nthreads
-);
-
-extern SEXP wrap__rust_run_spur_pipeline(
-    SEXP coords,
-    SEXP latlong,
-    SEXP y,
-    SEXP x_in,
-    SEXP q,
-    SEXP nrep,
-    SEXP nrep_tune,
-    SEXP seed,
-    SEXP draws,
-    SEXP tuning_draws,
-    SEXP transform_vars,
-    SEXP nthreads
-);
-
-extern SEXP wrap__rust_run_model_scpc(
-    SEXP coords, SEXP latlong, SEXP avc, SEXP cvs, SEXP coef, SEXP scores,
-    SEXP bread, SEXP design, SEXP instruments, SEXP cluster_id, SEXP fe_id, SEXP nthreads,
-    SEXP inference, SEXP method, SEXP seed, SEXP landmarks, SEXP samples,
-    SEXP cv_tolerance, SEXP residualizer
-);
-
 static SEXP sp_r_active_cont = NULL;
 static int sp_r_did_unwind = 0;
 
@@ -296,48 +179,40 @@ SP_DEF_GETTER(sp_r_ncols, int, Rf_ncols, 0)
         return sp_res; \
     } while (0)
 
-static SEXP c_wrap__rust_build_info(void) { SP_UNWIND_CALL(wrap__rust_build_info()); }
-static SEXP c_wrap__rust_canonical_lonlat(SEXP coords) { SP_UNWIND_CALL(wrap__rust_canonical_lonlat(coords)); }
-static SEXP c_wrap__rust_run_spur_i0(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7, SEXP a8, SEXP a9) {
-    SP_UNWIND_CALL(wrap__rust_run_spur_i0(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9));
-}
-static SEXP c_wrap__rust_run_spur_i1(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7, SEXP a8, SEXP a9) {
-    SP_UNWIND_CALL(wrap__rust_run_spur_i1(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9));
-}
-static SEXP c_wrap__rust_run_spur_i0_resid(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7, SEXP a8, SEXP a9, SEXP a10) {
-    SP_UNWIND_CALL(wrap__rust_run_spur_i0_resid(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10));
-}
-static SEXP c_wrap__rust_run_spur_i1_resid(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7, SEXP a8, SEXP a9, SEXP a10) {
-    SP_UNWIND_CALL(wrap__rust_run_spur_i1_resid(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10));
-}
-static SEXP c_wrap__rust_run_spur_halflife(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7, SEXP a8, SEXP a9) {
-    SP_UNWIND_CALL(wrap__rust_run_spur_halflife(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9));
-}
-static SEXP c_wrap__rust_run_spur_halflife_point(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7, SEXP a8, SEXP a9, SEXP a10) {
-    SP_UNWIND_CALL(wrap__rust_run_spur_halflife_point(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10));
-}
-static SEXP c_wrap__rust_run_spur_transform(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7) {
-    SP_UNWIND_CALL(wrap__rust_run_spur_transform(a0, a1, a2, a3, a4, a5, a6, a7));
-}
-static SEXP c_wrap__rust_run_spur_pipeline(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7, SEXP a8, SEXP a9, SEXP a10, SEXP a11) {
-    SP_UNWIND_CALL(wrap__rust_run_spur_pipeline(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11));
-}
-static SEXP c_wrap__rust_run_model_scpc(SEXP a0, SEXP a1, SEXP a2, SEXP a3, SEXP a4, SEXP a5, SEXP a6, SEXP a7, SEXP a8, SEXP a9, SEXP a10, SEXP a11, SEXP a12, SEXP a13, SEXP a14, SEXP a15, SEXP a16, SEXP a17, SEXP a18) {
-    SP_UNWIND_CALL(wrap__rust_run_model_scpc(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18));
-}
+/* Reuse each arity's argument list for the declaration and forwarding call. */
+#define SP_CALL_ARGS_0(type, empty) empty
+#define SP_CALL_ARGS_1(type, empty) type a0
+#define SP_CALL_ARGS_8(type, empty) \
+    SP_CALL_ARGS_1(type, empty), type a1, type a2, type a3, type a4, type a5, type a6, type a7
+#define SP_CALL_ARGS_10(type, empty) SP_CALL_ARGS_8(type, empty), type a8, type a9
+#define SP_CALL_ARGS_11(type, empty) SP_CALL_ARGS_10(type, empty), type a10
+#define SP_CALL_ARGS_12(type, empty) SP_CALL_ARGS_11(type, empty), type a11
+#define SP_CALL_ARGS_19(type, empty) \
+    SP_CALL_ARGS_12(type, empty), type a12, type a13, type a14, type a15, type a16, type a17, type a18
 
+#define SP_CALL_ENTRIES(entry) \
+    entry(wrap__rust_run_model_scpc, 19) \
+    entry(wrap__rust_build_info, 0) \
+    entry(wrap__rust_canonical_lonlat, 1) \
+    entry(wrap__rust_run_spur_i0, 10) \
+    entry(wrap__rust_run_spur_i1, 10) \
+    entry(wrap__rust_run_spur_i0_resid, 11) \
+    entry(wrap__rust_run_spur_i1_resid, 11) \
+    entry(wrap__rust_run_spur_halflife, 10) \
+    entry(wrap__rust_run_spur_halflife_point, 11) \
+    entry(wrap__rust_run_spur_transform, 8) \
+    entry(wrap__rust_run_spur_pipeline, 12)
+
+#define SP_DEFINE_CALL(name, arity) \
+    extern SEXP name(SP_CALL_ARGS_##arity(SEXP, void)); \
+    static SEXP c_##name(SP_CALL_ARGS_##arity(SEXP, void)) { \
+        SP_UNWIND_CALL(name(SP_CALL_ARGS_##arity(,))); \
+    }
+SP_CALL_ENTRIES(SP_DEFINE_CALL)
+
+#define SP_REGISTER_CALL(name, arity) {#name, (DL_FUNC) &c_##name, arity},
 static const R_CallMethodDef CallEntries[] = {
-    {"wrap__rust_run_model_scpc", (DL_FUNC) &c_wrap__rust_run_model_scpc, 19},
-    {"wrap__rust_build_info", (DL_FUNC) &c_wrap__rust_build_info, 0},
-    {"wrap__rust_canonical_lonlat", (DL_FUNC) &c_wrap__rust_canonical_lonlat, 1},
-    {"wrap__rust_run_spur_i0", (DL_FUNC) &c_wrap__rust_run_spur_i0, 10},
-    {"wrap__rust_run_spur_i1", (DL_FUNC) &c_wrap__rust_run_spur_i1, 10},
-    {"wrap__rust_run_spur_i0_resid", (DL_FUNC) &c_wrap__rust_run_spur_i0_resid, 11},
-    {"wrap__rust_run_spur_i1_resid", (DL_FUNC) &c_wrap__rust_run_spur_i1_resid, 11},
-    {"wrap__rust_run_spur_halflife", (DL_FUNC) &c_wrap__rust_run_spur_halflife, 10},
-    {"wrap__rust_run_spur_halflife_point", (DL_FUNC) &c_wrap__rust_run_spur_halflife_point, 11},
-    {"wrap__rust_run_spur_transform", (DL_FUNC) &c_wrap__rust_run_spur_transform, 8},
-    {"wrap__rust_run_spur_pipeline", (DL_FUNC) &c_wrap__rust_run_spur_pipeline, 12},
+    SP_CALL_ENTRIES(SP_REGISTER_CALL)
     {NULL, NULL, 0}
 };
 
