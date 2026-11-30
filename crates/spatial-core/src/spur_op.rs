@@ -443,6 +443,22 @@ pub(super) struct SpectralFactor {
     pub(super) log_inv_sqrt_det: f64,
 }
 
+impl SpectralFactor {
+    fn whiten_coloring(&self, source: &Self, q: usize) -> Vec<f64> {
+        let mut product = vec![0.0; q * q];
+        linalg::multiply(
+            &self.sym_inv_sqrt,
+            &source.sym_sqrt,
+            &mut product,
+            q,
+            q,
+            q,
+            false,
+        );
+        product
+    }
+}
+
 pub(super) fn factor_omega_spectral(raw: &[f64], q: usize) -> Result<SpectralFactor, CoreError> {
     let (shape, _) = normalize_trace_shape(raw, q)?;
     let mut work = shape.clone();
@@ -603,28 +619,12 @@ impl<'a> TuningEvaluator<'a> {
         if shape_frob_distance(&self.ref_factor.shape, &alt.shape) <= SHAPE_FROB_TOL {
             return Ok(0.0);
         }
-        let mut m_null = vec![0.0_f64; q * q];
-        let mut m_alt = vec![0.0_f64; q * q];
-        linalg::multiply(
-            &alt.sym_inv_sqrt,
-            &self.ref_factor.sym_sqrt,
-            &mut m_null,
-            q,
-            q,
-            q,
-            false,
-        );
-        linalg::multiply(
-            &self.ref_factor.sym_inv_sqrt,
-            &alt.sym_sqrt,
-            &mut m_alt,
-            q,
-            q,
-            q,
-            false,
-        );
-        let (qa_null, q0_alt) = accumulate_quad_forms(&m_null, &m_alt, self.emat_tune, q, b);
-        let mut null_stats: Vec<f64> = (0..b).map(|k| self.e_sq[k] / qa_null[k]).collect();
+        let m_null = alt.whiten_coloring(self.ref_factor, q);
+        let m_alt = self.ref_factor.whiten_coloring(&alt, q);
+        let (mut null_stats, q0_alt) = accumulate_quad_forms(&m_null, &m_alt, self.emat_tune, q, b);
+        for (stat, &norm) in null_stats.iter_mut().zip(&self.e_sq) {
+            *stat = norm / *stat;
+        }
         let cutoff = *null_stats
             .select_nth_unstable_by(b - self.cutoff_rank, f64::total_cmp)
             .1;
@@ -928,27 +928,13 @@ fn eval_sim_lr_ratio(
     q: usize,
     nrep: usize,
 ) -> Vec<f64> {
-    let (mut a_ho, mut a_ha) = (vec![0.0_f64; q * q], vec![0.0_f64; q * q]);
-    linalg::multiply(
-        &ho_ref.sym_inv_sqrt,
-        &om_null.sym_sqrt,
-        &mut a_ho,
-        q,
-        q,
-        q,
-        false,
-    );
-    linalg::multiply(
-        &ha_alt.sym_inv_sqrt,
-        &om_null.sym_sqrt,
-        &mut a_ha,
-        q,
-        q,
-        q,
-        false,
-    );
-    let (q_ho, q_ha) = accumulate_quad_forms(&a_ho, &a_ha, emat, q, nrep);
-    (0..nrep).map(|c| q_ho[c] / q_ha[c]).collect()
+    let a_ho = ho_ref.whiten_coloring(om_null, q);
+    let a_ha = ha_alt.whiten_coloring(om_null, q);
+    let (mut q_ho, q_ha) = accumulate_quad_forms(&a_ho, &a_ha, emat, q, nrep);
+    for (ratio, denom) in q_ho.iter_mut().zip(q_ha) {
+        *ratio /= denom;
+    }
+    q_ho
 }
 
 fn eval_observed_lr(
