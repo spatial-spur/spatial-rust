@@ -548,7 +548,7 @@ fn log_sum_exp(iter: impl Iterator<Item = f64> + Clone) -> f64 {
 }
 
 #[inline]
-fn log1p_exp(x: f64) -> f64 {
+pub(crate) fn log1p_exp(x: f64) -> f64 {
     if x > 0.0 {
         x + (-x).exp().ln_1p()
     } else {

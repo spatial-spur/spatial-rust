@@ -1,6 +1,6 @@
 //! Gaussian rejection probabilities, error-aware integration, and bidirectional critical-value calibration.
 
-use crate::linalg::{EigenWorkspace, PreparedCovariance, RejectionOutcome, TailKind};
+use crate::linalg::{log1p_exp, EigenWorkspace, PreparedCovariance, RejectionOutcome, TailKind};
 use crate::quadrature::RULE;
 use crate::CoreError;
 use std::f64::consts::{FRAC_2_PI, FRAC_PI_2};
@@ -10,14 +10,6 @@ use std::sync::OnceLock;
 struct ProbabilityEval {
     probability: f64,
     error_estimate: f64,
-}
-
-fn log_one_plus_exp(x: f64) -> f64 {
-    if x > 0.0 {
-        x + (-x).exp().ln_1p()
-    } else {
-        x.exp().ln_1p()
-    }
 }
 
 fn angular_product(cos2: f64, ratios: &[f64], logs: &[f64]) -> f64 {
@@ -34,7 +26,7 @@ fn angular_product(cos2: f64, ratios: &[f64], logs: &[f64]) -> f64 {
     (-0.5
         * logs
             .iter()
-            .map(|ratio| log_one_plus_exp(ratio - log_cos))
+            .map(|ratio| log1p_exp(ratio - log_cos))
             .sum::<f64>())
     .exp()
 }
