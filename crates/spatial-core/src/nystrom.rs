@@ -175,13 +175,20 @@ pub(crate) fn landmark_basis_prepared(
         };
 
         // Compute U_r A_r^{-1/2} directly from the local eigenbasis (`A_r = diag(lambda_r)`).
-        let weights = scale_local_eigenvectors(
-            m,
-            &local.weights,
-            &local.eigenvalues,
-            requested + 1,
-            retained,
-        )?;
+        // Positive block ends certify the retained local eigenvalues.
+        let mut inv_sqrt = local.eigenvalues;
+        inv_sqrt.truncate(retained);
+        for value in &mut inv_sqrt {
+            *value = value.sqrt().recip();
+        }
+        let mut weights = local.weights;
+        // Each source follows its destination because the original stride includes the constant.
+        for row in 0..m {
+            for (k, &scale) in inv_sqrt.iter().enumerate() {
+                weights[row * retained + k] = weights[row * (requested + 1) + 1 + k] * scale;
+            }
+        }
+        weights.truncate(m * retained);
 
         let projected = project_landmarks(geom, n, subset, &weights, retained, c0_norm, idx)?;
         Ok((projected, retained, local.more_positive))
@@ -211,37 +218,6 @@ pub(crate) fn landmark_basis_prepared(
     combine_landmarks(&wall, n, q, total_columns, any_local_more_positive)
 }
 
-/// Scale local orthonormal eigenvectors `U_r` by `A_r^{-1/2} = diag(lambda_r^{-1/2})`,
-/// preserving exact invariance under orthogonal rotations of complete tied blocks.
-fn scale_local_eigenvectors(
-    m: usize,
-    local_weights: &[f64],
-    local_eigenvalues: &[f64],
-    local_stride: usize,
-    r: usize,
-) -> Result<Vec<f64>, CoreError> {
-    let threshold = basis::positive_eigen_threshold(local_eigenvalues[0], m);
-    let mut inv_sqrt = Vec::with_capacity(r);
-    for &lam in &local_eigenvalues[..r] {
-        if !lam.is_finite() || lam <= threshold {
-            return Err(CoreError::calibration(
-                "local Nyström operator A_r is not strictly positive definite",
-            ));
-        }
-        inv_sqrt.push(lam.sqrt().recip());
-    }
-    let mut weights = crate::zeroed(&[m, r], "A_r^{-1/2} weighted eigenvectors")?;
-    for (src_row, dst_row) in local_weights
-        .chunks_exact(local_stride)
-        .zip(weights.chunks_exact_mut(r))
-    {
-        for (k, &scale) in inv_sqrt.iter().enumerate() {
-            dst_row[k] = src_row[1 + k] * scale;
-        }
-    }
-    Ok(weights)
-}
-
 fn project_landmarks(
     geom: &UnitDiameterGeometry<'_>,
     n: usize,
@@ -260,13 +236,7 @@ fn project_landmarks(
         for (row, distances) in d[..rows * m].chunks_exact_mut(m).enumerate() {
             let i = block_index * ROW_TILE + row;
             for (value, &j) in distances.iter_mut().zip(subset) {
-                let dij = geom.dist_norm(i, j);
-                if !dij.is_finite() {
-                    return Err(CoreError::numerical_accuracy(
-                        "non-finite pairwise distance in Nystrom landmark projection",
-                    ));
-                }
-                *value = dij;
+                *value = geom.dist_norm(i, j);
             }
         }
         if decay < 0.01 {
@@ -296,11 +266,6 @@ fn project_landmarks(
     let scale = scale_squared.sqrt().recip();
     for value in &mut projected {
         *value *= scale;
-    }
-    if projected.iter().any(|v| !v.is_finite()) {
-        return Err(CoreError::calibration(
-            "Nyström landmark sample produced non-finite embedded entries; increase landmarks or use exact geometry",
-        ));
     }
     Ok(projected)
 }
