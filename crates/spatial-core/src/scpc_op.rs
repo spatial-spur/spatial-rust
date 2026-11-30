@@ -642,24 +642,26 @@ fn compute_uncond_stats(
     Ok((se_vec, tau_vec))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_scpc_output(
-    k_use: usize,
-    q: usize,
-    location_family: &ProbabilityFamily,
-    cv_loc_sol: CriticalSolution,
-    coef: &[f64],
+    phase1: ScpcPhaseOne<'_>,
+    common: &ScpcRequest<'_>,
     se_vec: &[f64],
     tau_vec: &[f64],
     omsx_list: Option<&[Vec<f64>]>,
-    cvs: bool,
-    cv_tolerance: f64,
-    wfin: Vec<f64>,
-    mesh: DecayMesh,
-    tied: bool,
-    basis_metadata: BasisMetadata,
-    is_nystrom: bool,
 ) -> Result<ScpcOutput, CoreError> {
+    let ScpcPhaseOne {
+        geom,
+        mesh,
+        selected,
+        wfin,
+        basis_metadata,
+    } = phase1;
+    drop(geom);
+    let (coef, cvs, cv_tolerance) = (common.coef, common.cvs, common.cv_tolerance);
+    let k_use = coef.len();
+    let q = selected.q;
+    let cv_loc_sol = selected.solution;
+    let location_family = &selected.family;
     let q_root = (q as f64).sqrt();
     let cvfin = cv_loc_sol.cv;
 
@@ -740,7 +742,7 @@ fn finalize_scpc_output(
     if basis_metadata.all_positive_directions_used == Some(true) {
         advisory_flags.insert(AdvisoryFlags::ALL_POSITIVE_DIRECTIONS);
     }
-    if is_nystrom {
+    if basis_metadata.kind == BasisKind::Nystrom {
         advisory_flags.insert(AdvisoryFlags::NYSTROM_APPROXIMATION);
     }
 
@@ -754,7 +756,7 @@ fn finalize_scpc_output(
         cmax: mesh.summary.c_end_phys.expect("physical mesh end"),
         cvfin,
         q,
-        tied,
+        tied: basis_metadata.retained_tie_count > 0,
         diameter: mesh.summary.diameter,
         c0_norm: mesh.summary.c0_norm.expect("normalized c0"),
         c_end_norm: mesh.summary.c_end_norm.expect("normalized c_end"),
@@ -781,8 +783,6 @@ struct ScpcPhaseOne<'a> {
     selected: SelectedPrefix,
     wfin: Vec<f64>,
     basis_metadata: BasisMetadata,
-    tied: bool,
-    approx: bool,
 }
 
 fn project_conditional_weights(
@@ -813,7 +813,6 @@ fn finish_scpc_pipeline(
     common: &ScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<ScpcOutput, CoreError> {
-    let k_use = common.coef.len();
     let q = phase1.selected.q;
     let width = q + 1;
     // Host fixed-effect callbacks execute strictly on the initiating thread without requiring Sync.
@@ -845,23 +844,7 @@ fn finish_scpc_pipeline(
             })
             .transpose()?;
 
-        finalize_scpc_output(
-            k_use,
-            q,
-            &phase1.selected.family,
-            phase1.selected.solution,
-            common.coef,
-            &se_vec,
-            &tau_vec,
-            omsx_list.as_deref(),
-            common.cvs,
-            common.cv_tolerance,
-            phase1.wfin,
-            phase1.mesh,
-            phase1.tied,
-            phase1.basis_metadata,
-            phase1.approx,
-        )
+        finalize_scpc_output(phase1, common, &se_vec, &tau_vec, omsx_list.as_deref())
     })?
 }
 
@@ -965,8 +948,6 @@ pub(crate) fn run_scpc_prepared(
                 selected,
                 wfin,
                 basis_metadata,
-                tied: basis_metadata.retained_tie_count > 0,
-                approx: !exact,
             })
         },
     )??;
