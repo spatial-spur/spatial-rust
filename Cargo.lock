@@ -843,6 +843,7 @@ dependencies = [
  "cblas-sys",
  "faer",
  "lapack-sys",
+ "libm",
  "rand",
  "rand_chacha",
  "rand_distr",

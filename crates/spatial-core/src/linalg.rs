@@ -269,15 +269,6 @@ fn variance_exponent(diag: f64) -> i32 {
     }
 }
 
-fn scale_power_of_two(value: f64, exponent: i32) -> f64 {
-    if (-1022..=1023).contains(&exponent) {
-        value * 2.0_f64.powi(exponent)
-    } else {
-        // Apply the scale in steps when it would overflow or underflow alone.
-        (value * 2.0_f64.powi(exponent / 2)) * 2.0_f64.powi(exponent - exponent / 2)
-    }
-}
-
 #[derive(Clone, Copy)]
 struct ScaledVariances {
     numerator: f64,
@@ -306,7 +297,7 @@ impl ScaledVariances {
     }
 
     fn scaled_cutoff(self, cv: f64) -> f64 {
-        scale_power_of_two(cv, self.cutoff_exponent)
+        libm::scalbn(cv, self.cutoff_exponent)
     }
 
     fn difference(self, t: f64) -> f64 {
@@ -411,7 +402,7 @@ impl BivariateLaw {
             let scaled_spread = if t.is_finite() {
                 spread / t
             } else {
-                scale_power_of_two(spread / cv, -self.variances.cutoff_exponent)
+                libm::scalbn(spread / cv, -self.variances.cutoff_exponent)
             };
             (scaled_spread, self.variances.denominator)
         } else {
