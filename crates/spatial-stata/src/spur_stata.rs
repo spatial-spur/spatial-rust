@@ -201,36 +201,48 @@ struct SpurTestSummary {
     tune_rows: Vec<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn diagnostic_info(
-    tied: bool,
-    all: bool,
-    best: Option<f64>,
-    adv: u32,
-    exc: Option<usize>,
-    r01: bool,
-    r05: bool,
-    r10: bool,
-    worst_idx_1b: Option<usize>,
-) -> [f64; 9] {
-    [
-        f64::from(tied),
-        f64::from(all),
-        best.unwrap_or(f64::INFINITY),
-        f64::from(adv),
-        exc.map_or(f64::INFINITY, |c| c as f64),
-        f64::from(r01),
-        f64::from(r05),
-        f64::from(r10),
-        worst_idx_1b.map_or(f64::INFINITY, |idx| idx as f64),
-    ]
+macro_rules! summarize_spur {
+    ($out:ident, $counts:ident, $mesh_rows:expr, $worst:expr, $need_tables:ident) => {
+        SpurTestSummary {
+            lr: $out.lr[0],
+            pvalue: $out.pvalue[0],
+            cvalue: $out.cvalue,
+            ha_param: $out.ha_param,
+            info: [
+                f64::from($out.tied),
+                f64::from($out.all_directions),
+                $out.best_tuning_power.unwrap_or(f64::INFINITY),
+                f64::from($out.advisory_flags.0),
+                $out.$counts
+                    .as_ref()
+                    .and_then(|v| v.first())
+                    .map_or(f64::INFINITY, |&c| c as f64),
+                f64::from($out.reject_01[0]),
+                f64::from($out.reject_05[0]),
+                f64::from($out.reject_10[0]),
+                $worst,
+            ],
+            cal_status: $out.calibration_status.as_str(),
+            tune_status: $out.tuning_status.as_str(),
+            mesh_rows: $mesh_rows,
+            tune_rows: if $need_tables {
+                $out.tuning_evaluations
+                    .iter()
+                    .flat_map(|&(s, p)| [s, p])
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        }
+    };
 }
 
 fn summarize_i0(out: spatial_core::SpurI0Output, need_tables: bool) -> SpurTestSummary {
     let worst = out
         .mesh_exceedances
         .as_ref()
-        .and_then(|_| out.worst_mesh_index.first().map(|i| i + 1));
+        .and_then(|_| out.worst_mesh_index.first())
+        .map_or(f64::INFINITY, |&i| (i + 1) as f64);
     let mesh_rows = if let (true, Some(counts)) = (need_tables, &out.mesh_exceedances) {
         counts
             .iter()
@@ -259,69 +271,17 @@ fn summarize_i0(out: spatial_core::SpurI0Output, need_tables: bool) -> SpurTestS
     } else {
         Vec::new()
     };
-    SpurTestSummary {
-        lr: out.lr[0],
-        pvalue: out.pvalue[0],
-        cvalue: out.cvalue,
-        ha_param: out.ha_param,
-        info: diagnostic_info(
-            out.tied,
-            out.all_directions,
-            out.best_tuning_power,
-            out.advisory_flags.0,
-            out.max_exceedance_count
-                .as_deref()
-                .and_then(|v| v.first().copied()),
-            out.reject_01[0],
-            out.reject_05[0],
-            out.reject_10[0],
-            worst,
-        ),
-        cal_status: out.calibration_status.as_str(),
-        tune_status: out.tuning_status.as_str(),
-        mesh_rows,
-        tune_rows: if need_tables {
-            out.tuning_evaluations
-                .iter()
-                .flat_map(|&(s, p)| [s, p])
-                .collect()
-        } else {
-            Vec::new()
-        },
-    }
+    summarize_spur!(out, max_exceedance_count, mesh_rows, worst, need_tables)
 }
 
 fn summarize_i1(out: spatial_core::SpurI1Output, need_tables: bool) -> SpurTestSummary {
-    SpurTestSummary {
-        lr: out.lr[0],
-        pvalue: out.pvalue[0],
-        cvalue: out.cvalue,
-        ha_param: out.ha_param,
-        info: diagnostic_info(
-            out.tied,
-            out.all_directions,
-            out.best_tuning_power,
-            out.advisory_flags.0,
-            out.exceedance_count
-                .as_deref()
-                .and_then(|v| v.first().copied()),
-            out.reject_01[0],
-            out.reject_05[0],
-            out.reject_10[0],
-            None,
-        ),
-        cal_status: out.calibration_status.as_str(),
-        tune_status: out.tuning_status.as_str(),
-        mesh_rows: Vec::new(),
-        tune_rows: if need_tables {
-            out.tuning_evaluations
-                .iter()
-                .flat_map(|&(s, p)| [s, p])
-                .collect()
-        } else {
-            Vec::new()
-        },
-    }
+    summarize_spur!(
+        out,
+        exceedance_count,
+        Vec::new(),
+        f64::INFINITY,
+        need_tables
+    )
 }
 
 fn check_args<'a>(
