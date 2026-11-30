@@ -130,31 +130,20 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   if (!is.null(out$scpccvs)) dimnames(out$scpccvs) <- list(coef_names, c("32%", "10%", "5%", "1%"))
   names(out$critical_95) <- coef_names
   rownames(out$wfin) <- as.character(sites$ids)
-  out$W <- out$wfin
-  out$wfin <- NULL
-  out$cv <- out$cvfin
-  out$cvfin <- NULL
-  out$inference <- inference
-  out$estimator <- estimator
-  out$method <- method
-  out$avc <- avc
-  out$observations <- rows
-  out$sites <- sites$ids
-  out$coordinates <- sites$coords
-  out$site_membership <- if (is.null(sites$group)) seq_along(rows) else sites$group
-  out$n_obs <- length(rows)
-  out$n_sites <- length(sites$ids)
-  out$coordinate_units <- if (is.null(units)) {
-    if (geographic) "meters" else "coordinate units"
-  } else units
-  out$approximation <- if (approximate) {
-    list(seed = seed, landmarks = landmarks_val, samples = samples_val)
+  metadata <- list(W = out$wfin, cv = out$cvfin, inference = inference, estimator = estimator,
+    method = method, avc = avc, observations = rows, sites = sites$ids, coordinates = sites$coords,
+    site_membership = if (is.null(sites$group)) seq_along(rows) else sites$group,
+    n_obs = length(rows), n_sites = length(sites$ids),
+    coordinate_units = if (is.null(units)) {
+      if (geographic) "meters" else "coordinate units"
+    } else units)
+  approximation <- if (approximate) {
+    list(approximation = list(seed = seed, landmarks = landmarks_val, samples = samples_val))
   }
-  out$cv_tolerance <- cv_tolerance
-  out$diagnostics <- list(tied_eigenvalues = out$tied)
-  out$execution <- execution
-  out$backend <- "rust"
-  structure(out, class = "scpc")
+  out[c("wfin", "cvfin")] <- NULL
+  structure(c(out, metadata, approximation, list(cv_tolerance = cv_tolerance,
+    diagnostics = list(tied_eigenvalues = out$tied), execution = execution, backend = "rust")),
+    class = "scpc")
 }
 
 .print_scpc_body <- function(obj, summary_mode = FALSE, ...) {

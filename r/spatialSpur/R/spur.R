@@ -145,17 +145,12 @@
 }
 
 .diagnostic <- function(out, type, rows, simulation, longitude, execution) {
-  out$test <- type
-  out$observations <- rows
-  out$n_obs <- length(rows)
-  out$n_sites <- length(rows)
-  out$coordinate_units <- if (longitude) "meters" else "coordinate units"
-  out$normalization <- "sample diameter"
-  out$statistic_normalization <- "unit_trace"
-  out$simulation <- simulation
-  out$execution <- execution
-  out$backend <- "rust"
-  structure(out, class = "spatial_spur_test")
+  structure(c(out, list(test = type), if (!is.null(rows)) list(observations = rows),
+    list(n_obs = length(rows), n_sites = length(rows),
+         coordinate_units = if (longitude) "meters" else "coordinate units",
+         normalization = "sample diameter", statistic_normalization = "unit_trace",
+         simulation = simulation, execution = execution, backend = "rust")),
+    class = "spatial_spur_test")
 }
 
 print.spatial_spur_test <- function(x, ...) {
@@ -232,15 +227,11 @@ spurhalflife <- function(formula, data, lon = NULL, lat = NULL, coords_euclidean
   .warn_spur_inference(q, sim$simulation$inference_draws, level = level,
                        all_directions = out$all_directions, advisories = out$advisories)
   colnames(out$components) <- c("lower", "upper")
-  out$level <- level
-  out$normdist <- normdist
-  out$normalization <- "sample diameter"
-  out$simulation <- sim$simulation
-  out$observations <- rownames(data)
-  out$n_obs <- nrow(data)
-  out$n_sites <- nrow(data)
-  out$backend <- "rust"
-  out$execution <- execution
+  metadata <- list(level = level, normdist = normdist, normalization = "sample diameter",
+    simulation = sim$simulation, observations = rownames(data), n_obs = nrow(data),
+    n_sites = nrow(data), backend = "rust", execution = execution)
+  if (is.null(metadata$observations)) metadata$observations <- NULL
+  out[names(metadata)] <- metadata
   structure(out, class = "spatial_spur_halflife")
 }
 
@@ -285,12 +276,10 @@ spurhalflife_point <- function(formula, data, h0, lon = NULL, lat = NULL, coords
   out <- .handle_native_result(.Call(wrap__rust_run_spur_halflife_point,
     coords, geographic, y, as.integer(q), sim$nrep, sim$seed, sim$draws,
     as.double(h0), normdist, level / 100, execution$nthreads_requested))
-  out$level <- level
-  out$normdist <- normdist
-  out$simulation <- sim$simulation
-  out$observations <- rownames(data)
-  out$backend <- "rust"
-  out$execution <- execution
+  metadata <- list(level = level, normdist = normdist, simulation = sim$simulation,
+    observations = rownames(data), backend = "rust", execution = execution)
+  if (is.null(metadata$observations)) metadata$observations <- NULL
+  out[names(metadata)] <- metadata
   structure(out, class = "spatial_spur_halflife_point")
 }
 
