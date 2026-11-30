@@ -940,20 +940,19 @@ fn rejection_flags(counts: &[usize], b_inf: usize) -> (Vec<bool>, Vec<bool>, Vec
     (r(10), r(20), r(100))
 }
 
-fn summarize_sim_lr(
-    lr: &[f64],
-    lr_ho: &mut [f64],
-    b_inf: usize,
-) -> (Vec<f64>, Vec<usize>, Vec<f64>) {
-    let counts: Vec<usize> = lr
+fn summarize_sim_lr(lr: &[f64], lr_ho: &mut [f64]) -> (Vec<f64>, Vec<usize>) {
+    let counts = lr
         .iter()
         .map(|&obs_lr| monte_carlo_count_ge(lr_ho, obs_lr))
         .collect();
-    let pvals: Vec<f64> = counts
+    (monte_carlo_cutoffs(lr_ho), counts)
+}
+
+fn pvalues_from_counts(counts: &[usize], b_inf: usize) -> Vec<f64> {
+    counts
         .iter()
         .map(|&cnt| (cnt + 1) as f64 / (b_inf + 1) as f64)
-        .collect();
-    (monte_carlo_cutoffs(lr_ho), counts, pvals)
+        .collect()
 }
 
 fn resolve_draws(draws: SpurDraws<'_>, n: usize, q: usize) -> Result<PreparedDraws, CoreError> {
@@ -1145,40 +1144,36 @@ fn run_spur_i0_from_basis(
         let eval_grid_point = |omega: &Vec<f64>| -> Result<_, CoreError> {
             let null_f = factor_omega_spectral(omega, q)?;
             let mut lr_ho = eval_sim_lr_ratio(&null_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
-            Ok(summarize_sim_lr(&lr, &mut lr_ho, draws.b_inf))
+            Ok(summarize_sim_lr(&lr, &mut lr_ho))
         };
         let grid_results: Vec<_> =
             collect_mapped::<_, _, _, Result<_, _>>(&om_grid, use_parallel(), eval_grid_point)?;
 
-        let mut cvalue_mat = vec![0.0_f64; m_pts * 3];
-        let mut pvalue_mat = vec![0.0_f64; m_pts * n_y];
-        let mut mesh_exceedances = vec![0usize; m_pts * n_y];
+        let mut cvalue_mat = Vec::with_capacity(m_pts * 3);
+        let mut mesh_exceedances = Vec::with_capacity(m_pts * n_y);
         let mut cvalue = vec![f64::NEG_INFINITY; 3];
-        let mut pvalue = vec![0.0_f64; n_y];
         let mut max_exceedance_count = vec![0usize; n_y];
         let mut worst_mesh_index = vec![0usize; n_y];
 
-        for (ir, (cvs, counts, pvals)) in grid_results.into_iter().enumerate() {
-            for k in 0..3 {
-                cvalue_mat[ir * 3 + k] = cvs[k];
-                cvalue[k] = cvalue[k].max(cvs[k]);
+        for (ir, (cvs, counts)) in grid_results.into_iter().enumerate() {
+            for (max, &cv) in cvalue.iter_mut().zip(&cvs) {
+                *max = max.max(cv);
             }
-            for j in 0..n_y {
-                mesh_exceedances[ir * n_y + j] = counts[j];
-                pvalue_mat[ir * n_y + j] = pvals[j];
-                if ir == 0 || counts[j] > max_exceedance_count[j] {
-                    max_exceedance_count[j] = counts[j];
-                    pvalue[j] = pvals[j];
+            for (j, (&count, max)) in counts.iter().zip(&mut max_exceedance_count).enumerate() {
+                if count > *max {
+                    *max = count;
                     worst_mesh_index[j] = ir;
                 }
             }
+            cvalue_mat.extend(cvs);
+            mesh_exceedances.extend(counts);
         }
         let rej = rejection_flags(&max_exceedance_count, draws.b_inf);
         (
-            pvalue,
+            pvalues_from_counts(&max_exceedance_count, draws.b_inf),
             cvalue,
             Some(tune_power),
-            pvalue_mat,
+            pvalues_from_counts(&mesh_exceedances, draws.b_inf),
             cvalue_mat,
             Some(mesh_exceedances),
             Some(max_exceedance_count),
@@ -1330,10 +1325,10 @@ fn run_spur_i1_from_basis(
     } else {
         add_tuning_advisories(&mut advisories, tune_power, tune_status);
         let mut lr_ho = eval_sim_lr_ratio(&ho_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
-        let (cvalue, exceedance_count, pvalue) = summarize_sim_lr(&lr, &mut lr_ho, draws.b_inf);
+        let (cvalue, exceedance_count) = summarize_sim_lr(&lr, &mut lr_ho);
         let rej = rejection_flags(&exceedance_count, draws.b_inf);
         (
-            pvalue,
+            pvalues_from_counts(&exceedance_count, draws.b_inf),
             cvalue,
             Some(tune_power),
             Some(exceedance_count),
