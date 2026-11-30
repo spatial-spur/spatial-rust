@@ -1,7 +1,7 @@
 """Extract fitted regression state and map it to spatial sites."""
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -371,18 +371,23 @@ def coordinate_columns(lon, lat, coords_euclidean) -> tuple[str, ...]:
     return (lon, lat)
 
 
-def coordinates_from_frame(frame, columns) -> FloatMatrix:
-    axes = []
+def coordinate_axes(frame, columns, *, allow_missing=False) -> Iterator[FloatMatrix]:
     for column in columns:
         if column not in frame:
             raise ValueError(f"Coordinate column {column!r} is missing")
-        if not is_real_numeric_dtype(frame[column]):
+        series = frame[column]
+        if not is_real_numeric_dtype(series):
             raise ValueError(f"Coordinate column {column!r} must be numeric")
-        values = frame[column].to_numpy(dtype=float, na_value=np.nan)
-        if not np.isfinite(values).all():
-            raise ValueError(f"Coordinate column {column!r} contains missing or non-finite values")
-        axes.append(values)
-    return np.column_stack(axes)
+        values = series.to_numpy(dtype=float, na_value=np.nan)
+        invalid = np.isinf(values).any() if allow_missing else not np.isfinite(values).all()
+        if invalid:
+            detail = "non-finite values" if allow_missing else "missing or non-finite values"
+            raise ValueError(f"Coordinate column {column!r} contains {detail}")
+        yield values
+
+
+def coordinates_from_frame(frame, columns) -> FloatMatrix:
+    return np.column_stack(list(coordinate_axes(frame, columns)))
 
 
 def canonical_coordinates(array: FloatMatrix, geographic: bool) -> FloatMatrix:

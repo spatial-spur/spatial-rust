@@ -17,6 +17,7 @@ from ._model import (
     FloatMatrix,
     canonical_coordinates,
     coefficient_bread,
+    coordinate_axes,
     coordinate_columns,
     coordinates_from_frame,
     factor_codes,
@@ -315,15 +316,8 @@ def _coordinates(frame, lon, lat, coords_euclidean):
 
 def _complete_coordinate_mask(data, columns):
     mask = np.ones(len(data), dtype=bool)
-    for col in columns:
-        if col not in data:
-            raise ValueError(f"Coordinate column {col!r} is missing")
-        if not is_real_numeric_dtype(data[col]):
-            raise ValueError(f"Coordinate column {col!r} must be numeric")
-        vals = data[col].to_numpy(dtype=float, na_value=np.nan)
-        if np.isinf(vals).any():
-            raise ValueError(f"Coordinate column {col!r} contains non-finite values")
-        mask &= ~np.isnan(vals)
+    for values in coordinate_axes(data, columns, allow_missing=True):
+        mask &= ~np.isnan(values)
     return mask
 
 
@@ -687,18 +681,18 @@ def _transform_inputs(
     row_positions: np.ndarray,
     environment: EvalEnvironment,
 ) -> tuple[tuple[str, ...], pd.DataFrame]:
-    work = _coerce_masked_columns(data)
     if isinstance(formula, str):
         stripped = formula.strip()
-        if stripped in work:
+        if stripped in data:
             columns = (stripped,)
         elif "~" not in formula and all(
-            part.strip() in work for part in formula.split("+") if part.strip()
+            part.strip() in data for part in formula.split("+") if part.strip()
         ):
             columns = tuple(part.strip() for part in formula.split("+") if part.strip())
         else:
             if re.search(r"\boffset\s*\(", formula):
                 raise ValueError("SPUR transformation does not support offsets")
+            work = _coerce_masked_columns(data)
             try:
                 desc = ModelDesc.from_formula(formula)
                 na_action = _TransformNAAction(row_positions)
@@ -729,15 +723,15 @@ def _transform_inputs(
         columns = tuple(formula)
     if not columns or not all(isinstance(col, str) for col in columns):
         raise ValueError("Supply distinct response columns")
-    missing = [col for col in columns if col not in work]
-    if missing:
-        raise ValueError(f"Response {missing[0]!r} must name a numeric column")
-    selected = pd.DataFrame(index=row_positions)
+    if (missing := next((col for col in columns if col not in data), None)) is not None:
+        raise ValueError(f"Response {missing!r} must name a numeric column")
+    selected = {}
     for col in columns:
-        if not is_real_numeric_dtype(work[col]):
+        series = data[col]
+        if not is_real_numeric_dtype(series):
             raise ValueError(f"Response {col!r} must name a numeric column")
-        selected[col] = work[col].to_numpy(dtype=float, na_value=np.nan)
-    return columns, selected
+        selected[col] = series.to_numpy(dtype=float, na_value=np.nan)
+    return columns, pd.DataFrame(selected, index=row_positions)
 
 
 def spurtransform(
