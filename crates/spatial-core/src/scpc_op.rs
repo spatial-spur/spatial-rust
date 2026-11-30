@@ -184,6 +184,14 @@ fn scaled_norm(values: impl Iterator<Item = f64> + Clone) -> f64 {
     scale * linalg::norm_in_scaled_units(values, scale)
 }
 
+fn denominator_norm(weights: &[f64], width: usize) -> f64 {
+    scaled_norm(
+        weights
+            .chunks_exact(width)
+            .flat_map(|row| row[1..].iter().copied()),
+    )
+}
+
 /// SCPC probabilities are homogeneous in all columns of a coefficient's W.
 fn normalize_covariance_basis(mut weights: Vec<f64>) -> Vec<f64> {
     let scale = weights
@@ -313,7 +321,7 @@ fn conditional_basis(
                 wx[g * width + 1 + c] += xjs[i * k_use + col_j] * row[c];
             }
         }
-    } else if q > 0 {
+    } else {
         let mut b_q = vec![0.0_f64; checked_len(&[n, q])?];
         for g in 0..n {
             b_q[g * q..(g + 1) * q].copy_from_slice(&wfin[g * width + 1..g * width + 1 + q]);
@@ -321,10 +329,7 @@ fn conditional_basis(
                 wx[g * width + 1 + c] = diag_g[g] * b_q[g * q + c];
             }
         }
-        pre_frob = {
-            let wx_ref = wx.as_slice();
-            scaled_norm((0..n).flat_map(|g| (1..width).map(move |c| wx_ref[g * width + c])))
-        };
+        pre_frob = denominator_norm(&wx, width);
 
         if proj_rank > 0 {
             let u = proj_u.ok_or(CoreError::invalid_input(
@@ -358,8 +363,6 @@ fn conditional_basis(
                 }
             }
         }
-    } else {
-        pre_frob = 0.0;
     }
 
     if wx.iter().any(|v| !v.is_finite()) {
@@ -367,20 +370,16 @@ fn conditional_basis(
             "conditional projection produced non-finite W values",
         ));
     }
-    if width > 1 {
-        // Rotation-invariant Frobenius norm check (`spec/0.6.0/numerics.md#21`).
-        let wx_ref = wx.as_slice();
-        let post_frob =
-            scaled_norm((0..n).flat_map(|i| (1..width).map(move |c| wx_ref[i * width + c])));
-        if !pre_frob.is_finite()
-            || pre_frob == 0.0
-            || !post_frob.is_finite()
-            || post_frob <= SCALE_REL_TOL * pre_frob
-        {
-            return Err(CoreError::degenerate(
-                "conditional projection collapsed the retained denominator subspace",
-            ));
-        }
+    // Rotation-invariant Frobenius norm check (`spec/0.6.0/numerics.md#21`).
+    let post_frob = denominator_norm(&wx, width);
+    if !pre_frob.is_finite()
+        || pre_frob == 0.0
+        || !post_frob.is_finite()
+        || post_frob <= SCALE_REL_TOL * pre_frob
+    {
+        return Err(CoreError::degenerate(
+            "conditional projection collapsed the retained denominator subspace",
+        ));
     }
     Ok(wx)
 }
@@ -501,18 +500,17 @@ fn check_colocation_group_degeneracy(
     locations: &Locations,
     width: usize,
 ) -> Result<(), CoreError> {
-    if width <= 1 {
-        return Ok(());
-    }
     let n = common.n;
     let d_loc = locations.distinct_count();
+    // Distinct sites retain the same denominator norm after grouping.
+    if d_loc == n {
+        return Ok(());
+    }
     let mut group_sums = vec![0.0_f64; d_loc * width];
     linalg::add_grouped_rows(wx, &locations.ids, width, &mut group_sums);
     let num_group_norm = scaled_norm((0..d_loc).map(|g| group_sums[g * width]));
-    let gs_ref = group_sums.as_slice();
-    let den_group_frob =
-        scaled_norm((0..d_loc).flat_map(|g| (1..width).map(move |c| gs_ref[g * width + c])));
-    let den_raw_frob = scaled_norm((0..n).flat_map(|i| (1..width).map(move |c| wx[i * width + c])));
+    let den_group_frob = denominator_norm(&group_sums, width);
+    let den_raw_frob = denominator_norm(wx, width);
     if num_group_norm > 0.0
         && den_group_frob <= 64.0 * f64::EPSILON * (n as f64).sqrt() * den_raw_frob
     {
