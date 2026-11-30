@@ -391,12 +391,7 @@ impl ProbabilityWorkspace {
             // All upper-bound failures score above every passing member.
             let (mut worst_idx, mut worst) = (active, ev1);
             for (i, law) in family.laws.iter().enumerate().filter(|(i, _)| *i != active) {
-                let raw = self.evaluate_with_tail(law, cv1, TailKind::Strict, 1.0)?;
-                let ev = if is_valid_upper(raw) {
-                    raw
-                } else {
-                    self.eval_refined(law, cv1, level)?
-                };
+                let ev = self.eval_refined(law, cv1, level)?;
                 if ev.probability + ev.error_estimate > worst.probability + worst.error_estimate {
                     (worst_idx, worst) = (i, ev);
                 }
