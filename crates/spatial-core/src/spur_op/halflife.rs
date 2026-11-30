@@ -543,29 +543,35 @@ struct PreparedDrawsHL {
     emat: Vec<f64>,
     emat_sq: Vec<f64>,
     emat_inv: Vec<f64>,
-    b_draws: usize,
     provenance: DrawProvenance,
 }
 
-fn prepare_hl_draws(
-    raw: Vec<f64>,
-    sq: Vec<f64>,
-    b_draws: usize,
-    seed: Option<u32>,
-) -> PreparedDrawsHL {
+fn halflife_draw_provenance(seed: Option<u32>, b: usize) -> DrawProvenance {
+    DrawProvenance {
+        source_is_seeded: seed.is_some(),
+        seed,
+        b_inference: b,
+        b_tuning: None,
+    }
+}
+
+fn prepare_hl_draws(raw: Vec<f64>, sq: Vec<f64>, provenance: DrawProvenance) -> PreparedDrawsHL {
     let emat_inv = sq.iter().map(|v| v.recip()).collect();
     PreparedDrawsHL {
         emat: raw,
         emat_sq: sq,
         emat_inv,
-        b_draws,
-        provenance: DrawProvenance {
-            source_is_seeded: seed.is_some(),
-            seed,
-            b_inference: b_draws,
-            b_tuning: None,
-        },
+        provenance,
     }
+}
+
+fn validate_halflife_level(level: f64) -> Result<(), CoreError> {
+    if !level.is_finite() || level <= 0.0 || level >= 1.0 {
+        return Err(CoreError::invalid_input(
+            "confidence level must lie strictly in (0, 1)",
+        ));
+    }
+    Ok(())
 }
 
 fn base_halflife_advisories(meta: &BasisMetadata, extra_flag: Option<u32>) -> AdvisoryFlags {
@@ -626,32 +632,6 @@ fn make_component(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_endpoint(
-    evaluated: bool,
-    bypass_reason: BypassReason,
-    exceedance_count: Option<usize>,
-    b_draws: usize,
-    pvalue: Option<f64>,
-    accepted: bool,
-    bound_is_extreme: bool,
-    inf_from_overflow: bool,
-    endpoint_closed: bool,
-) -> HalfLifeEndpointState {
-    HalfLifeEndpointState {
-        evaluated,
-        bypass_reason,
-        has_count: exceedance_count.is_some(),
-        exceedance_count,
-        b_draws,
-        pvalue,
-        accepted,
-        bound_is_extreme,
-        inf_from_overflow,
-        endpoint_closed,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn bypass_halflife_output(
     level: f64,
     diameter: f64,
@@ -666,17 +646,18 @@ fn bypass_halflife_output(
     pvalue: Option<f64>,
     advisory_flags: AdvisoryFlags,
 ) -> SpurHalfLifeOutput {
-    let bypass = make_endpoint(
-        false,
+    let bypass = HalfLifeEndpointState {
+        evaluated: false,
         bypass_reason,
-        None,
-        draw_provenance.b_inference,
+        has_count: false,
+        exceedance_count: None,
+        b_draws: draw_provenance.b_inference,
         pvalue,
-        true,
-        true,
-        false,
-        true,
-    );
+        accepted: true,
+        bound_is_extreme: true,
+        inf_from_overflow: false,
+        endpoint_closed: true,
+    };
     SpurHalfLifeOutput {
         max_dist: diameter,
         tied,
@@ -725,32 +706,21 @@ pub struct PreparedHalfLife<'a> {
 }
 
 enum ValidatedDrawsHL {
-    Seeded {
-        seed: u32,
-        b: usize,
-        provenance: DrawProvenance,
-    },
+    Seeded { seed: u32, b: usize },
     Prepared(PreparedDrawsHL),
 }
 
 impl ValidatedDrawsHL {
-    fn b_draws(&self) -> usize {
-        match self {
-            Self::Seeded { b, .. } => *b,
-            Self::Prepared(p) => p.b_draws,
-        }
-    }
-
     fn provenance(&self) -> DrawProvenance {
         match self {
-            Self::Seeded { provenance, .. } => *provenance,
+            Self::Seeded { seed, b } => halflife_draw_provenance(Some(*seed), *b),
             Self::Prepared(p) => p.provenance,
         }
     }
 
     fn into_prepared(self, q: usize) -> Result<PreparedDrawsHL, CoreError> {
         match self {
-            Self::Seeded { seed, b, .. } => {
+            Self::Seeded { seed, b } => {
                 let raw = draw_standard_normal_matrix(q, b, seed, RngStream::SpurHalfLife)?;
                 let mut sq = vec![0.0_f64; b];
                 for r in 0..q {
@@ -759,7 +729,7 @@ impl ValidatedDrawsHL {
                         sq[c] += row[c] * row[c];
                     }
                 }
-                Ok(prepare_hl_draws(raw, sq, b, Some(seed)))
+                Ok(prepare_hl_draws(raw, sq, self.provenance()))
             }
             Self::Prepared(p) => Ok(p),
         }
@@ -810,21 +780,16 @@ fn validate_halflife_eligibility<'a>(
                     "half-life draw count B must be at least 1",
                 ));
             }
-            ValidatedDrawsHL::Seeded {
-                seed,
-                b,
-                provenance: DrawProvenance {
-                    source_is_seeded: true,
-                    seed: Some(seed),
-                    b_inference: b,
-                    b_tuning: None,
-                },
-            }
+            ValidatedDrawsHL::Seeded { seed, b }
         }
         HalfLifeDraws::Supplied { emat, b } => {
             let (norm_e, sq) =
                 validate_and_normalize_draws(emat, q, b, 1, "half-life simulation draws")?;
-            ValidatedDrawsHL::Prepared(prepare_hl_draws(norm_e, sq, b, None))
+            ValidatedDrawsHL::Prepared(prepare_hl_draws(
+                norm_e,
+                sq,
+                halflife_draw_provenance(None, b),
+            ))
         }
     };
 
@@ -886,25 +851,24 @@ impl<'a> PreparedHalfLife<'a> {
     ) -> Result<Self, CoreError> {
         check_native_process()?;
         let v = validate_halflife_eligibility(coords, n, d, metric, y, draws_spec, q)?;
-        let q_eff = v.basis_metadata.q_effective;
-        let draws = v.validated_draws.into_prepared(q_eff)?;
-        Self::prepare_validated(v.geom, v.basis_r, v.basis_metadata, v.tied, v.p_vec, draws)
+        Self::prepare_validated(v)
     }
 
-    fn prepare_validated(
-        geom: SpurGeometry<'a>,
-        basis_r: Vec<f64>,
-        basis_metadata: BasisMetadata,
-        tied: bool,
-        p_vec: Vec<f64>,
-        draws: PreparedDrawsHL,
-    ) -> Result<Self, CoreError> {
+    fn prepare_validated(validated: ValidatedHalfLife<'a>) -> Result<Self, CoreError> {
+        let ValidatedHalfLife {
+            geom,
+            basis_r: mut mr,
+            basis_metadata,
+            tied,
+            p_vec,
+            validated_draws,
+        } = validated;
         let q = basis_metadata.q_effective;
+        let draws = validated_draws.into_prepared(q)?;
         let n = geom.n;
         let (half_lives, weights, panels) =
             half_life_mixture_checked(geom.inner.d_min_norm, geom.inner.diameter)?;
 
-        let mut mr = basis_r;
         center_columns(&mut mr, n, q);
 
         // Check uninformative within profile over endpoints + mixture nodes.
@@ -971,7 +935,8 @@ impl<'a> PreparedHalfLife<'a> {
 
         let p_pairs = q * (q + 1) / 2;
         let n_alternatives = weights.len();
-        let (max_tile, packed) = halflife_tile_size(q, p_pairs, n_alternatives, draws.b_draws);
+        let (max_tile, packed) =
+            halflife_tile_size(q, p_pairs, n_alternatives, draws.provenance.b_inference);
         let mut w_ha = Vec::new();
         let mut cancellation_scale = Vec::new();
         if packed {
@@ -1031,7 +996,7 @@ impl<'a> PreparedHalfLife<'a> {
     ) -> Result<usize, CoreError> {
         let q = self.basis_metadata.q_effective;
         let q_f = q as f64;
-        let nrep = self.draws.b_draws;
+        let nrep = self.draws.provenance.b_inference;
         let p_pairs = q * (q + 1) / 2;
 
         let HalfLifeScratch {
@@ -1306,11 +1271,7 @@ impl<'a> PreparedHalfLife<'a> {
                 "point-null half-life h0 must be in [0, +infinity]",
             ));
         }
-        if !level.is_finite() || level <= 0.0 || level >= 1.0 {
-            return Err(CoreError::invalid_input(
-                "confidence level must lie strictly in (0, 1)",
-            ));
-        }
+        validate_halflife_level(level)?;
         let diameter = self.geom.inner.diameter;
         let t0 = if h0_norm.is_infinite() {
             1.0
@@ -1318,7 +1279,7 @@ impl<'a> PreparedHalfLife<'a> {
             h0_norm / (1.0 + h0_norm)
         };
         let h0_phys = h_to_phys(h0_norm, diameter);
-        let b = self.draws.b_draws;
+        let b = self.draws.provenance.b_inference;
         let (exceedance_count, pvalue, accepted, bypass_reason, extra_flag) =
             if self.uninformative_within_profile {
                 (
@@ -1362,13 +1323,9 @@ impl<'a> PreparedHalfLife<'a> {
 
     pub fn search(&mut self, level: f64) -> Result<SpurHalfLifeOutput, CoreError> {
         check_native_process()?;
-        if !level.is_finite() || level <= 0.0 || level >= 1.0 {
-            return Err(CoreError::invalid_input(
-                "confidence level must lie strictly in (0, 1)",
-            ));
-        }
+        validate_halflife_level(level)?;
 
-        let b = self.draws.b_draws;
+        let b = self.draws.provenance.b_inference;
         let diameter = self.geom.inner.diameter;
         let units = self.geom.inner.metric().distance_units();
         if self.uninformative_within_profile {
@@ -1482,8 +1439,8 @@ impl<'a> PreparedHalfLife<'a> {
             })
             .collect();
 
-        let exact_zero_entry = trace_map[&0.0_f64.to_bits()].clone();
-        let exact_inf_entry = trace_map[&1.0_f64.to_bits()].clone();
+        let exact_zero_entry = &trace_map[&0.0_f64.to_bits()];
+        let exact_inf_entry = &trace_map[&1.0_f64.to_bits()];
 
         // Construct outward-rounded components separately preserving endpoint membership.
         let mut component_details = Vec::new();
@@ -1526,22 +1483,24 @@ impl<'a> PreparedHalfLife<'a> {
             advisories.insert(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT);
         }
 
-        let ep_from = |entry: &HalfLifeTraceEntry, extreme: bool, overflow: bool, closed: bool| {
-            make_endpoint(
-                true,
-                BypassReason::None,
-                entry.exceedance_count,
-                b,
-                entry.pvalue,
-                entry.accepted,
-                extreme,
-                overflow,
-                closed,
-            )
-        };
-        let exact_zero = ep_from(&exact_zero_entry, lower_is_zero, false, lower_closed);
+        let ep_from =
+            |entry: &HalfLifeTraceEntry, bound_is_extreme, inf_from_overflow, endpoint_closed| {
+                HalfLifeEndpointState {
+                    evaluated: true,
+                    bypass_reason: BypassReason::None,
+                    has_count: entry.exceedance_count.is_some(),
+                    exceedance_count: entry.exceedance_count,
+                    b_draws: entry.b_draws,
+                    pvalue: entry.pvalue,
+                    accepted: entry.accepted,
+                    bound_is_extreme,
+                    inf_from_overflow,
+                    endpoint_closed,
+                }
+            };
+        let exact_zero = ep_from(exact_zero_entry, lower_is_zero, false, lower_closed);
         let exact_inf = ep_from(
-            &exact_inf_entry,
+            exact_inf_entry,
             upper_is_inf,
             upper_inf_overflow,
             upper_closed,
@@ -1575,19 +1534,15 @@ impl<'a> PreparedHalfLife<'a> {
 /// Execute canonical 0.6.0 half-life confidence-set inference with unattainable-rank-level
 /// short-circuiting before quadrature or simulations (`spec/0.6.0/half-life-and-transforms.md` §3.3).
 pub fn run_spur_halflife(req: &SpurHalfLifeRequest<'_>) -> Result<SpurHalfLifeOutput, CoreError> {
-    if !req.level.is_finite() || req.level <= 0.0 || req.level >= 1.0 {
-        return Err(CoreError::invalid_input(
-            "confidence level must lie strictly in (0, 1)",
-        ));
-    }
+    validate_halflife_level(req.level)?;
 
     run_with_threads(req.nthreads, || {
         let v = validate_halflife_eligibility(
             req.coords, req.n, req.d, req.metric, req.y, req.draws, req.q,
         )?;
 
-        if halflife_level_unattainable(v.validated_draws.b_draws(), req.level) {
-            let draw_provenance = v.validated_draws.provenance();
+        let draw_provenance = v.validated_draws.provenance();
+        if halflife_level_unattainable(draw_provenance.b_inference, req.level) {
             let advisories = base_halflife_advisories(&v.basis_metadata, None);
             return Ok(bypass_halflife_output(
                 req.level,
@@ -1605,18 +1560,7 @@ pub fn run_spur_halflife(req: &SpurHalfLifeRequest<'_>) -> Result<SpurHalfLifeOu
             ));
         }
 
-        let draws = v
-            .validated_draws
-            .into_prepared(v.basis_metadata.q_effective)?;
-        let mut prepared = PreparedHalfLife::prepare_validated(
-            v.geom,
-            v.basis_r,
-            v.basis_metadata,
-            v.tied,
-            v.p_vec,
-            draws,
-        )?;
-        prepared.search(req.level)
+        PreparedHalfLife::prepare_validated(v)?.search(req.level)
     })?
 }
 
