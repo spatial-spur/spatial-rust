@@ -865,6 +865,64 @@ fn v02_reflected_colocation_groups_can_have_more_than_two_sites() {
 }
 
 #[test]
+fn fitted_scpc_checks_fixed_effect_ids_with_stored_within_designs() {
+    let mut rng = ChaCha8Rng::seed_from_u64(60_202);
+    let n = rng.gen_range(6..16);
+    let membership: Vec<_> = (0..n).rev().map(|i| i % (n - 2)).collect();
+    let design: Vec<f64> = (0..n).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let mut skipped_group: Vec<_> = (0..n).map(|_| 2 * rng.gen_range(0..2)).collect();
+    skipped_group[..2].copy_from_slice(&[0, 2]);
+    for (ids, message) in [
+        (
+            vec![0; n - 1],
+            "fe_id length must match the number of model observations",
+        ),
+        (
+            vec![n; n],
+            "fe_id entry is out of bounds for observation count",
+        ),
+        (
+            skipped_group,
+            "every fixed-effect index in 0..n_fe must appear in fe_id",
+        ),
+    ] {
+        let err = run_fitted_scpc(
+            ScpcPreparation {
+                n_sites: n - 2,
+                n_obs: n,
+                n_scores: 1,
+                coefficients: &[0.25],
+                bread: &[1.0],
+                scores: &design,
+                design: Some(&design),
+                design_cols: 1,
+                instruments: None,
+                instrument_cols: 0,
+                direction_design: None,
+                cluster_ids: Some(&membership),
+                fixed_effects: Some(&ids),
+            },
+            &design[..n - 2],
+            1,
+            Metric::Euclidean,
+            ScpcOptions {
+                inference: ScpcInference::ConditionalOls,
+                geometry: ScpcGeometry::Exact,
+                avc: 0.03,
+                cvs: false,
+                cv_tolerance: 0.001,
+                nthreads: Some(1),
+            },
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), message);
+    }
+}
+
+#[test]
 fn v03_v04_unified_110_mesh_and_i0_floor_regimes() {
     let coords: Vec<f64> = (0..12).map(|i| (i as f64) / 11.0).collect();
     let y: Vec<f64> = coords.iter().map(|&s| s + 0.2 * (5.0 * s).sin()).collect();

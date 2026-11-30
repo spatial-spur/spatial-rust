@@ -554,29 +554,8 @@ fn check_colocation_group_degeneracy(
     Ok(())
 }
 
-fn validate_common_inputs(common: &ScpcRequest<'_>) -> Result<f64, CoreError> {
-    let (n, d, avc, coef, wj, cv_tolerance) = (
-        common.n,
-        common.d,
-        common.avc,
-        common.coef,
-        common.wj,
-        common.cv_tolerance,
-    );
-    if n < 2 || d == 0 || coef.is_empty() {
-        return Err(CoreError::invalid_input(
-            "invalid SCPC sample or coefficient dimensions",
-        ));
-    }
-    let k_use = coef.len();
-    if common.coords.len() != checked_len(&[n, d])? || wj.len() != checked_len(&[n, k_use])? {
-        return Err(CoreError::invalid_input(
-            "SCPC input array dimensions do not match",
-        ));
-    }
-    if coef.iter().any(|v| !v.is_finite()) || wj.iter().any(|v| !v.is_finite()) {
-        return Err(CoreError::invalid_input("SCPC inputs must be finite"));
-    }
+fn validate_prepared_request(req: &ScpcRequest<'_>) -> Result<(), CoreError> {
+    let (avc, cv_tolerance) = (req.avc, req.cv_tolerance);
     if !avc.is_finite() || avc <= 0.0 || avc >= 1.0 {
         return Err(CoreError::calibration(
             "avc must lie strictly in (0, 1) and exceed the co-location fraction",
@@ -587,98 +566,58 @@ fn validate_common_inputs(common: &ScpcRequest<'_>) -> Result<f64, CoreError> {
             "cv_tolerance must be finite and strictly positive",
         ));
     }
-    let m_obs = if let Some(cl) = common.cluster_id {
-        if cl.len() < n {
-            return Err(CoreError::invalid_input(
-                "cluster_id length must be at least the number of clusters n",
-            ));
-        }
-        let mut counts = vec![0usize; n];
-        for &g in cl {
-            if g >= n {
-                return Err(CoreError::invalid_input(
-                    "cluster_id entry is out of bounds for n clusters",
-                ));
-            }
-            counts[g] += 1;
-        }
-        if counts.contains(&0) {
-            return Err(CoreError::invalid_input(
-                "every cluster index in 0..n must appear in cluster_id",
-            ));
-        }
-        cl.len()
-    } else {
-        n
-    };
-    if common.uncond {
-        if common.fe_id.is_some() {
+    // Stored within-transformed designs bypass the fixed-effect check in fitted preparation.
+    if let Some(fe) = req.fe_id {
+        if req.uncond {
             return Err(CoreError::invalid_input(
                 "unconditional SCPC does not accept absorbed fe_id",
             ));
         }
-    } else {
-        if let Some(fe) = common.fe_id {
-            if fe.len() != m_obs {
-                return Err(CoreError::invalid_input(
-                    "fe_id length must match the number of model observations",
-                ));
-            }
-            let max_fe = *fe.iter().max().ok_or(CoreError::invalid_input(
-                "fe_id must contain at least one element",
-            ))?;
-            if max_fe >= m_obs {
-                return Err(CoreError::invalid_input(
-                    "fe_id entry is out of bounds for observation count",
-                ));
-            }
-            let mut fe_counts = vec![0usize; max_fe + 1];
-            for &f in fe {
-                fe_counts[f] += 1;
-            }
-            if fe_counts.contains(&0) {
-                return Err(CoreError::invalid_input(
-                    "every fixed-effect index in 0..n_fe must appear in fe_id",
-                ));
-            }
-        }
-        let xj = common.xj.ok_or(CoreError::invalid_input(
-            "conditional SCPC requires xj direction matrix",
-        ))?;
-        let xjs = common.xjs.ok_or(CoreError::invalid_input(
-            "conditional SCPC requires xjs scaling matrix",
-        ))?;
-        if xj.len() != checked_len(&[m_obs, k_use])? || xjs.len() != checked_len(&[m_obs, k_use])? {
+        let m_obs = req.cluster_id.map_or(req.n, <[usize]>::len);
+        if fe.len() != m_obs {
             return Err(CoreError::invalid_input(
-                "SCPC conditional xj/xjs dimensions do not match",
+                "fe_id length must match the number of model observations",
             ));
         }
-        if xj.iter().any(|v| !v.is_finite()) || xjs.iter().any(|v| !v.is_finite()) {
+        let max_fe = *fe.iter().max().ok_or(CoreError::invalid_input(
+            "fe_id must contain at least one element",
+        ))?;
+        if max_fe >= m_obs {
             return Err(CoreError::invalid_input(
-                "SCPC conditional directions must be finite",
+                "fe_id entry is out of bounds for observation count",
             ));
         }
-        if common.proj_rank > 0 {
-            let expected = checked_len(&[m_obs, common.proj_rank])?;
-            let u = common.proj_u.ok_or(CoreError::invalid_input(
-                "conditional SCPC requires projection U factor",
-            ))?;
-            let v = common.proj_v.ok_or(CoreError::invalid_input(
-                "conditional SCPC requires projection V factor",
-            ))?;
-            if u.len() != expected || v.len() != expected {
-                return Err(CoreError::invalid_input(
-                    "conditional projection factor dimensions do not match",
-                ));
-            }
-            if u.iter().any(|val| !val.is_finite()) || v.iter().any(|val| !val.is_finite()) {
-                return Err(CoreError::invalid_input(
-                    "conditional projection factors must be finite",
-                ));
-            }
+        let mut seen = vec![false; max_fe + 1];
+        for &f in fe {
+            seen[f] = true;
+        }
+        if seen.contains(&false) {
+            return Err(CoreError::invalid_input(
+                "every fixed-effect index in 0..n_fe must appear in fe_id",
+            ));
         }
     }
-    Ok(cv_tolerance)
+    if !req.uncond && req.proj_rank > 0 {
+        let m_obs = req.cluster_id.map_or(req.n, <[usize]>::len);
+        let expected = checked_len(&[m_obs, req.proj_rank])?;
+        let u = req.proj_u.ok_or(CoreError::invalid_input(
+            "conditional SCPC requires projection U factor",
+        ))?;
+        let v = req.proj_v.ok_or(CoreError::invalid_input(
+            "conditional SCPC requires projection V factor",
+        ))?;
+        if u.len() != expected || v.len() != expected {
+            return Err(CoreError::invalid_input(
+                "conditional projection factor dimensions do not match",
+            ));
+        }
+        if u.iter().chain(v).any(|val| !val.is_finite()) {
+            return Err(CoreError::invalid_input(
+                "conditional projection factors must be finite",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn trim_basis_columns(
@@ -1002,7 +941,9 @@ pub(crate) fn run_scpc_prepared(
     common: ScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<ScpcOutput, CoreError> {
-    validate_common_inputs(&common)?;
+    // Fitted preparation checks sample and array dimensions, site membership,
+    // and finiteness of the influence and direction arrays before this call.
+    validate_prepared_request(&common)?;
     let n = common.n;
     if let ScpcMode::Nystrom {
         landmarks, samples, ..
