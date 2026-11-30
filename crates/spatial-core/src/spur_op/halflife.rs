@@ -114,23 +114,13 @@ impl OwnedSpurHalfLifeRequest {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum HalfLifeTraceStage {
-    EndpointZero = 0,
-    InitialGrid = 1,
-    EndpointInf = 2,
-    Bisection = 3,
-}
-
-impl HalfLifeTraceStage {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::EndpointZero => "endpoint_zero",
-            Self::InitialGrid => "initial_grid",
-            Self::EndpointInf => "endpoint_inf",
-            Self::Bisection => "bisection",
-        }
+crate::contract::labeled_enum! {
+    #[repr(u32)]
+    HalfLifeTraceStage {
+        EndpointZero = 0 => "endpoint_zero",
+        InitialGrid = 1 => "initial_grid",
+        EndpointInf = 2 => "endpoint_inf",
+        Bisection = 3 => "bisection",
     }
 }
 

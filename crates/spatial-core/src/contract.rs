@@ -1,135 +1,92 @@
 //! Canonical 0.6.0 result contracts, advisories, and exact decision arithmetic.
 
-/// Physical distance units matching `spec/0.6.0/README.md#52-metrics-and-units`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum DistanceUnits {
-    InputUnits = 0,
-    Meters = 1,
+macro_rules! labeled_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident $(= $value:literal)? => $label:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $($variant $(= $value)?),+
+        }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label),+
+                }
+            }
+        }
+    };
 }
 
-impl DistanceUnits {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InputUnits => "input_units",
-            Self::Meters => "meters",
-        }
+pub(crate) use labeled_enum;
+
+labeled_enum! {
+    /// Physical distance units matching `spec/0.6.0/README.md#52-metrics-and-units`.
+    #[repr(u32)]
+    DistanceUnits {
+        InputUnits = 0 => "input_units",
+        Meters = 1 => "meters",
     }
 }
 
-/// Physical decay-rate units corresponding to `DistanceUnits`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum RateUnits {
-    InverseInputUnits = 0,
-    InverseMeters = 1,
-}
-
-impl RateUnits {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InverseInputUnits => "1/input_units",
-            Self::InverseMeters => "1/m",
-        }
+labeled_enum! {
+    /// Physical decay-rate units corresponding to `DistanceUnits`.
+    #[repr(u32)]
+    RateUnits {
+        InverseInputUnits = 0 => "1/input_units",
+        InverseMeters = 1 => "1/m",
     }
 }
 
-/// Calibration status under `spec/0.6.0/numerics.md`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum CalibrationStatus {
-    FiniteGrid = 0,
-    ExactLimitOnly = 1,
-    UninformativeWithinProfile = 2,
-    DegenerateVariance = 3,
-    PointNull = 4,
-}
-
-impl CalibrationStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FiniteGrid => "finite_grid",
-            Self::ExactLimitOnly => "exact_limit_only",
-            Self::UninformativeWithinProfile => "uninformative_within_profile",
-            Self::DegenerateVariance => "degenerate_variance",
-            Self::PointNull => "point_null",
-        }
+labeled_enum! {
+    /// Calibration status under `spec/0.6.0/numerics.md`.
+    #[repr(u32)]
+    CalibrationStatus {
+        FiniteGrid = 0 => "finite_grid",
+        ExactLimitOnly = 1 => "exact_limit_only",
+        UninformativeWithinProfile = 2 => "uninformative_within_profile",
+        DegenerateVariance = 3 => "degenerate_variance",
+        PointNull = 4 => "point_null",
     }
 }
 
-/// Reference-tuning completion status under `spec/0.6.0/spur.md`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum TuningStatus {
-    TargetAttained = 0,
-    TargetToleranceNotMet = 1,
-    NoEvaluatedBracket = 2,
-    UninformativeWithinProfile = 3,
-}
-
-impl TuningStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::TargetAttained => "target_attained",
-            Self::TargetToleranceNotMet => "target_tolerance_not_met",
-            Self::NoEvaluatedBracket => "no_evaluated_bracket",
-            Self::UninformativeWithinProfile => "uninformative_within_profile",
-        }
+labeled_enum! {
+    /// Reference-tuning completion status under `spec/0.6.0/spur.md`.
+    #[repr(u32)]
+    TuningStatus {
+        TargetAttained = 0 => "target_attained",
+        TargetToleranceNotMet = 1 => "target_tolerance_not_met",
+        NoEvaluatedBracket = 2 => "no_evaluated_bracket",
+        UninformativeWithinProfile = 3 => "uninformative_within_profile",
     }
 }
 
-/// Half-life search completion status under `spec/0.6.0/half-life-and-transforms.md`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum HalfLifeStatus {
-    HeuristicComplete = 0,
-    UninformativeWithinProfile = 1,
-    UnattainableRankLevel = 2,
-}
-
-impl HalfLifeStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::HeuristicComplete => "heuristic_complete",
-            Self::UninformativeWithinProfile => "uninformative_within_profile",
-            Self::UnattainableRankLevel => "unattainable_rank_level",
-        }
+labeled_enum! {
+    /// Half-life search completion status under `spec/0.6.0/half-life-and-transforms.md`.
+    #[repr(u32)]
+    HalfLifeStatus {
+        HeuristicComplete = 0 => "heuristic_complete",
+        UninformativeWithinProfile = 1 => "uninformative_within_profile",
+        UnattainableRankLevel = 2 => "unattainable_rank_level",
     }
 }
 
-/// Reason why a point experiment or endpoint evaluation was bypassed analytically.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum BypassReason {
-    None = 0,
-    UninformativeWithinProfile = 1,
-    UnattainableRankLevel = 2,
-}
-
-impl BypassReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::UninformativeWithinProfile => "uninformative_within_profile",
-            Self::UnattainableRankLevel => "unattainable_rank_level",
-        }
+labeled_enum! {
+    /// Reason why a point experiment or endpoint evaluation was bypassed analytically.
+    #[repr(u32)]
+    BypassReason {
+        None = 0 => "none",
+        UninformativeWithinProfile = 1 => "uninformative_within_profile",
+        UnattainableRankLevel = 2 => "unattainable_rank_level",
     }
 }
 
-/// Spatial basis construction method.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum BasisKind {
-    Exact = 0,
-    Nystrom = 1,
-}
-
-impl BasisKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Exact => "exact",
-            Self::Nystrom => "nystrom",
-        }
+labeled_enum! {
+    /// Spatial basis construction method.
+    #[repr(u32)]
+    BasisKind {
+        Exact = 0 => "exact",
+        Nystrom = 1 => "nystrom",
     }
 }
 

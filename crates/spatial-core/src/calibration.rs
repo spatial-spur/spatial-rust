@@ -24,20 +24,11 @@ pub(crate) fn calibrate_geometry_calls() -> usize {
     CALIBRATE_GEOMETRY_CALLS.with(|c| c.get())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CalibrationCriterion {
-    ClosedFormEquidistant,
-    ResidualTolerance,
-    BracketWidth,
-}
-
-impl CalibrationCriterion {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ClosedFormEquidistant => "closed_form_equidistant",
-            Self::ResidualTolerance => "residual_tolerance",
-            Self::BracketWidth => "bracket_width",
-        }
+crate::contract::labeled_enum! {
+    CalibrationCriterion {
+        ClosedFormEquidistant => "closed_form_equidistant",
+        ResidualTolerance => "residual_tolerance",
+        BracketWidth => "bracket_width",
     }
 }
 
