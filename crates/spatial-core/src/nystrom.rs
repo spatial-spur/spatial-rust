@@ -352,28 +352,28 @@ fn combine_landmarks(
     }
     let mut directions = crate::zeroed(&[n, rank], "pooled landmark basis")?;
     linalg::multiply(wall, &right, &mut directions, n, columns, rank, false);
+    drop(right);
 
     // Forming W'W squares condition number; re-center and run two-pass MGS on site rows.
+    let center = |col: &mut [f64]| {
+        let mean = col.iter().sum::<f64>() / n as f64;
+        for value in col {
+            *value -= mean;
+        }
+    };
     let mut ortho_cols: Vec<Vec<f64>> = (0..rank)
-        .map(|c| {
-            let mut col: Vec<f64> = directions.chunks_exact(rank).map(|r| r[c]).collect();
-            let mean = col.iter().sum::<f64>() / n as f64;
-            for v in &mut col {
-                *v -= mean;
-            }
-            col
-        })
+        .map(|c| directions.chunks_exact(rank).map(|r| r[c]).collect())
         .collect();
-    let mut kept = 0usize;
+    drop(directions);
+    let mut kept = rank;
     for c in 0..rank {
-        let mut col = std::mem::take(&mut ortho_cols[c]);
+        let (previous, remaining) = ortho_cols.split_at_mut(c);
+        let col = &mut remaining[0];
+        center(col);
         for _ in 0..2 {
-            let mean = col.iter().sum::<f64>() / n as f64;
-            for v in &mut col {
-                *v -= mean;
-            }
-            for prev in &ortho_cols[..kept] {
-                let dot: f64 = prev.iter().zip(&col).map(|(a, b)| a * b).sum();
+            center(col);
+            for prev in &*previous {
+                let dot: f64 = prev.iter().zip(col.iter()).map(|(a, b)| a * b).sum();
                 for (v, &p) in col.iter_mut().zip(prev) {
                     *v -= dot * p;
                 }
@@ -381,13 +381,12 @@ fn combine_landmarks(
         }
         let norm = col.iter().map(|v| v * v).sum::<f64>().sqrt();
         if !norm.is_finite() || norm <= 1e-12 {
+            kept = c;
             break;
         }
-        for v in &mut col {
+        for v in col {
             *v /= norm;
         }
-        ortho_cols[kept] = col;
-        kept += 1;
     }
     if kept < rank {
         blocks.ends.retain(|&end| end <= kept);
