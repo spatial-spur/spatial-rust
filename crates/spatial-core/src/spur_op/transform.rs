@@ -120,21 +120,33 @@ fn transform_by_neighbors(
 
 fn neighbor_transform(
     req: &SpurTransformRequest<'_>,
-    coords: &[f64],
-) -> Result<(Vec<f64>, Vec<usize>), CoreError> {
+    radius: Option<f64>,
+) -> Result<SpurTransformOutput, CoreError> {
+    if radius.is_some_and(|r| !r.is_finite() || r <= 0.0) {
+        return Err(CoreError::invalid_input(
+            "iso transform radius must be positive and finite",
+        ));
+    }
+    let coords = req.coords.ok_or_else(|| {
+        CoreError::invalid_input(if radius.is_some() {
+            "iso transform requires coordinates"
+        } else {
+            "nn transform requires coordinates"
+        })
+    })?;
     // Standalone NN/ISO NEVER constructs UnitDiameterGeometry (local physical units only).
     let index = NeighborIndex::new(Distances::new(coords, req.n, req.d, req.metric)?)?;
-    match req.kind {
-        SpurTransformKind::Nn => {
-            let (values, _) =
-                transform_by_neighbors(req, |i, neighbors| index.nearest(i, neighbors))?;
-            Ok((values, Vec::new()))
-        }
-        SpurTransformKind::Iso { radius } => {
-            transform_by_neighbors(req, |i, neighbors| index.within(i, radius, neighbors))
-        }
-        _ => unreachable!("neighbor transform requires NN or ISO"),
-    }
+    let (values, isolated_rows) = if let Some(radius) = radius {
+        transform_by_neighbors(req, |i, neighbors| index.within(i, radius, neighbors))?
+    } else {
+        let (values, _) = transform_by_neighbors(req, |i, neighbors| index.nearest(i, neighbors))?;
+        (values, Vec::new())
+    };
+    Ok(SpurTransformOutput {
+        values,
+        whitening_rank: None,
+        isolated_rows,
+    })
 }
 
 fn cluster_transform(req: &SpurTransformRequest<'_>) -> Result<Vec<f64>, CoreError> {
@@ -189,40 +201,14 @@ pub fn run_spur_transform_detailed(
             whitening_rank: None,
             isolated_rows: Vec::new(),
         }),
-        SpurTransformKind::Nn => {
-            let coords = req
-                .coords
-                .ok_or_else(|| CoreError::invalid_input("nn transform requires coordinates"))?;
-            let (values, isolated_rows) = neighbor_transform(req, coords)?;
-            Ok(SpurTransformOutput {
-                values,
-                whitening_rank: None,
-                isolated_rows,
-            })
-        }
-        SpurTransformKind::Iso { radius } => {
-            if !radius.is_finite() || radius <= 0.0 {
-                return Err(CoreError::invalid_input(
-                    "iso transform radius must be positive and finite",
-                ));
-            }
-            let coords = req
-                .coords
-                .ok_or_else(|| CoreError::invalid_input("iso transform requires coordinates"))?;
-            let (values, isolated_rows) = neighbor_transform(req, coords)?;
-            Ok(SpurTransformOutput {
-                values,
-                whitening_rank: None,
-                isolated_rows,
-            })
-        }
+        SpurTransformKind::Nn => neighbor_transform(req, None),
+        SpurTransformKind::Iso { radius } => neighbor_transform(req, Some(radius)),
         SpurTransformKind::LbmGls => {
             let coords = req
                 .coords
                 .ok_or_else(|| CoreError::invalid_input("lbmgls transform requires coordinates"))?;
             let geom = UnitDiameterGeometry::new(coords, n, req.d, req.metric, false)?;
-            let mut sigdm = geom.dense_brownian()?;
-            super::double_demean(&mut sigdm, n);
+            let mut sigdm = geom.sigma_lbm_dm()?;
             let pairs = basis::dense_eigenpairs(&mut sigdm, n, n)?;
             drop(sigdm);
             let (values, rank) = apply_lbmgls_eigen_with_rank(&pairs, n, req.y, req.n_y)?;
