@@ -516,11 +516,7 @@ fn check_colocation_group_degeneracy(
     let n = common.n;
     let d_loc = locations.distinct_count();
     let mut group_sums = vec![0.0_f64; d_loc * width];
-    for (i, &g) in locations.ids.iter().enumerate() {
-        for c in 0..width {
-            group_sums[g * width + c] += wx[i * width + c];
-        }
-    }
+    linalg::add_grouped_rows(wx, &locations.ids, width, &mut group_sums);
     let num_group_norm = scaled_norm((0..d_loc).map(|g| group_sums[g * width]));
     let gs_ref = group_sums.as_slice();
     let den_group_frob =

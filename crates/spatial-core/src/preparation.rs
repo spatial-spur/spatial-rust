@@ -586,11 +586,7 @@ fn prepare_scpc_inputs_with_rank_warning(
     let grouped;
     let scores = if let Some(ids) = req.cluster_ids {
         let mut sums = vec![0.0; checked_len(&[req.n_sites, req.n_scores])?];
-        for (&group, row) in ids.iter().zip(req.scores.chunks_exact(req.n_scores)) {
-            for (col, &value) in row.iter().enumerate() {
-                sums[group * req.n_scores + col] += value;
-            }
-        }
+        linalg::add_grouped_rows(req.scores, ids, req.n_scores, &mut sums);
         grouped = sums;
         grouped.as_slice()
     } else {

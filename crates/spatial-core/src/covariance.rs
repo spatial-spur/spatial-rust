@@ -27,11 +27,7 @@ pub(crate) fn independence_limit(
 ) -> Result<Vec<f64>, CoreError> {
     let n = locations.representatives.len();
     let mut sums = crate::zeroed(&[n, width], "co-location projection")?;
-    for (&g, row) in locations.ids.iter().zip(basis.chunks_exact(width)) {
-        for (total, &value) in sums[g * width..(g + 1) * width].iter_mut().zip(row) {
-            *total += value;
-        }
-    }
+    linalg::add_grouped_rows(basis, &locations.ids, width, &mut sums);
     let mut grid = crate::zeroed(&[width, width], "infinite-decay covariance")?;
     linalg::multiply(&sums, &sums, &mut grid, width, n, width, true);
     for i in 0..width {

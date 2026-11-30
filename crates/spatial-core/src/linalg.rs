@@ -7,6 +7,14 @@ pub(crate) fn norm_in_scaled_units(values: impl Iterator<Item = f64>, scale: f64
         .sqrt()
 }
 
+pub(crate) fn add_grouped_rows(values: &[f64], groups: &[usize], width: usize, sums: &mut [f64]) {
+    for (&group, row) in groups.iter().zip(values.chunks_exact(width)) {
+        for (sum, &value) in sums[group * width..(group + 1) * width].iter_mut().zip(row) {
+            *sum += value;
+        }
+    }
+}
+
 pub(crate) fn column_means(values: &[f64], n: usize, width: usize) -> Vec<f64> {
     let mut means = vec![0.0; width];
     for row in values.chunks_exact(width) {
