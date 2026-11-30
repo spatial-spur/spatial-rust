@@ -1,6 +1,6 @@
 //! Safe Rust wrappers over Stata SPI v3 C shims (`c/stata_bridge.c`).
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::os::raw::{c_char, c_double, c_int, c_uchar};
@@ -212,15 +212,21 @@ pub fn read_var_matrix(
     Ok(out)
 }
 
-fn matrix_dims_cstr(name: &str, c_name: &CStr) -> Result<(c_int, c_int), String> {
-    let rows = unsafe { st_row(c_name.as_ptr()) };
-    let cols = unsafe { st_col(c_name.as_ptr()) };
-    if rows <= 0 || cols <= 0 {
+fn checked_matrix(name: &str, [rows, cols]: [c_int; 2], prefix: &str) -> Result<CString, String> {
+    let c_name = to_cstring(name, "matrix name")?;
+    let mat_rows = unsafe { st_row(c_name.as_ptr()) };
+    let mat_cols = unsafe { st_col(c_name.as_ptr()) };
+    if mat_rows <= 0 || mat_cols <= 0 {
         return Err(format!(
-            "Stata matrix '{name}' is missing or empty ({rows}x{cols})"
+            "Stata matrix '{name}' is missing or empty ({mat_rows}x{mat_cols})"
         ));
     }
-    Ok((rows, cols))
+    if mat_rows != rows || mat_cols != cols {
+        return Err(format!(
+            "{prefix}Stata matrix '{name}' has dimensions {mat_rows}x{mat_cols}, expected {rows}x{cols}"
+        ));
+    }
+    Ok(c_name)
 }
 
 /// Read a Stata matrix into a row-major `expected_rows x expected_cols` `Vec<f64>`.
@@ -237,19 +243,13 @@ pub fn read_matrix(
     let expected_cols_i32 = c_int::try_from(expected_cols).map_err(|_| {
         format!("Stata matrix '{name}' expected cols {expected_cols} exceeds i32::MAX")
     })?;
-    let c_name = to_cstring(name, "matrix name")?;
-    let (mat_rows, mat_cols) = matrix_dims_cstr(name, &c_name)?;
-    if mat_rows != expected_rows_i32 || mat_cols != expected_cols_i32 {
-        return Err(format!(
-            "Stata matrix '{name}' has dimensions {mat_rows}x{mat_cols}, expected {expected_rows_i32}x{expected_cols_i32}"
-        ));
-    }
+    let c_name = checked_matrix(name, [expected_rows_i32, expected_cols_i32], "")?;
     let total = expected_rows
         .checked_mul(expected_cols)
         .ok_or_else(|| format!("Stata matrix '{name}' size overflow"))?;
     let mut out = vec![0.0; total];
-    for (r, row) in (1..=mat_rows).zip(out.chunks_exact_mut(expected_cols)) {
-        for (c, cell) in (1..=mat_cols).zip(row) {
+    for (r, row) in (1..=expected_rows_i32).zip(out.chunks_exact_mut(expected_cols)) {
+        for (c, cell) in (1..=expected_cols_i32).zip(row) {
             let rc = unsafe { st_mat_el(c_name.as_ptr(), r, c, cell) };
             if rc != STATA_OK {
                 return Err(format!("SF_mat_el failed for '{name}'[{r},{c}] (rc={rc})"));
@@ -435,15 +435,9 @@ fn write_matrix_values(
             ));
         }
     }
-    let c_name = to_cstring(name, "matrix name")?;
-    let (mat_rows, mat_cols) = matrix_dims_cstr(name, &c_name)?;
-    if mat_rows != rows_i32 || mat_cols != cols_i32 {
-        return Err(format!(
-            "target Stata matrix '{name}' has dimensions {mat_rows}x{mat_cols}, expected {rows_i32}x{cols_i32}"
-        ));
-    }
-    for (r, row) in (1..=mat_rows).zip(data.chunks_exact(cols)) {
-        for (c, &val) in (1..=mat_cols).zip(row) {
+    let c_name = checked_matrix(name, [rows_i32, cols_i32], "target ")?;
+    for (r, row) in (1..=rows_i32).zip(data.chunks_exact(cols)) {
+        for (c, &val) in (1..=cols_i32).zip(row) {
             let val = if val == f64::INFINITY {
                 unsafe { st_missval() }
             } else {
