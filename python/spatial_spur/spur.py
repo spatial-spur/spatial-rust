@@ -24,7 +24,7 @@ from ._model import (
     is_real_numeric_dtype,
     numeric_matrix,
 )
-from .scpc import SCPCResult, integer, native_info, real_float, scpc
+from .scpc import SCPCResult, _SampleResult, integer, native_info, real_float, scpc
 
 TESTS = ("i0", "i1", "i0resid", "i1resid")
 
@@ -40,7 +40,7 @@ class Simulation:
 
 
 @dataclass(frozen=True)
-class TestResult:
+class TestResult(_SampleResult):
     test: str
     lr: float
     pvalue: float
@@ -112,24 +112,9 @@ class TestResult:
         ]
         return "\n".join(lines)
 
-    def __str__(self) -> str:
-        return self.summary()
-
-    @property
-    def backend(self) -> str:
-        return "rust"
-
-    @property
-    def n_obs(self) -> int:
-        return len(self.observations)
-
-    @property
-    def n_sites(self) -> int:
-        return len(self.observations)
-
 
 @dataclass(frozen=True)
-class HalfLifeResult:
+class HalfLifeResult(_SampleResult):
     ci_lower: float
     ci_upper: float
     max_dist: float
@@ -158,18 +143,6 @@ class HalfLifeResult:
     brackets: tuple[dict, ...] = ()
     advisory_flags: int = 0
     advisories: tuple[str, ...] = ()
-
-    @property
-    def backend(self) -> str:
-        return "rust"
-
-    @property
-    def n_obs(self) -> int:
-        return len(self.observations)
-
-    @property
-    def n_sites(self) -> int:
-        return len(self.observations)
 
     def __repr__(self) -> str:
         return (
@@ -203,9 +176,6 @@ class HalfLifeResult:
             )
         lines.append(f"Max distance in sample {self.max_dist:.6g} {self.distance_units}")
         return "\n".join(lines)
-
-    def __str__(self) -> str:
-        return self.summary()
 
 
 @dataclass(frozen=True)

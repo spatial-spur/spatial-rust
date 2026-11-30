@@ -100,8 +100,27 @@ def native_info(backend: str | None, nthreads: int | None) -> dict:
     return info
 
 
+class _SampleResult:
+    observations: pd.Index
+
+    @property
+    def backend(self) -> str:
+        return "rust"
+
+    @property
+    def n_obs(self) -> int:
+        return len(self.observations)
+
+    @property
+    def n_sites(self) -> int:
+        return len(self.observations)
+
+    def __str__(self) -> str:
+        return self.summary()
+
+
 @dataclass(frozen=True)
-class SCPCResult:
+class SCPCResult(_SampleResult):
     scpcstats: FloatMatrix
     scpccvs: FloatMatrix | None
     w: FloatMatrix
@@ -146,14 +165,6 @@ class SCPCResult:
     cv_loc_bracket: tuple[float, float] = (0.0, 0.0)
     worst_mesh_index_loc: int = 0
     worst_mesh_index_coef: tuple[int, ...] = ()
-
-    @property
-    def backend(self) -> str:
-        return "rust"
-
-    @property
-    def n_obs(self) -> int:
-        return len(self.observations)
 
     @property
     def n_sites(self) -> int:
@@ -240,9 +251,6 @@ class SCPCResult:
                 ]
             )
         return "\n".join(lines)
-
-    def __str__(self) -> str:
-        return self.summary()
 
 
 def scpc(
