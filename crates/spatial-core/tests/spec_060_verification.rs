@@ -450,6 +450,67 @@ fn randomized_scpc_coefficient_results() {
 }
 
 #[test]
+fn randomized_regression_scores_match_orthogonal_projection() {
+    for seed in 0..24 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let n = 4 * rng.gen_range(4..10);
+        let redundant = seed % 2 == 0;
+        let width = if redundant { 4 } else { 3 };
+        let mut instruments = Vec::with_capacity(n * width);
+        let mut design = Vec::with_capacity(n * 3);
+        let mut residuals = Vec::with_capacity(n);
+        for i in 0..n {
+            let z1 = if i & 1 == 0 { 1.0 } else { -1.0 };
+            let z2 = if i & 2 == 0 { 1.0 } else { -1.0 };
+            instruments.extend([1.0, z1, z2]);
+            if redundant {
+                instruments.push(z1 + z2);
+            }
+            design.extend([
+                1.0,
+                z1 + 0.25 * z2 + rng.gen_range(-0.4..0.4),
+                0.15 * z1 + z2 + rng.gen_range(-0.4..0.4),
+            ]);
+            residuals.push(rng.gen_range(-2.0..2.0));
+        }
+
+        // The first three instrument columns are orthogonal, with norm sqrt(n).
+        let mut projection = [[0.0; 3]; 3];
+        for (z, x) in instruments.chunks_exact(width).zip(design.chunks_exact(3)) {
+            for j in 0..3 {
+                for k in 0..3 {
+                    projection[j][k] += z[j] * x[k] / n as f64;
+                }
+            }
+        }
+        let projected: Vec<_> = instruments
+            .chunks_exact(width)
+            .flat_map(|z| (0..3).map(move |k| (0..3).map(|j| z[j] * projection[j][k]).sum()))
+            .collect();
+        for (instrument, fitted) in [
+            (None, &design),
+            (Some((instruments.as_slice(), width)), &projected),
+        ] {
+            let (scores, bread) =
+                spatial_core::preparation::regression_scores(&design, &residuals, 3, instrument)
+                    .unwrap();
+            let (_, expected_bread, _) = ols_scores_and_bread(fitted, &residuals, n, 3);
+            assert_eq!(bread.len(), expected_bread.len());
+            assert_eq!(scores.len(), fitted.len());
+            for (value, expected) in bread.iter().zip(expected_bread) {
+                assert!((value - expected).abs() < 1e-13, "seed {seed}");
+            }
+            for (j, (value, fitted)) in scores.iter().zip(fitted).enumerate() {
+                assert!(
+                    (value - fitted * residuals[j / 3]).abs() < 1e-13,
+                    "seed {seed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn v01_calibration_40_duplicates_equidistant_collapse_and_inverse_meters() {
     // 1. 40 duplicates + 10 distinct sites (n = 50 -> 1225 pairs, 780 zero pairs).
     let mut coords = vec![0.0_f64; 40];

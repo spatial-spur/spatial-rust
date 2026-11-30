@@ -434,6 +434,31 @@ fn product(
     Ok(result)
 }
 
+fn instrument_basis(
+    mut z: Vec<f64>,
+    rows: usize,
+    cols: usize,
+    min_rank: usize,
+    rank_error: &'static str,
+) -> Result<(Vec<f64>, usize), CoreError> {
+    equilibrate(&mut z, cols);
+    let svd = thin_svd(&z, rows, cols, false)?;
+    let cutoff = RANK_TOL * svd.s[0];
+    let rank = svd.s.iter().take_while(|&&value| value > cutoff).count();
+    if rank < min_rank {
+        return Err(CoreError::invalid_input(rank_error));
+    }
+    let basis = if rank == svd.s.len() {
+        svd.u
+    } else {
+        svd.u
+            .chunks_exact(svd.s.len())
+            .flat_map(|row| row[..rank].iter().copied())
+            .collect()
+    };
+    Ok((basis, rank))
+}
+
 /// Form unweighted OLS or 2SLS score contributions from fitted design
 /// columns and structural residuals. The bread uses the inverse total cross
 /// product, without any residual-variance or degrees-of-freedom factor.
@@ -452,29 +477,18 @@ pub fn regression_scores(
     }
     check_matrix(x, n, columns)?;
     check_matrix(residuals, n, 1)?;
-    let (fitted, dual) = if let Some((z, width)) = instruments {
+    let (mut scores, mut dual, singular_values, scales) = if let Some((z, width)) = instruments {
         if width < columns || width > i32::MAX as usize {
             return Err(CoreError::invalid_input("too few fitted instruments"));
         }
         check_matrix(z, n, width)?;
-        let mut z_scaled = z.to_vec();
-        equilibrate(&mut z_scaled, width);
-        let z_svd = thin_svd(&z_scaled, n, width, false)?;
-        let rank = z_svd
-            .s
-            .iter()
-            .take_while(|&&v| v > z_svd.s[0] * RANK_TOL)
-            .count();
-        if rank < columns {
-            return Err(CoreError::invalid_input(
-                "fitted instruments have insufficient rank",
-            ));
-        }
-        let q: Vec<_> = z_svd
-            .u
-            .chunks_exact(z_svd.s.len())
-            .flat_map(|row| row[..rank].iter().copied())
-            .collect();
+        let (q, rank) = instrument_basis(
+            z.to_vec(),
+            n,
+            width,
+            columns,
+            "fitted instruments have insufficient rank",
+        )?;
         let mut x_scaled = x.to_vec();
         let scales = equilibrate(&mut x_scaled, columns);
         if scales.contains(&0.0) {
@@ -497,13 +511,7 @@ pub fn regression_scores(
                 *value *= scale;
             }
         }
-        let mut dual = csvd.vt;
-        for (row, s) in dual.chunks_exact_mut(columns).zip(csvd.s) {
-            for (v, scale) in row.iter_mut().zip(&scales) {
-                *v = (*v / s) / scale;
-            }
-        }
-        (fitted, dual)
+        (fitted, csvd.vt, csvd.s, scales)
     } else {
         let mut scaled = x.to_vec();
         let scales = equilibrate(&mut scaled, columns);
@@ -513,16 +521,14 @@ pub fn regression_scores(
                 "fitted coefficients are not separately identified (rank-deficient design)",
             ));
         }
-        let mut dual = fit.vt;
-        for (row, s) in dual.chunks_exact_mut(columns).zip(fit.s) {
-            for (v, scale) in row.iter_mut().zip(&scales) {
-                *v = (*v / s) / scale;
-            }
-        }
-        (x.to_vec(), dual)
+        (x.to_vec(), fit.vt, fit.s, scales)
     };
+    for (row, s) in dual.chunks_exact_mut(columns).zip(singular_values) {
+        for (v, scale) in row.iter_mut().zip(&scales) {
+            *v = (*v / s) / scale;
+        }
+    }
     let bread = product(&dual, &dual, columns, columns, columns, true)?;
-    let mut scores = fitted;
     for (row, &u) in scores.chunks_exact_mut(columns).zip(residuals) {
         for value in row {
             *value *= u;
@@ -655,39 +661,20 @@ pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInput
 
     let scales = equilibrate(&mut x, p);
     if let Some(raw_z) = req.instruments {
-        let deficient = CoreError::invalid_input(
-            "IV residualizer is rank deficient: projected design is not full rank",
-        );
+        let deficient = "IV residualizer is rank deficient: projected design is not full rank";
         if rows < p || scales.contains(&0.0) {
-            return Err(deficient);
+            return Err(CoreError::invalid_input(deficient));
         }
         let mut z = raw_z.to_vec();
         if let Some(ids) = req.fixed_effects {
             within(&mut z, req.instrument_cols, ids, true)?;
         }
-        equilibrate(&mut z, req.instrument_cols);
-        let zsvd = thin_svd(&z, rows, req.instrument_cols, false)?;
-        let rank = zsvd
-            .s
-            .iter()
-            .take_while(|&&s| s > RANK_TOL * zsvd.s[0])
-            .count();
-        if rank < p {
-            return Err(deficient);
-        }
-        let qz = if rank == zsvd.s.len() {
-            zsvd.u
-        } else {
-            zsvd.u
-                .chunks_exact(zsvd.s.len())
-                .flat_map(|row| row[..rank].iter().copied())
-                .collect()
-        };
+        let (qz, rank) = instrument_basis(z, rows, req.instrument_cols, p, deficient)?;
         // C = Qz' X. Its SVD avoids squaring the condition number in X' Pz X.
         let c = product(&qz, &x, rank, rows, p, true)?;
         let mut csvd = thin_svd(&c, rank, p, true)?;
         if csvd.s[p - 1] <= RANK_TOL * csvd.s[0].max(1.0) {
-            return Err(deficient);
+            return Err(CoreError::invalid_input(deficient));
         }
         for row in csvd.u.chunks_exact_mut(p) {
             for (u, s) in row.iter_mut().zip(&csvd.s) {
@@ -828,37 +815,35 @@ pub fn run_fitted_scpc(
     .then(|| prep.design.map(|x| (x, prep.design_cols, prep.bread)))
     .flatten();
     let inputs = prepare_scpc_inputs(prep)?;
+    let request = ScpcRequest {
+        coords,
+        n,
+        d,
+        metric,
+        avc: options.avc,
+        uncond,
+        cvs: options.cvs,
+        coef: prep.coefficients,
+        wj: &inputs.wj,
+        cluster_id: prep.cluster_ids,
+        fe_id,
+        xj: inputs.xj.as_deref(),
+        xjs: inputs.xjs.as_deref(),
+        proj_u: inputs.proj_u.as_deref(),
+        proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
+        proj_rank: inputs.proj_rank,
+        raw_ols,
+        cv_tolerance: options.cv_tolerance,
+        nthreads: options.nthreads,
+        mode: ScpcMode::Exact,
+    };
     let ScpcGeometry::Nystrom {
         seed,
         landmarks,
         samples,
     } = options.geometry
     else {
-        return run_scpc_prepared(
-            ScpcRequest {
-                coords,
-                n,
-                d,
-                metric,
-                avc: options.avc,
-                uncond,
-                cvs: options.cvs,
-                coef: prep.coefficients,
-                wj: &inputs.wj,
-                cluster_id: prep.cluster_ids,
-                fe_id,
-                xj: inputs.xj.as_deref(),
-                xjs: inputs.xjs.as_deref(),
-                proj_u: inputs.proj_u.as_deref(),
-                proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
-                proj_rank: inputs.proj_rank,
-                raw_ols,
-                cv_tolerance: options.cv_tolerance,
-                nthreads: options.nthreads,
-                mode: ScpcMode::Exact,
-            },
-            residualize,
-        );
+        return run_scpc_prepared(request, residualize);
     };
     let (coords, perm) = normalize_coords(coords, n, d, metric)?;
     let wj: Vec<_> = perm
@@ -870,36 +855,20 @@ pub fn run_fitted_scpc(
         inverse[old] = i;
     }
     // Keep observation-indexed arrays in fitted order even when sites are reordered.
-    let cluster_ids = prep.cluster_ids.map_or_else(
-        || inverse.clone(),
-        |ids| ids.iter().map(|&g| inverse[g]).collect(),
-    );
+    let cluster_ids = prep
+        .cluster_ids
+        .map(|ids| ids.iter().map(|&g| inverse[g]).collect::<Vec<_>>());
     let mut out = run_scpc_prepared(
         ScpcRequest {
             coords: &coords,
-            n,
-            d,
-            metric,
-            avc: options.avc,
-            uncond,
-            cvs: options.cvs,
-            coef: prep.coefficients,
             wj: &wj,
-            cluster_id: Some(&cluster_ids),
-            fe_id,
-            xj: inputs.xj.as_deref(),
-            xjs: inputs.xjs.as_deref(),
-            proj_u: inputs.proj_u.as_deref(),
-            proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
-            proj_rank: inputs.proj_rank,
-            raw_ols,
-            cv_tolerance: options.cv_tolerance,
-            nthreads: options.nthreads,
+            cluster_id: Some(cluster_ids.as_deref().unwrap_or(&inverse)),
             mode: ScpcMode::Nystrom {
                 seed,
                 landmarks,
                 samples,
             },
+            ..request
         },
         residualize,
     )?;
