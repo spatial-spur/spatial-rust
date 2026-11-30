@@ -67,17 +67,14 @@ def _resolve_parm_indices(
     if parm is None:
         return list(range(len(coef_names)))
     if isinstance(parm, str):
-        if parm not in coef_names:
-            raise ValueError(f"Unknown coefficient {parm!r}")
-        return [coef_names.index(parm)]
-    if isinstance(parm, (int, np.integer)) and not isinstance(parm, (bool, np.bool_)):
+        values = [parm]
+    elif isinstance(parm, (int, np.integer)) and not isinstance(parm, (bool, np.bool_)):
         idx = int(parm)
         if not 0 <= idx < len(coef_names):
             raise ValueError(f"Coefficient index {idx} out of range")
         return [idx]
-    values = list(parm)
-    if not values:
-        return []
+    else:
+        values = list(parm)
     if all(isinstance(v, str) for v in values):
         out = []
         for name in values:
@@ -85,11 +82,7 @@ def _resolve_parm_indices(
                 raise ValueError(f"Unknown coefficient {name!r}")
             out.append(coef_names.index(name))
         return out
-    out = []
-    for v in values:
-        idx = integer(v, "parm", 0, len(coef_names) - 1)
-        out.append(idx)
-    return out
+    return [integer(v, "parm", 0, len(coef_names) - 1) for v in values]
 
 
 def native_info(backend: str | None, nthreads: int | None) -> dict:
