@@ -1,6 +1,6 @@
 //! Gaussian rejection probabilities, error-aware integration, and bidirectional critical-value calibration.
 
-use crate::linalg::{log1p_exp, EigenWorkspace, PreparedCovariance, RejectionOutcome, TailKind};
+use crate::linalg::{log1p_exp, EigenWorkspace, PreparedCovariance, TailKind};
 use crate::CoreError;
 use bilby::{AdaptiveIntegrator, GKPair};
 use std::f64::consts::{FRAC_2_PI, FRAC_PI_2};
@@ -107,13 +107,7 @@ impl ProbabilityFamily {
         let mut laws = Vec::with_capacity(matrices.len());
         let mut eigensolver = EigenWorkspace::new(q + 1);
         for (idx, omega) in matrices.enumerate() {
-            let law = eigensolver.prepare(omega, width)?;
-            if law.has_zero_denominator() {
-                return Err(CoreError::calibration("SCPC benchmark covariance has zero denominator variance and positive numerator variance").with_message(format!(
-                    "SCPC benchmark covariance point {idx} has positive numerator variance and identically zero denominator variance (infinite cutoff)."
-                )));
-            }
-            laws.push(law);
+            laws.push(eigensolver.prepare(omega, width, idx)?);
         }
         Ok(Self { q, laws })
     }
@@ -139,25 +133,11 @@ impl ProbabilityWorkspace {
         tail: TailKind,
         rel_tol_scale: f64,
     ) -> Result<ProbabilityEval, CoreError> {
-        match law.rejection_eigen_ratios(cv, tail, &mut self.ratios, &mut self.logs)? {
-            RejectionOutcome::ZeroDenomPosNum => {
-                return Err(CoreError::calibration(
-                    "SCPC benchmark covariance has strictly positive numerator variance and identically zero denominator variance (infinite cutoff)",
-                ));
-            }
-            RejectionOutcome::ExactProbability(p) => {
-                return Ok(ProbabilityEval {
-                    probability: p,
-                    error_estimate: 0.0,
-                });
-            }
-            RejectionOutcome::Integrate => {}
-        }
-
-        if self.ratios.is_empty() {
-            return Err(CoreError::calibration(
-                "SCPC benchmark covariance has zero denominator variance",
-            ));
+        if let Some(p) = law.rejection_eigen_ratios(cv, tail, &mut self.ratios, &mut self.logs)? {
+            return Ok(ProbabilityEval {
+                probability: p,
+                error_estimate: 0.0,
+            });
         }
         if self.ratios.len() == 1 {
             let p = FRAC_2_PI * (-0.5 * self.logs[0]).exp().atan();
@@ -169,7 +149,7 @@ impl ProbabilityWorkspace {
 
         let scale: f64 = self.ratios.iter().sum();
         if scale == 0.0 {
-            if !self.logs.is_empty() && self.logs.iter().all(|v| v.is_finite()) {
+            if self.logs.iter().all(|v| v.is_finite()) {
                 // `exp(log_r)` underflowed float64 for every denominator mode (extremely small `cv`):
                 // complement probability is far below binary64 ULP, so p rounds to 1.0 cleanly.
                 return Ok(ProbabilityEval {
@@ -217,7 +197,7 @@ impl ProbabilityWorkspace {
         width: usize,
         cv: f64,
     ) -> Result<f64, CoreError> {
-        let law = EigenWorkspace::new(width).prepare(omega, width)?;
+        let law = EigenWorkspace::new(width).prepare(omega, width, 0)?;
         self.evaluate_with_tail(&law, cv, TailKind::Strict, 1.0)
             .map(|ev| ev.probability)
     }
@@ -229,7 +209,7 @@ impl ProbabilityWorkspace {
         width: usize,
         cv: f64,
     ) -> Result<f64, CoreError> {
-        let law = EigenWorkspace::new(width).prepare(omega, width)?;
+        let law = EigenWorkspace::new(width).prepare(omega, width, 0)?;
         self.evaluate_with_tail(&law, cv, TailKind::Inclusive, 1.0)
             .map(|ev| ev.probability)
     }
@@ -476,6 +456,18 @@ impl ProbabilityWorkspace {
             max_index: final_idx,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn zero_denominator_reports_the_covariance_point_during_preparation() {
+    let omegas = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    let error = ProbabilityFamily::new(&omegas, 2, 1).err().unwrap();
+    assert_eq!(error.kind(), crate::ErrorKind::CalibrationFailed);
+    assert_eq!(
+        error.message(),
+        "SCPC benchmark covariance point 1 has positive numerator variance and identically zero denominator variance (infinite cutoff)."
+    );
 }
 
 #[cfg(test)]

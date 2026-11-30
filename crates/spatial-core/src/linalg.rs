@@ -243,13 +243,6 @@ pub(crate) enum TailKind {
     Inclusive,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum RejectionOutcome {
-    ExactProbability(f64),
-    ZeroDenomPosNum,
-    Integrate,
-}
-
 fn variance_exponent(diag: f64) -> i32 {
     if diag > 0.0 {
         (diag.log2().floor() as i32).div_euclid(2)
@@ -834,7 +827,6 @@ pub(crate) struct EigenWorkspace {
 pub(crate) struct PreparedCovariance(RejectionLaw);
 
 enum RejectionLaw {
-    ZeroDenominator,
     ZeroNumerator,
     Bivariate(BivariateLaw),
     Spectral {
@@ -876,18 +868,7 @@ impl EigenWorkspace {
         ratios: &mut Vec<f64>,
         logs: &mut Vec<f64>,
     ) -> Result<Option<f64>, CoreError> {
-        match self.rejection_eigen_ratios_checked(
-            omega,
-            width,
-            cv,
-            TailKind::Strict,
-            ratios,
-            logs,
-        )? {
-            RejectionOutcome::ExactProbability(p) => Ok(Some(p)),
-            RejectionOutcome::ZeroDenomPosNum => Ok(Some(1.0)),
-            RejectionOutcome::Integrate => Ok(None),
-        }
+        self.rejection_eigen_ratios_checked(omega, width, cv, TailKind::Strict, ratios, logs)
     }
 
     #[cfg(test)]
@@ -899,8 +880,8 @@ impl EigenWorkspace {
         tail: TailKind,
         ratios: &mut Vec<f64>,
         logs: &mut Vec<f64>,
-    ) -> Result<RejectionOutcome, CoreError> {
-        self.prepare(omega, width)?
+    ) -> Result<Option<f64>, CoreError> {
+        self.prepare(omega, width, 0)?
             .rejection_eigen_ratios(cv, tail, ratios, logs)
     }
 
@@ -910,6 +891,7 @@ impl EigenWorkspace {
         &mut self,
         omega: &[f64],
         width: usize,
+        point_index: usize,
     ) -> Result<PreparedCovariance, CoreError> {
         let n = self.n;
         let base_tol = 32.0 * (n as f64) * f64::EPSILON;
@@ -957,7 +939,9 @@ impl EigenWorkspace {
                 }
             }
             if pos_diag > 0.0 {
-                return Ok(PreparedCovariance(RejectionLaw::ZeroDenominator));
+                return Err(CoreError::calibration("SCPC benchmark covariance has zero denominator variance and positive numerator variance").with_message(format!(
+                    "SCPC benchmark covariance point {point_index} has positive numerator variance and identically zero denominator variance (infinite cutoff)."
+                )));
             }
             return Err(CoreError::degenerate(
                 "SCPC covariance has zero numerator and zero denominator variance",
@@ -1189,17 +1173,14 @@ impl EigenWorkspace {
 }
 
 impl PreparedCovariance {
-    pub(crate) fn has_zero_denominator(&self) -> bool {
-        matches!(self.0, RejectionLaw::ZeroDenominator)
-    }
-
+    /// Return the exact probability, or fill the ratios for integration.
     pub(crate) fn rejection_eigen_ratios(
         &self,
         cv: f64,
         tail: TailKind,
         ratios: &mut Vec<f64>,
         logs: &mut Vec<f64>,
-    ) -> Result<RejectionOutcome, CoreError> {
+    ) -> Result<Option<f64>, CoreError> {
         ratios.clear();
         logs.clear();
         if !cv.is_finite() {
@@ -1207,30 +1188,28 @@ impl PreparedCovariance {
                 "SCPC critical value must be finite",
             ));
         }
-        let RejectionLaw::Spectral {
-            log_variance_scale,
-            numerator,
-            boundary_tol,
-            active,
-            deflated,
-        } = &self.0
-        else {
-            return Ok(match &self.0 {
-                RejectionLaw::ZeroDenominator => RejectionOutcome::ZeroDenomPosNum,
-                RejectionLaw::ZeroNumerator => RejectionOutcome::ExactProbability(f64::from(
+        let (log_variance_scale, numerator, boundary_tol, active, deflated) = match &self.0 {
+            RejectionLaw::ZeroNumerator => {
+                return Ok(Some(f64::from(
                     cv < 0.0 || (cv == 0.0 && tail == TailKind::Inclusive),
-                )),
-                RejectionLaw::Bivariate(law) => RejectionOutcome::ExactProbability(if cv <= 0.0 {
-                    1.0
-                } else {
-                    law.evaluate(cv, tail)?
-                }),
-                RejectionLaw::Spectral { .. } => unreachable!(),
-            });
+                )));
+            }
+            _ if cv <= 0.0 => return Ok(Some(1.0)),
+            RejectionLaw::Bivariate(law) => return law.evaluate(cv, tail).map(Some),
+            RejectionLaw::Spectral {
+                log_variance_scale,
+                numerator,
+                boundary_tol,
+                active,
+                deflated,
+            } => (
+                log_variance_scale,
+                numerator,
+                boundary_tol,
+                active,
+                deflated,
+            ),
         };
-        if cv <= 0.0 {
-            return Ok(RejectionOutcome::ExactProbability(1.0));
-        }
 
         let two_ln_alpha = 2.0 * cv.ln() + log_variance_scale;
         let (s, ln_lambda_pos) = match numerator {
@@ -1239,7 +1218,7 @@ impl PreparedCovariance {
                 // The signed coefficient must retain its low bits near cancellation.
                 let t = pair.scaled_cutoff(cv);
                 if pair.compare_at_boundary(t, 0.0)? != std::cmp::Ordering::Greater {
-                    return Ok(RejectionOutcome::ExactProbability(0.0));
+                    return Ok(Some(0.0));
                 }
                 (0.0, (pair.difference(t) / pair.numerator).ln())
             }
@@ -1250,14 +1229,14 @@ impl PreparedCovariance {
                     {
                         // The certified linear predictor bounds |G_0| / ||G_D||.
                         // Equality here is confined to a probability-zero set.
-                        return Ok(RejectionOutcome::ExactProbability(0.0));
+                        return Ok(Some(0.0));
                     }
                 }
                 let Some(root) =
                     solve_lambda_pos_ln(active, *residual, two_ln_alpha, *boundary_tol)?
                 else {
                     if support.is_some() {
-                        return Ok(RejectionOutcome::ExactProbability(0.0));
+                        return Ok(Some(0.0));
                     }
                     return Err(CoreError::numerical_accuracy(
                         "SCPC covariance has no resolvable positive quadratic-form mode",
@@ -1297,7 +1276,7 @@ impl PreparedCovariance {
                 "SCPC covariance has no resolvable negative quadratic-form mode",
             ));
         }
-        Ok(RejectionOutcome::Integrate)
+        Ok(None)
     }
 }
 
@@ -1388,7 +1367,7 @@ mod tests {
             12.0 - 12.0 * small,
             16.0 + 9.0 * small,
         ];
-        let law = EigenWorkspace::new(3).prepare(&omega, 3).unwrap();
+        let law = EigenWorkspace::new(3).prepare(&omega, 3, 0).unwrap();
         for cv in [small.sqrt().recip(), 1.01 / small.sqrt()] {
             match law.rejection_eigen_ratios(
                 cv,
@@ -1396,7 +1375,7 @@ mod tests {
                 &mut Vec::new(),
                 &mut Vec::new(),
             ) {
-                Ok(RejectionOutcome::ExactProbability(p)) => assert_eq!(p, 0.0),
+                Ok(Some(p)) => assert_eq!(p, 0.0),
                 Err(e) => assert_eq!(e.kind(), crate::ErrorKind::NumericalAccuracy),
                 Ok(other) => panic!("cutoff {cv} produced {other:?} at or above the support"),
             }
@@ -1610,7 +1589,7 @@ mod tests {
                 &mut logs
             )
             .unwrap(),
-            RejectionOutcome::ExactProbability(0.0)
+            Some(0.0)
         );
         assert_eq!(
             ws2.rejection_eigen_ratios_checked(
@@ -1622,7 +1601,7 @@ mod tests {
                 &mut logs
             )
             .unwrap(),
-            RejectionOutcome::ExactProbability(1.0)
+            Some(1.0)
         );
     }
 
