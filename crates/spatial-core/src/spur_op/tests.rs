@@ -211,7 +211,7 @@ fn halflife_worker_scratch_and_likelihood_terms_are_stable() {
     }
     let lower = [1e-7, 0.0, -1.0, 1.0];
     let draws = [1.0, 2.0, 1.0, 3.0];
-    let form = quadratic_form_from_sym_factor(&lower, &draws, 2, 0);
+    let form = quadratic_form_from_sym_factor(&lower, &draws, 2, 0).unwrap();
     assert!((form / 1e-14 - 1.0).abs() < 4.0 * f64::EPSILON);
     let log_total = linalg::log_sum_exp([1000.0, 1000.0].into_iter());
     assert!((log_total - 1000.0 - 2.0_f64.ln()).abs() < 1e-13);
@@ -1316,7 +1316,8 @@ fn half_life_mixture_resolves_the_close_pair_contrast() {
         .zip(weights)
         .map(|(omega, weight)| {
             let factor = factor_omega_spectral(omega, 4).unwrap();
-            let form = quadratic_form_from_sym_factor(&factor.sym_inv_sqrt, &observed, 1, 0);
+            let form =
+                quadratic_form_from_sym_factor(&factor.sym_inv_sqrt, &observed, 1, 0).unwrap();
             weight * factor.log_inv_sqrt_det.exp() / form.powi(2)
         })
         .sum();

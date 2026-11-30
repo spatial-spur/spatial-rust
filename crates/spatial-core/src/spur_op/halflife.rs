@@ -365,9 +365,9 @@ pub(super) fn quadratic_form_from_sym_factor(
     draws: &[f64],
     cols: usize,
     c: usize,
-) -> f64 {
+) -> Result<f64, CoreError> {
     let q = draws.len() / cols;
-    sym_inv_sqrt
+    let form: f64 = sym_inv_sqrt
         .chunks_exact(q)
         .map(|row| {
             (0..q)
@@ -375,14 +375,19 @@ pub(super) fn quadratic_form_from_sym_factor(
                 .sum::<f64>()
                 .powi(2)
         })
-        .sum()
+        .sum();
+    if !form.is_finite() || form <= 0.0 {
+        return Err(CoreError::degenerate(
+            "half-life simulation draw has an invalid covariance quadratic form",
+        ));
+    }
+    Ok(form)
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn halflife_log_draw_sum(
-    alternatives: &[SpectralFactor],
-    log_weights: &[f64],
+    alternatives: &[HalfLifeAlternative],
     packed_forms: &[f64],
     draws: &[f64],
     cols: usize,
@@ -393,19 +398,29 @@ fn halflife_log_draw_sum(
 ) -> Result<f64, CoreError> {
     for (j, ha) in alternatives.iter().enumerate() {
         let form = if packed_forms.is_empty() {
-            let value = quadratic_form_from_sym_factor(&ha.sym_inv_sqrt, draws, cols, c);
-            if !value.is_finite() || value <= 0.0 {
-                return Err(CoreError::degenerate(
-                    "half-life simulation draw has an invalid covariance quadratic form",
-                ));
-            }
-            value
+            quadratic_form_from_sym_factor(&ha.sym_inv_sqrt, draws, cols, c)?
         } else {
             packed_forms[j * cols + c]
         };
-        log_ha[j] = log_weights[j] + ha.log_inv_sqrt_det - 0.5 * q * form.ln();
+        log_ha[j] = ha.weighted_log_det - 0.5 * q * form.ln();
     }
     Ok(linalg::log_sum_exp(log_ha.iter().copied()) - log_null_density)
+}
+
+fn observed_log_penalty(
+    factor: &SpectralFactor,
+    projected: &[f64],
+    whitened: &mut [f64],
+) -> Result<f64, CoreError> {
+    let q = whitened.len();
+    linalg::multiply(&factor.sym_inv_sqrt, projected, whitened, q, q, 1, false);
+    let squared_norm: f64 = whitened.iter().map(|&v| v * v).sum();
+    if !squared_norm.is_finite() || squared_norm <= 0.0 {
+        return Err(CoreError::degenerate(
+            "projected SPUR vector has zero quadratic form",
+        ));
+    }
+    Ok(0.5 * q as f64 * squared_norm.ln())
 }
 
 fn half_life_quadrature_preflight(
@@ -641,6 +656,13 @@ fn bypass_halflife_output(
     }
 }
 
+struct HalfLifeAlternative {
+    sym_inv_sqrt: Vec<f64>,
+    weight: f64,
+    log_inv_sqrt_det: f64,
+    weighted_log_det: f64,
+}
+
 /// Reusable prepared half-life evaluator separating geometry/basis/mixture construction
 /// from point-null or grid evaluations (`spec/0.6.0/half-life-and-transforms.md` §6).
 pub struct PreparedHalfLife<'a> {
@@ -650,15 +672,11 @@ pub struct PreparedHalfLife<'a> {
     p_vec: Vec<f64>,
     draws: PreparedDrawsHL,
     panels: usize,
-    n_alternatives: usize,
-    weights: Vec<f64>,
-    log_weights: Vec<f64>,
-    ha_factors: Vec<SpectralFactor>,
+    alternatives: Vec<HalfLifeAlternative>,
     log_alt_observed: f64,
     w_ha: Vec<f64>,
     cancellation_scale: Vec<f64>,
     max_tile: usize,
-    packed: bool,
     uninformative_within_profile: bool,
     // Reuse factors from preparation's shape comparison until their counts are cached.
     pending_factors: BTreeMap<u64, SpectralFactor>,
@@ -862,23 +880,22 @@ impl<'a> PreparedHalfLife<'a> {
             pending_factors.insert(canonical_h_bits(f64::INFINITY), om_inf_f);
         }
 
-        let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
-        let q_f = q as f64;
+        let n_alternatives = weights.len();
         let mut xc = vec![0.0_f64; q];
-        let mut ha_x_log = Vec::with_capacity(ha_factors.len());
-        for (ha, log_w) in ha_factors.iter().zip(&log_weights) {
-            linalg::multiply(&ha.sym_inv_sqrt, &p_vec, &mut xc, q, q, 1, false);
-            let qnorm: f64 = xc.iter().map(|&v| v * v).sum();
-            if !qnorm.is_finite() || qnorm <= 0.0 {
-                return Err(CoreError::degenerate(
-                    "projected SPUR vector has zero quadratic form",
-                ));
-            }
-            ha_x_log.push(log_w + ha.log_inv_sqrt_det - 0.5 * q_f * qnorm.ln());
+        let mut ha_x_log = Vec::with_capacity(n_alternatives);
+        let mut alternatives = Vec::with_capacity(n_alternatives);
+        for (ha, weight) in ha_factors.into_iter().zip(weights) {
+            let weighted_log_det = weight.ln() + ha.log_inv_sqrt_det;
+            ha_x_log.push(weighted_log_det - observed_log_penalty(&ha, &p_vec, &mut xc)?);
+            alternatives.push(HalfLifeAlternative {
+                sym_inv_sqrt: ha.sym_inv_sqrt,
+                weight,
+                log_inv_sqrt_det: ha.log_inv_sqrt_det,
+                weighted_log_det,
+            });
         }
 
         let p_pairs = q * (q + 1) / 2;
-        let n_alternatives = weights.len();
         let (max_tile, packed) =
             halflife_tile_size(q, p_pairs, n_alternatives, draws.provenance.b_inference);
         let mut w_ha = Vec::new();
@@ -886,7 +903,7 @@ impl<'a> PreparedHalfLife<'a> {
         if packed {
             w_ha.resize(n_alternatives * p_pairs, 0.0);
             let mut precision = vec![0.0_f64; q * q];
-            for (j, ha) in ha_factors.iter().enumerate() {
+            for (j, ha) in alternatives.iter().enumerate() {
                 linalg::multiply(
                     &ha.sym_inv_sqrt,
                     &ha.sym_inv_sqrt,
@@ -915,15 +932,11 @@ impl<'a> PreparedHalfLife<'a> {
             p_vec,
             draws,
             panels,
-            n_alternatives,
-            weights,
-            log_weights,
-            ha_factors,
+            alternatives,
             log_alt_observed: linalg::log_sum_exp(ha_x_log.iter().copied()),
             w_ha,
             cancellation_scale,
             max_tile,
-            packed,
             uninformative_within_profile: !informative,
             pending_factors,
             point_cache: BTreeMap::new(),
@@ -954,31 +967,22 @@ impl<'a> PreparedHalfLife<'a> {
             det_ratios,
         } = scratch;
 
-        linalg::multiply(&ho.sym_inv_sqrt, &self.p_vec, xc_obs, q, q, 1, false);
-        let qnorm_obs: f64 = xc_obs.iter().map(|&v| v * v).sum();
-        if !qnorm_obs.is_finite() || qnorm_obs <= 0.0 {
-            return Err(CoreError::degenerate(
-                "projected SPUR vector has zero quadratic form",
-            ));
-        }
-        let log_ho_obs = ho.log_inv_sqrt_det - 0.5 * q_f * qnorm_obs.ln();
+        let log_ho_obs = ho.log_inv_sqrt_det - observed_log_penalty(ho, &self.p_vec, xc_obs)?;
         let log_obs_sum = self.log_alt_observed - log_ho_obs;
         let obs_sum = log_obs_sum.exp();
 
-        for ((dst, &weight), ha) in det_ratios
-            .iter_mut()
-            .zip(&self.weights)
-            .zip(&self.ha_factors)
-        {
-            *dst = weight * (ha.log_inv_sqrt_det - ho.log_inv_sqrt_det).exp();
-        }
-        let use_fast_pow = self.packed
+        let packed = !self.w_ha.is_empty();
+        let use_fast_pow = packed
             && q <= 60
             && obs_sum.is_finite()
             && obs_sum >= f64::MIN_POSITIVE
             && det_ratios
-                .iter()
-                .all(|&v| v.is_finite() && v > 1e-150 && v < 1e150);
+                .iter_mut()
+                .zip(&self.alternatives)
+                .all(|(dst, ha)| {
+                    *dst = ha.weight * (ha.log_inv_sqrt_det - ho.log_inv_sqrt_det).exp();
+                    dst.is_finite() && *dst > 1e-150 && *dst < 1e150
+                });
 
         let mut exceed = 0usize;
         for start in (0..nrep).step_by(self.max_tile) {
@@ -995,7 +999,12 @@ impl<'a> PreparedHalfLife<'a> {
             linalg::multiply(&ho.sym_sqrt, &tile_e[..q * cols], e_tile, q, q, cols, false);
 
             let emat_inv = &self.draws.emat_inv[start..start + cols];
-            if self.packed {
+            let q_tile = &mut q_tile[..if packed {
+                self.alternatives.len() * cols
+            } else {
+                0
+            }];
+            if packed {
                 col_sq[..cols].fill(0.0);
                 let mut product_rows = u_tile[..p_pairs * cols].chunks_exact_mut(cols);
                 for (b, row_b) in e_tile.chunks_exact(cols).enumerate() {
@@ -1014,8 +1023,8 @@ impl<'a> PreparedHalfLife<'a> {
                 linalg::multiply(
                     &self.w_ha,
                     &u_tile[..p_pairs * cols],
-                    &mut q_tile[..self.n_alternatives * cols],
-                    self.n_alternatives,
+                    q_tile,
+                    self.alternatives.len(),
                     p_pairs,
                     cols,
                     false,
@@ -1030,10 +1039,7 @@ impl<'a> PreparedHalfLife<'a> {
                         f64::INFINITY
                     }
                 });
-                for (j, row) in q_tile[..self.n_alternatives * cols]
-                    .chunks_exact_mut(cols)
-                    .enumerate()
-                {
+                for (j, row) in q_tile.chunks_exact_mut(cols).enumerate() {
                     let thresh = self.cancellation_scale[j];
                     let bound = thresh * max_norm;
                     let needs_repair = row.iter().fold(false, |bad, &form| {
@@ -1043,16 +1049,11 @@ impl<'a> PreparedHalfLife<'a> {
                         for (c, (form, &norm)) in row.iter_mut().zip(col_sq.iter()).enumerate() {
                             if !form.is_finite() || !(norm > 0.0 && *form > thresh * norm) {
                                 *form = quadratic_form_from_sym_factor(
-                                    &self.ha_factors[j].sym_inv_sqrt,
+                                    &self.alternatives[j].sym_inv_sqrt,
                                     e_tile,
                                     cols,
                                     c,
-                                );
-                                if !form.is_finite() || *form <= 0.0 {
-                                    return Err(CoreError::degenerate(
-                                        "half-life simulation draw has an invalid covariance quadratic form",
-                                    ));
-                                }
+                                )?;
                             }
                         }
                     }
@@ -1078,11 +1079,6 @@ impl<'a> PreparedHalfLife<'a> {
                 }
             }
 
-            let q_tile = &q_tile[..if self.packed {
-                self.n_alternatives * cols
-            } else {
-                0
-            }];
             for (c, &norm) in self.draws.emat_sq[start..start + cols].iter().enumerate() {
                 let exceeds = if use_fast_pow
                     && sum_ha_over_ho[c].is_finite()
@@ -1093,8 +1089,7 @@ impl<'a> PreparedHalfLife<'a> {
                 } else {
                     let log_ho = ho.log_inv_sqrt_det - 0.5 * q_f * norm.ln();
                     halflife_log_draw_sum(
-                        &self.ha_factors,
-                        &self.log_weights,
+                        &self.alternatives,
                         q_tile,
                         e_tile,
                         cols,
@@ -1138,9 +1133,9 @@ impl<'a> PreparedHalfLife<'a> {
         let make_scratch = || {
             HalfLifeScratch::new(
                 q,
-                self.n_alternatives,
+                self.alternatives.len(),
                 self.max_tile,
-                self.packed.then_some(q * (q + 1) / 2),
+                (!self.w_ha.is_empty()).then_some(q * (q + 1) / 2),
             )
         };
         let eval_one = |scratch: &mut HalfLifeScratch, &(key, index): &(u64, Option<usize>)| {
@@ -1235,7 +1230,7 @@ impl<'a> PreparedHalfLife<'a> {
             diameter,
             distance_units: self.geom.metric().distance_units(),
             quadrature_panels: self.panels,
-            quadrature_nodes: self.n_alternatives,
+            quadrature_nodes: self.alternatives.len(),
             basis_metadata: self.basis_metadata,
             draw_provenance: self.draws.provenance,
             bypass_reason,
@@ -1417,7 +1412,7 @@ impl<'a> PreparedHalfLife<'a> {
             level,
             distance_units: units,
             quadrature_panels: self.panels,
-            quadrature_nodes: self.n_alternatives,
+            quadrature_nodes: self.alternatives.len(),
             basis_metadata: self.basis_metadata,
             draw_provenance: self.draws.provenance,
             exact_zero,
