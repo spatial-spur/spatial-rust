@@ -832,7 +832,7 @@ fn validate_halflife_eligibility<'a>(
     half_life_quadrature_preflight(geom.inner.d_min_norm, geom.inner.diameter)?;
     let sigdm_bm = geom.sigma_lbm_dm()?;
     let (basis_r, basis_metadata, tied) = select_leading_basis(&sigdm_bm, &geom, q)?;
-    let p_vec = prepare_y_projections(y, n, 1, &basis_r, q)?;
+    let p_vec = prepare_y_projections(y, n, 1, &basis_r, q, None)?;
     Ok(ValidatedHalfLife {
         geom,
         basis_r,

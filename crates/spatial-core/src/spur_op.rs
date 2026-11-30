@@ -646,7 +646,7 @@ impl<'a> TuningEvaluator<'a> {
 
 type TuningEvaluationList = Vec<(f64, f64)>;
 
-struct PreparedLbmBasis {
+struct SpurBasis {
     basis_r: Vec<f64>,
     meta: BasisMetadata,
     tied: bool,
@@ -840,6 +840,14 @@ fn center_scaled_y_column(
     n_y: usize,
     j: usize,
 ) -> Result<(Vec<f64>, f64), CoreError> {
+    let zero_variation = || {
+        CoreError::degenerate(
+            "response Y has zero variation; SPUR inference requires non-constant Y",
+        )
+        .with_message(format!(
+            "response Y column {j} has zero variation; SPUR inference requires non-constant Y"
+        ))
+    };
     let (min, max) = y
         .chunks_exact(n_y)
         .map(|row| row[j])
@@ -847,12 +855,7 @@ fn center_scaled_y_column(
             (min.min(value), max.max(value))
         });
     if min == max {
-        return Err(CoreError::degenerate(
-            "response Y has zero variation; SPUR inference requires non-constant Y",
-        )
-        .with_message(format!(
-            "response Y column {j} has zero variation; SPUR inference requires non-constant Y"
-        )));
+        return Err(zero_variation());
     }
     let anchor = min.midpoint(max);
     let mut col = vec![0.0_f64; n];
@@ -863,12 +866,7 @@ fn center_scaled_y_column(
         *dst = shifted;
     }
     if !scale.is_finite() || scale == 0.0 {
-        return Err(CoreError::degenerate(
-            "response Y has zero variation; SPUR inference requires non-constant Y",
-        )
-        .with_message(format!(
-            "response Y column {j} has zero variation; SPUR inference requires non-constant Y"
-        )));
+        return Err(zero_variation());
     }
     let mut sum = 0.0_f64;
     for v in &mut col {
@@ -882,12 +880,7 @@ fn center_scaled_y_column(
         max_abs = max_abs.max(v.abs());
     }
     if !max_abs.is_finite() || max_abs == 0.0 {
-        return Err(CoreError::degenerate(
-            "response Y has zero variation; SPUR inference requires non-constant Y",
-        )
-        .with_message(format!(
-            "response Y column {j} has zero variation; SPUR inference requires non-constant Y"
-        )));
+        return Err(zero_variation());
     }
     let norm = max_abs
         * col
@@ -896,22 +889,18 @@ fn center_scaled_y_column(
             .sum::<f64>()
             .sqrt();
     if !norm.is_finite() || norm <= 0.0 {
-        return Err(CoreError::degenerate(
-            "response Y has zero variation; SPUR inference requires non-constant Y",
-        )
-        .with_message(format!(
-            "response Y column {j} has zero variation; SPUR inference requires non-constant Y"
-        )));
+        return Err(zero_variation());
     }
     Ok((col, norm))
 }
 
-pub(super) fn prepare_y_projections(
+fn prepare_y_projections(
     y: &[f64],
     n: usize,
     n_y: usize,
     basis_r: &[f64],
     q: usize,
+    design: Option<&[f64]>,
 ) -> Result<Vec<f64>, CoreError> {
     if n_y == 0 || y.len() != checked_len(&[n, n_y])? {
         return Err(CoreError::invalid_input("invalid response Y dimensions"));
@@ -919,65 +908,47 @@ pub(super) fn prepare_y_projections(
     if y.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::invalid_input("response Y values must be finite"));
     }
-    let mut y_dm = vec![0.0; y.len()];
-    let mut y_dm_norm = vec![0.0_f64; n_y];
-    for j in 0..n_y {
-        let (col, norm) = center_scaled_y_column(y, n, n_y, j)?;
-        for (row, value) in y_dm.chunks_exact_mut(n_y).zip(&col) {
-            row[j] = *value;
-        }
-        y_dm_norm[j] = norm;
-    }
-    project_scaled_y_cols(&y_dm, &y_dm_norm, n, n_y, basis_r, q)
-}
-
-fn prepare_residual_y_projections(
-    y: &[f64],
-    n: usize,
-    n_y: usize,
-    basis_r: &[f64],
-    design: &ResidDesign,
-    q: usize,
-) -> Result<Vec<f64>, CoreError> {
-    if n_y == 0 || y.len() != checked_len(&[n, n_y])? {
-        return Err(CoreError::invalid_input("invalid response Y dimensions"));
-    }
-    if y.iter().any(|v| !v.is_finite()) {
-        return Err(CoreError::invalid_input("response Y values must be finite"));
-    }
-    let mut y_res = vec![0.0_f64; n * n_y];
-    let mut y_res_norm = vec![0.0_f64; n_y];
-    let k_x = design.qx.len() / n;
-
-    for j in 0..n_y {
+    let mut scaled = vec![0.0; y.len()];
+    let mut norms = vec![0.0; n_y];
+    for (j, norm) in norms.iter_mut().enumerate() {
         let (col, col_norm) = center_scaled_y_column(y, n, n_y, j)?;
-        let u_once = residual_project_matrix(&col, &design.qx, n, k_x, 1);
-        let u = residual_project_matrix(&u_once, &design.qx, n, k_x, 1);
-        let u_max = u.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        if !u_max.is_finite() || u_max == 0.0 {
-            return Err(CoreError::degenerate(
-                "residualized response Y has zero variation; SPUR inference requires variation orthogonal to X",
-            )
-            .with_message(format!(
-                "residualized response Y column {j} has zero variation orthogonal to X"
-            )));
+        let output = scaled.chunks_exact_mut(n_y);
+        if let Some(qx) = design {
+            let k_x = qx.len() / n;
+            let once = residual_project_matrix(&col, qx, n, k_x, 1);
+            let residual = residual_project_matrix(&once, qx, n, k_x, 1);
+            let max = residual.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            let zero_residual = || {
+                CoreError::degenerate("residualized response Y has zero variation").with_message(
+                    format!(
+                        "residualized response Y column {j} has zero variation orthogonal to X"
+                    ),
+                )
+            };
+            if !max.is_finite() || max == 0.0 {
+                return Err(zero_residual());
+            }
+            let residual_norm = max
+                * residual
+                    .iter()
+                    .map(|v| (v / max).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+            if !residual_norm.is_finite() || residual_norm <= 1e-12 * col_norm {
+                return Err(zero_residual());
+            }
+            for (row, value) in output.zip(residual) {
+                row[j] = value / max;
+            }
+            *norm = residual_norm / max;
+        } else {
+            for (row, value) in output.zip(col) {
+                row[j] = value;
+            }
+            *norm = col_norm;
         }
-        let u_norm = u_max * u.iter().map(|v| (v / u_max).powi(2)).sum::<f64>().sqrt();
-        if !u_norm.is_finite() || u_norm <= 1e-12 * col_norm {
-            return Err(CoreError::degenerate(
-                "residualized response Y has zero variation; SPUR inference requires variation orthogonal to X",
-            )
-            .with_message(format!(
-                "residualized response Y column {j} has zero variation orthogonal to X"
-            )));
-        }
-        for i in 0..n {
-            y_res[i * n_y + j] = u[i] / u_max;
-        }
-        y_res_norm[j] = u_norm / u_max;
     }
-
-    project_scaled_y_cols(&y_res, &y_res_norm, n, n_y, basis_r, q)
+    project_scaled_y_cols(&scaled, &norms, n, n_y, basis_r, q)
 }
 
 fn eval_sim_lr_ratio(
@@ -1198,31 +1169,21 @@ fn prepare_i0_cal(geom: &SpurGeometry<'_>) -> Result<(DecayMesh, f64, f64, bool)
     Ok((mesh, c_star_norm, c_star_phys, ref_is_inf))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_spur_i0_from_basis(
     geom: &SpurGeometry<'_>,
-    i0_cal: Option<&(DecayMesh, f64, f64, bool)>,
-    meta: BasisMetadata,
-    tied: bool,
-    mr: &[f64],
-    om_bm: &[f64],
+    basis: &SpurBasis,
     p_mat: &[f64],
-    n_y: usize,
     draws: &PreparedDraws,
+    (mesh, c_star_norm, c_star_phys, ref_is_inf): &(DecayMesh, f64, f64, bool),
 ) -> Result<SpurI0Output, CoreError> {
+    let meta = basis.meta;
     let q = meta.q_effective;
-    let owned_cal;
-    let (mesh, c_star_norm, c_star_phys, ref_is_inf) = match i0_cal {
-        Some((m, cn, cp, ri)) => (m, *cn, *cp, *ri),
-        None => {
-            owned_cal = prepare_i0_cal(geom)?;
-            (&owned_cal.0, owned_cal.1, owned_cal.2, owned_cal.3)
-        }
-    };
+    let n_y = p_mat.len() / q;
+    let (c_star_norm, c_star_phys, ref_is_inf) = (*c_star_norm, *c_star_phys, *ref_is_inf);
     let mut advisories = base_advisories(&meta);
-    let om_star = geom.projected_omega_from_mr(c_star_norm, mr, q)?;
+    let om_star = geom.projected_omega_from_mr(c_star_norm, &basis.mr, q)?;
     let ho_f = factor_omega_spectral(&om_star, q)?;
-    let bm_f = factor_omega_spectral(om_bm, q)?;
+    let bm_f = factor_omega_spectral(&basis.om_bm, q)?;
 
     let mesh_is_exact: Vec<bool> = (0..mesh.rates_norm.len())
         .map(|_| false)
@@ -1285,9 +1246,9 @@ fn run_spur_i0_from_basis(
         let mut om_grid = if mesh.rates_norm.is_empty() {
             Vec::new()
         } else {
-            geom.projected_omega_grid(&mesh.rates_norm, mr, q)?
+            geom.projected_omega_grid(&mesh.rates_norm, &basis.mr, q)?
         };
-        om_grid.push(geom.independence_limit(mr, q)?);
+        om_grid.push(geom.independence_limit(&basis.mr, q)?);
 
         let eval_grid_point = |omega: &Vec<f64>| -> Result<_, CoreError> {
             let null_f = factor_omega_spectral(omega, q)?;
@@ -1370,7 +1331,7 @@ fn run_spur_i0_from_basis(
         pvalue_mat,
         cvalue_mat,
         rho_grid: mesh.achieved_avc.clone(),
-        tied,
+        tied: basis.tied,
         mesh_rates_norm: mesh.rates_norm.clone(),
         mesh_rates_phys: mesh.rates_phys.clone(),
         mesh_is_exact_limit: mesh_is_exact,
@@ -1395,23 +1356,20 @@ fn run_spur_i0_from_basis(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_spur_i1_from_basis(
     geom: &SpurGeometry<'_>,
-    meta: BasisMetadata,
-    tied: bool,
-    mr: &[f64],
-    om_ho: &[f64],
+    basis: &SpurBasis,
     p_mat: &[f64],
-    n_y: usize,
     draws: &PreparedDraws,
 ) -> Result<SpurI1Output, CoreError> {
+    let meta = basis.meta;
     let q = meta.q_effective;
+    let n_y = p_mat.len() / q;
     let mut advisories = base_advisories(&meta);
-    let ho_f = factor_omega_spectral(om_ho, q)?;
+    let ho_f = factor_omega_spectral(&basis.om_bm, q)?;
 
     // Contrast-scaled decay anchor: c_ref = n / (2 * tr(Omega_B)) (`spur.md` §3).
-    let tr_omega_b: f64 = (0..q).map(|i| om_ho[i * q + i]).sum();
+    let tr_omega_b: f64 = (0..q).map(|i| basis.om_bm[i * q + i]).sum();
     if !tr_omega_b.is_finite() || tr_omega_b <= 0.0 {
         return Err(CoreError::degenerate(
             "SPUR Brownian covariance has non-positive trace",
@@ -1427,7 +1385,7 @@ fn run_spur_i1_from_basis(
 
     let omega_at_w = |w: f64| -> Result<(Vec<f64>, f64, bool), CoreError> {
         if w >= 1.0 {
-            Ok((geom.independence_limit(mr, q)?, f64::INFINITY, true))
+            Ok((geom.independence_limit(&basis.mr, q)?, f64::INFINITY, true))
         } else {
             let c_w = c_ref_norm * (w / (1.0 - w));
             if !c_w.is_finite() {
@@ -1435,7 +1393,7 @@ fn run_spur_i1_from_basis(
                     "SPUR I(1) decay parameter c(w) exceeded floating-point range",
                 ));
             }
-            Ok((geom.projected_omega_from_mr(c_w, mr, q)?, c_w, false))
+            Ok((geom.projected_omega_from_mr(c_w, &basis.mr, q)?, c_w, false))
         }
     };
 
@@ -1512,7 +1470,7 @@ fn run_spur_i1_from_basis(
         ha_param: w_a,
         best_tuning_power,
         all_directions: meta.all_positive_directions_used.unwrap_or(false),
-        tied,
+        tied: basis.tied,
         exceedance_count,
         reject_10: rej.0,
         reject_05: rej.1,
@@ -1537,27 +1495,17 @@ fn run_spur_i1_from_basis(
     })
 }
 
-fn lbm_mr_and_omega(
+fn prepare_lbm_basis(
     geom: &SpurGeometry<'_>,
-    basis_r: &[f64],
-    q: usize,
-) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
-    let mut mr = basis_r.to_vec();
+    (basis_r, meta, tied): (Vec<f64>, BasisMetadata, bool),
+) -> Result<SpurBasis, CoreError> {
+    let q = meta.q_effective;
+    let mut mr = basis_r.clone();
     center_columns(&mut mr, geom.n, q);
     let om_bm = geom
         .projected_kernels(&[Kernel::Brownian], &mr, q)?
         .remove(0);
-    Ok((mr, om_bm))
-}
-
-fn prepare_lbm_basis(
-    sigdm_bm: &[f64],
-    geom: &SpurGeometry<'_>,
-    q: usize,
-) -> Result<PreparedLbmBasis, CoreError> {
-    let (basis_r, meta, tied) = select_leading_basis(sigdm_bm, geom, q)?;
-    let (mr, om_bm) = lbm_mr_and_omega(geom, &basis_r, q)?;
-    Ok(PreparedLbmBasis {
+    Ok(SpurBasis {
         basis_r,
         meta,
         tied,
@@ -1566,25 +1514,12 @@ fn prepare_lbm_basis(
     })
 }
 
-struct ResidBasis {
-    basis_r: Vec<f64>,
-    meta: BasisMetadata,
-    tied: bool,
-    mr: Vec<f64>,
-    om_bm: Vec<f64>,
-    design: ResidDesign,
-}
-
-struct ResidDesign {
-    qx: Vec<f64>,
-}
-
 fn prepare_resid_design(
     x_in: &[f64],
     n: usize,
     k_x: usize,
     q: usize,
-) -> Result<ResidDesign, CoreError> {
+) -> Result<Vec<f64>, CoreError> {
     let (qx, rank) = orthonormal_design_basis(x_in, n, k_x)?;
     if q > n - rank {
         return Err(
@@ -1604,120 +1539,91 @@ fn prepare_resid_design(
             "SPUR residual tests require a design spanning a constant vector",
         ));
     }
-    Ok(ResidDesign { qx })
+    Ok(qx)
 }
 
 fn prepare_resid_basis(
     geom: &SpurGeometry<'_>,
-    design: ResidDesign,
+    qx: &[f64],
     q: usize,
-) -> Result<ResidBasis, CoreError> {
+) -> Result<SpurBasis, CoreError> {
     let n = geom.n;
-    let k_x = design.qx.len() / n;
-    let sigdm_bm = geom.residual_sigma_bm(&design.qx, k_x)?;
+    let k_x = qx.len() / n;
+    let sigdm_bm = geom.residual_sigma_bm(qx, k_x)?;
     let (basis_r, meta, tied) = select_leading_basis(&sigdm_bm, geom, q)?;
-    let mr = residual_project_matrix(&basis_r, &design.qx, n, k_x, q);
+    let mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
     let mut sig_r = vec![0.0_f64; n * q];
     linalg::multiply(&sigdm_bm, &basis_r, &mut sig_r, n, n, q, false);
     let mut om_bm = vec![0.0_f64; q * q];
     linalg::multiply(&basis_r, &sig_r, &mut om_bm, q, n, q, true);
     symmetrize(&mut om_bm, q);
-    Ok(ResidBasis {
+    Ok(SpurBasis {
         basis_r,
         meta,
         tied,
         mr,
         om_bm,
-        design,
     })
 }
 
-fn run_spur_level<T: Send>(
+fn run_spur<T: Send>(
     req: &SpurRequest<'_>,
-    f: impl FnOnce(
-            &SpurGeometry<'_>,
-            BasisMetadata,
-            bool,
-            &[f64],
-            &[f64],
-            &[f64],
-            usize,
-            &PreparedDraws,
-        ) -> Result<T, CoreError>
+    residual: bool,
+    infer: impl FnOnce(&SpurGeometry<'_>, &SpurBasis, &[f64], &PreparedDraws) -> Result<T, CoreError>
         + Send,
 ) -> Result<T, CoreError> {
     let draws = resolve_draws(req.draws, req.n, req.q)?;
+    let x = match (residual, req.x_in) {
+        (true, None) => {
+            return Err(CoreError::invalid_input(
+                "residual test requires X_in design matrix",
+            ))
+        }
+        (true, x) => x,
+        (false, _) => None,
+    };
     run_with_threads(req.nthreads, || {
+        let design = x
+            .map(|x| prepare_resid_design(x, req.n, req.k_x, req.q))
+            .transpose()?;
         let geom = SpurGeometry::from_coords(req.coords, req.n, req.d, req.metric)?;
-        let lbm = prepare_lbm_basis(&geom.sigma_lbm_dm()?, &geom, req.q)?;
-        let p_mat = prepare_y_projections(req.y, req.n, req.n_y, &lbm.basis_r, req.q)?;
-        f(
-            &geom, lbm.meta, lbm.tied, &lbm.mr, &lbm.om_bm, &p_mat, req.n_y, &draws,
-        )
-    })?
-}
-
-fn run_spur_resid<T: Send>(
-    req: &SpurRequest<'_>,
-    f: impl FnOnce(
-            &SpurGeometry<'_>,
-            BasisMetadata,
-            bool,
-            &[f64],
-            &[f64],
-            &[f64],
-            usize,
-            &PreparedDraws,
-        ) -> Result<T, CoreError>
-        + Send,
-) -> Result<T, CoreError> {
-    let draws = resolve_draws(req.draws, req.n, req.q)?;
-    let x_in = req
-        .x_in
-        .ok_or_else(|| CoreError::invalid_input("residual test requires X_in design matrix"))?;
-    run_with_threads(req.nthreads, || {
-        let design = prepare_resid_design(x_in, req.n, req.k_x, req.q)?;
-        let geom = SpurGeometry::from_coords(req.coords, req.n, req.d, req.metric)?;
-        let resid = prepare_resid_basis(&geom, design, req.q)?;
-        let p_mat = prepare_residual_y_projections(
+        let basis = match design.as_deref() {
+            Some(qx) => prepare_resid_basis(&geom, qx, req.q)?,
+            None => prepare_lbm_basis(
+                &geom,
+                select_leading_basis(&geom.sigma_lbm_dm()?, &geom, req.q)?,
+            )?,
+        };
+        let p = prepare_y_projections(
             req.y,
             req.n,
             req.n_y,
-            &resid.basis_r,
-            &resid.design,
+            &basis.basis_r,
             req.q,
+            design.as_deref(),
         )?;
-        f(
-            &geom,
-            resid.meta,
-            resid.tied,
-            &resid.mr,
-            &resid.om_bm,
-            &p_mat,
-            req.n_y,
-            &draws,
-        )
+        infer(&geom, &basis, &p, &draws)
     })?
 }
 
 pub fn run_spur_i0(req: &SpurRequest<'_>) -> Result<SpurI0Output, CoreError> {
-    run_spur_level(req, |g, m, t, mr, om, p, ny, d| {
-        run_spur_i0_from_basis(g, None, m, t, mr, om, p, ny, d)
+    run_spur(req, false, |g, b, p, d| {
+        run_spur_i0_from_basis(g, b, p, d, &prepare_i0_cal(g)?)
     })
 }
 
 pub fn run_spur_i1(req: &SpurRequest<'_>) -> Result<SpurI1Output, CoreError> {
-    run_spur_level(req, run_spur_i1_from_basis)
+    run_spur(req, false, run_spur_i1_from_basis)
 }
 
 pub fn run_spur_i0_resid(req: &SpurRequest<'_>) -> Result<SpurI0Output, CoreError> {
-    run_spur_resid(req, |g, m, t, mr, om, p, ny, d| {
-        run_spur_i0_from_basis(g, None, m, t, mr, om, p, ny, d)
+    run_spur(req, true, |g, b, p, d| {
+        run_spur_i0_from_basis(g, b, p, d, &prepare_i0_cal(g)?)
     })
 }
 
 pub fn run_spur_i1_resid(req: &SpurRequest<'_>) -> Result<SpurI1Output, CoreError> {
-    run_spur_resid(req, run_spur_i1_from_basis)
+    run_spur(req, true, run_spur_i1_from_basis)
 }
 
 pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOutput, CoreError> {
@@ -1743,14 +1649,16 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
         // Solve the Brownian eigensystem once for both LBM inference and LBM-GLS whitening.
         let decomposition = basis::dense_eigenpairs(&mut sigdm_lbm, req.n, req.n)?;
         drop(sigdm_lbm);
-        let (basis_r, meta, tied) = select_leading_subspace(
-            &decomposition.values,
-            &decomposition.vectors,
-            None,
+        let lbm = prepare_lbm_basis(
             &geom,
-            req.q,
+            select_leading_subspace(
+                &decomposition.values,
+                &decomposition.vectors,
+                None,
+                &geom,
+                req.q,
+            )?,
         )?;
-        let (mr, om_bm) = lbm_mr_and_omega(&geom, &basis_r, req.q)?;
         let (transformed_vars, whitening_rank) = apply_lbmgls_eigen_with_rank(
             &decomposition,
             req.n,
@@ -1760,44 +1668,16 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
         drop(decomposition);
 
         let i0_cal = prepare_i0_cal(&geom)?;
-        let p_lbm = prepare_y_projections(req.y, req.n, 1, &basis_r, req.q)?;
-        let i0 = run_spur_i0_from_basis(
-            &geom,
-            Some(&i0_cal),
-            meta,
-            tied,
-            &mr,
-            &om_bm,
-            &p_lbm,
-            1,
-            &draws,
-        )?;
-        let i1 = run_spur_i1_from_basis(&geom, meta, tied, &mr, &om_bm, &p_lbm, 1, &draws)?;
-
-        let resid = prepare_resid_basis(&geom, design, req.q)?;
-        let p_res =
-            prepare_residual_y_projections(req.y, req.n, 1, &resid.basis_r, &resid.design, req.q)?;
-        let i0resid = run_spur_i0_from_basis(
-            &geom,
-            Some(&i0_cal),
-            resid.meta,
-            resid.tied,
-            &resid.mr,
-            &resid.om_bm,
-            &p_res,
-            1,
-            &draws,
-        )?;
-        let i1resid = run_spur_i1_from_basis(
-            &geom,
-            resid.meta,
-            resid.tied,
-            &resid.mr,
-            &resid.om_bm,
-            &p_res,
-            1,
-            &draws,
-        )?;
+        let diagnostics = |basis: &SpurBasis, design: Option<&[f64]>| -> Result<_, CoreError> {
+            let p = prepare_y_projections(req.y, req.n, 1, &basis.basis_r, req.q, design)?;
+            Ok((
+                run_spur_i0_from_basis(&geom, basis, &p, &draws, &i0_cal)?,
+                run_spur_i1_from_basis(&geom, basis, &p, &draws)?,
+            ))
+        };
+        let (i0, i1) = diagnostics(&lbm, None)?;
+        let resid = prepare_resid_basis(&geom, &design, req.q)?;
+        let (i0resid, i1resid) = diagnostics(&resid, Some(&design))?;
 
         Ok(SpurPipelineOutput {
             i0,

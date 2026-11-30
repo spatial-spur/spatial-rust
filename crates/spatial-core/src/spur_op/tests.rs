@@ -281,7 +281,7 @@ fn residual_brownian_basis_preserves_orientation_at_paired_maxima() {
     let q = 15;
     let design = prepare_resid_design(&design, coords.len(), 2, q).unwrap();
     let geom = SpurGeometry::from_coords(&coords, coords.len(), 1, Metric::Euclidean).unwrap();
-    let basis = prepare_resid_basis(&geom, design, q).unwrap();
+    let basis = prepare_resid_basis(&geom, &design, q).unwrap();
 
     // The second direction has opposite signs at its mirrored maxima.
     // The sign convention selects the earlier site when their magnitudes agree.
@@ -301,7 +301,7 @@ fn resolved_eigenvalue_gap_survives_projection_to_a_small_scale() {
         .collect();
     let geom = SpurGeometry::from_coords(&coords, 12, 1, Metric::Euclidean).unwrap();
     let design = prepare_resid_design(&design, 12, 2, 2).unwrap();
-    let basis = prepare_resid_basis(&geom, design, 2).unwrap();
+    let basis = prepare_resid_basis(&geom, &design, 2).unwrap();
     assert!(!basis.tied);
 }
 
@@ -878,14 +878,14 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
     let tiny = [1e-320, 0.0, 0.0, 1e-320, -1e-320, -1e-320];
     assert!(orthonormal_design_basis(&tiny, 3, 2).is_ok());
     let basis = [1.0 / 2.0_f64.sqrt(), -1.0 / 2.0_f64.sqrt(), 0.0];
-    let p = prepare_y_projections(&[1e13, 1e13 + 1.0, 1e13 - 1.0], 3, 1, &basis, 1).unwrap();
+    let p = prepare_y_projections(&[1e13, 1e13 + 1.0, 1e13 - 1.0], 3, 1, &basis, 1, None).unwrap();
     assert!(p[0].is_finite() && p[0] != 0.0);
 
     // Residual degeneracy is invariant to an additive offset when the design
     // spans constants, even with the constant represented by the column sum.
     let x: Vec<f64> = (0..3).flat_map(|i| [i as f64, (1 - i) as f64]).collect();
     let design = prepare_resid_design(&x, 3, 2, 1).unwrap();
-    let residual_projection = |y| prepare_residual_y_projections(y, 3, 1, &basis, &design, 1);
+    let residual_projection = |y| prepare_y_projections(y, 3, 1, &basis, 1, Some(&design));
     let unshifted = residual_projection(&[-1.0, 1.0, 0.0]).unwrap();
     assert_eq!(
         residual_projection(&[1e13 - 1.0, 1e13 + 1.0, 1e13]).unwrap(),
@@ -902,7 +902,11 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
     // 1. projected_omega_grid parity for n < 256 and n > 256 (serial & parallel)
     let (_, _, coords_200) = load_bench_200_spur();
     let geom_200 = SpurGeometry::from_coords(&coords_200, 200, 2, Metric::Euclidean).unwrap();
-    let lbm_200 = prepare_lbm_basis(&geom_200.sigma_lbm_dm().unwrap(), &geom_200, 8).unwrap();
+    let lbm_200 = prepare_lbm_basis(
+        &geom_200,
+        select_leading_basis(&geom_200.sigma_lbm_dm().unwrap(), &geom_200, 8).unwrap(),
+    )
+    .unwrap();
     let mr_200 = lbm_200.mr;
     let c_vals = [0.25, 1.5, 8.0, 42.0, 120.0];
     let grid_serial = run_with_threads(Some(1), || {
@@ -934,7 +938,11 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         })
         .collect();
     let geom_big = SpurGeometry::from_coords(&coords_big, n_big, 2, Metric::Euclidean).unwrap();
-    let lbm_big = prepare_lbm_basis(&geom_big.sigma_lbm_dm().unwrap(), &geom_big, 6).unwrap();
+    let lbm_big = prepare_lbm_basis(
+        &geom_big,
+        select_leading_basis(&geom_big.sigma_lbm_dm().unwrap(), &geom_big, 6).unwrap(),
+    )
+    .unwrap();
     let mr_big = lbm_big.mr;
     let big_serial = run_with_threads(Some(1), || {
         geom_big.projected_omega_grid(&c_vals, &mr_big, 6).unwrap()
@@ -990,7 +998,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         let (basis_r, _, _) = select_leading_basis(&sigdm_bm, &g, q_hl).unwrap();
         let mut mr = basis_r.clone();
         center_columns(&mut mr, n_hl, q_hl);
-        let p_vec = prepare_y_projections(&y_hl, n_hl, 1, &basis_r, q_hl).unwrap();
+        let p_vec = prepare_y_projections(&y_hl, n_hl, 1, &basis_r, q_hl, None).unwrap();
         let (_, compact_h) = half_life_search_grid_060(g.inner.d_min_norm).unwrap();
         let ho_f: Vec<_> = half_life_covariances_from_h(&g, &mr, q_hl, &compact_h)
             .unwrap()
@@ -2103,4 +2111,68 @@ fn prepared_halflife_counts_unique_evaluations() {
     assert_eq!(prep.evaluations_performed(), 2);
     let hl = prep.search(0.95).unwrap();
     assert_eq!(prep.evaluations_performed(), hl.trace.len());
+}
+
+#[test]
+fn seeded_diagnostics_use_the_design_only_for_residual_tests() {
+    let n = 24;
+    for seed in [13, 57, 103] {
+        let coords = draw_standard_normal_matrix(n, 2, seed, RngStream::SpurInference).unwrap();
+        let y = draw_standard_normal_matrix(n, 1, seed, RngStream::SpurTuning).unwrap();
+        let x: Vec<_> = coords
+            .chunks_exact(2)
+            .flat_map(|row| [1.0, row[0]])
+            .collect();
+        let req = SpurRequest {
+            coords: &coords,
+            n,
+            d: 2,
+            metric: Metric::Euclidean,
+            y: &y,
+            n_y: 1,
+            x_in: Some(&x),
+            k_x: 2,
+            draws: SpurDraws::Seeded {
+                seed,
+                b_inf: 101,
+                b_tune: 99,
+            },
+            q: 4,
+            nthreads: Some(1),
+        };
+        let pipeline = run_spur_pipeline(&SpurPipelineRequest {
+            coords: &coords,
+            n,
+            d: 2,
+            metric: req.metric,
+            y: &y,
+            x_in: &x,
+            k_x: 2,
+            draws: req.draws,
+            q: req.q,
+            transform_vars: &x,
+            n_transform_vars: 2,
+            nthreads: Some(2),
+        })
+        .unwrap();
+        let level_req = SpurRequest {
+            x_in: None,
+            k_x: 0,
+            ..req
+        };
+        let i0 = run_spur_i0(&req).unwrap();
+        let i1 = run_spur_i1(&req).unwrap();
+        let i0resid = run_spur_i0_resid(&req).unwrap();
+        let i1resid = run_spur_i1_resid(&req).unwrap();
+        let level_i0 = run_spur_i0(&level_req).unwrap();
+        let level_i1 = run_spur_i1(&level_req).unwrap();
+        assert_eq!(i0.lr, level_i0.lr);
+        assert_eq!(i0.mesh_exceedances, level_i0.mesh_exceedances);
+        assert_eq!(i1.lr, level_i1.lr);
+        assert_eq!(i1.exceedance_count, level_i1.exceedance_count);
+        assert_eq!(pipeline.i0resid.lr, i0resid.lr);
+        assert_eq!(pipeline.i0resid.mesh_exceedances, i0resid.mesh_exceedances);
+        assert_eq!(pipeline.i1resid.lr, i1resid.lr);
+        assert_eq!(pipeline.i1resid.exceedance_count, i1resid.exceedance_count);
+    }
 }
