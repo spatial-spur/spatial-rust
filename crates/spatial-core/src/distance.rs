@@ -378,19 +378,11 @@ impl<'a> UnitDiameterGeometry<'a> {
                 slices.push(row);
                 rest = tail;
             }
-            let bounds: Vec<(f64, f64)> = if use_parallel() && n >= 64 {
-                slices
-                    .into_par_iter()
-                    .enumerate()
-                    .map(|(idx, row)| scan_row(idx + 1, Some(row)))
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                slices
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, row)| scan_row(idx + 1, Some(row)))
-                    .collect::<Result<Vec<_>, _>>()?
-            };
+            let bounds = collect_mapped::<_, _, _, Result<Vec<_>, _>>(
+                slices,
+                use_parallel() && n >= 64,
+                |row| scan_row(row.len(), Some(row)),
+            )?;
             (Some(cache), bounds)
         } else {
             let bounds = collect_mapped::<_, _, _, Result<Vec<_>, _>>(
@@ -497,15 +489,9 @@ impl<'a> UnitDiameterGeometry<'a> {
     }
 
     pub(crate) fn dense_norm_matrix(&self) -> Result<Vec<f64>, CoreError> {
-        let mut mat = crate::zeroed(&[self.n, self.n], "normalized dense distance matrix")?;
-        for i in 0..self.n {
-            for j in 0..i {
-                let d = self.dist_norm(i, j);
-                mat[i * self.n + j] = d;
-                mat[j * self.n + i] = d;
-            }
-        }
-        Ok(mat)
+        symmetric_distances(self.n, "normalized dense distance matrix", false, |i, j| {
+            self.dist_norm(i, j)
+        })
     }
 
     pub(crate) fn dense_brownian(&self) -> Result<Vec<f64>, CoreError> {
@@ -547,32 +533,42 @@ pub fn distance_matrix(
     metric: Metric,
 ) -> Result<Vec<f64>, CoreError> {
     let distances = Distances::new(coordinates, n, width, metric)?;
-    let mut matrix = crate::zeroed(&[n, n], "dense distance matrix")?;
-    if n == 0 {
-        return Ok(matrix);
-    }
-    if !crate::threads::use_parallel() || n < 64 {
-        for (i, row) in matrix.chunks_exact_mut(n).enumerate() {
-            for (j, value) in row[..i].iter_mut().enumerate() {
-                *value = distances.pair(i, j);
-            }
-        }
-    } else {
-        matrix.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
-            for (j, value) in row[..i].iter_mut().enumerate() {
-                *value = distances.pair(i, j);
-            }
-        });
-    }
-    for i in 0..n {
-        for j in 0..i {
-            matrix[j * n + i] = matrix[i * n + j];
-        }
-    }
+    let matrix = symmetric_distances(n, "dense distance matrix", true, |i, j| {
+        distances.pair(i, j)
+    })?;
     if matrix.iter().any(|d| !d.is_finite()) {
         return Err(CoreError::invalid_input(
             "pairwise distance exceeds the floating-point range",
         ));
+    }
+    Ok(matrix)
+}
+
+pub(crate) fn symmetric_distances(
+    n: usize,
+    name: &str,
+    allow_parallel: bool,
+    distance: impl Fn(usize, usize) -> f64 + Sync,
+) -> Result<Vec<f64>, CoreError> {
+    let mut matrix = crate::zeroed(&[n, n], name)?;
+    let parallel = allow_parallel && n != 0 && use_parallel() && n >= 64;
+    if parallel {
+        matrix
+            .par_chunks_exact_mut(n)
+            .enumerate()
+            .for_each(|(i, row)| {
+                for (j, value) in row[..i].iter_mut().enumerate() {
+                    *value = distance(i, j);
+                }
+            });
+    }
+    for i in 0..n {
+        for j in 0..i {
+            if !parallel {
+                matrix[i * n + j] = distance(i, j);
+            }
+            matrix[j * n + i] = matrix[i * n + j];
+        }
     }
     Ok(matrix)
 }

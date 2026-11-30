@@ -3,7 +3,7 @@
 
 use crate::basis::{self, positive_blocks, PositiveBlocks};
 use crate::contract::{BasisKind, BasisMetadata};
-use crate::distance::{Distances, Metric, UnitDiameterGeometry};
+use crate::distance::{symmetric_distances, Distances, Metric, UnitDiameterGeometry};
 use crate::rng::{rng_for_stream, sample_without_replacement, RngStream};
 use crate::threads::{collect_mapped, use_parallel};
 use crate::{checked_len, linalg, CoreError};
@@ -153,14 +153,9 @@ pub(crate) fn landmark_basis_prepared(
 
     let extend_one = |idx: usize| {
         let subset = &subsets[idx];
-        let mut dense = crate::zeroed(&[m, m], "landmark distances")?;
-        for j in 0..m - 1 {
-            for i in j + 1..m {
-                let distance = geom.dist_norm(subset[i], subset[j]);
-                dense[i * m + j] = distance;
-                dense[j * m + i] = distance;
-            }
-        }
+        let dense = symmetric_distances(m, "landmark distances", false, |i, j| {
+            geom.dist_norm(subset[i], subset[j])
+        })?;
         // Local Nystrom operator H_r uses m_op = m (= ell).
         let mut requested = q;
         let (local, retained) = loop {
