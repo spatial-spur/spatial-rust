@@ -388,44 +388,29 @@ impl ProbabilityWorkspace {
                 }
             }
 
-            // Certify EVERY covariance in `omegas` at `cv1`, tracking worst failing member.
-            let mut worst_fail: Option<(usize, ProbabilityEval)> = None;
-            let mut worst_ok_idx = active;
-            let mut worst_ok_score = ev1.probability + ev1.error_estimate;
-            for (i, law) in family.laws.iter().enumerate() {
-                let ev = if i == active {
-                    ev1
+            // All upper-bound failures score above every passing member.
+            let (mut worst_idx, mut worst) = (active, ev1);
+            for (i, law) in family.laws.iter().enumerate().filter(|(i, _)| *i != active) {
+                let raw = self.evaluate_with_tail(law, cv1, TailKind::Strict, 1.0)?;
+                let ev = if is_valid_upper(raw) {
+                    raw
                 } else {
-                    let raw = self.evaluate_with_tail(law, cv1, TailKind::Strict, 1.0)?;
-                    if is_valid_upper(raw) {
-                        raw
-                    } else {
-                        self.eval_refined(law, cv1, level)?
-                    }
+                    self.eval_refined(law, cv1, level)?
                 };
-                let score = ev.probability + ev.error_estimate;
-                if is_valid_upper(ev) {
-                    if score > worst_ok_score {
-                        worst_ok_score = score;
-                        worst_ok_idx = i;
-                    }
-                } else if worst_fail
-                    .as_ref()
-                    .is_none_or(|(_, prev)| score > prev.probability + prev.error_estimate)
-                {
-                    worst_fail = Some((i, ev));
+                if ev.probability + ev.error_estimate > worst.probability + worst.error_estimate {
+                    (worst_idx, worst) = (i, ev);
                 }
             }
 
-            let Some((worst_i, worst_ev)) = worst_fail else {
+            if is_valid_upper(worst) {
                 return Ok(CriticalSolution {
                     cv: cv1 * root_q,
                     bracket: [cv0 * root_q, cv1 * root_q],
-                    max_index: worst_ok_idx,
+                    max_index: worst_idx,
                 });
-            };
-            active = worst_i;
-            if is_valid_lower(worst_ev) {
+            }
+            active = worst_idx;
+            if is_valid_lower(worst) {
                 cv0 = cv1;
             } else {
                 cv1 += tol.max(1e-12);
