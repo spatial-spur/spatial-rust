@@ -313,17 +313,14 @@ print.spatial_spur_halflife_point <- function(x, ...) {
     }
     tt <- stats::terms(f, data = data)
     mf <- stats::model.frame(tt, data = data, na.action = stats::na.omit, drop.unused.levels = TRUE)
-    columns <- character()
-    cols <- list()
+    y <- NULL
     if (attr(tt, "response") == 1L) {
       resp <- stats::model.response(mf)
+      lhs_name <- paste(deparse(f[[2L]]), collapse = "")
       if (!is.numeric(resp) || !is.null(dim(resp))) {
-        lhs_name <- paste(deparse(f[[2L]]), collapse = "")
         stop("Response '", lhs_name, "' must be numeric", call. = FALSE)
       }
-      lhs_name <- paste(deparse(f[[2L]]), collapse = "")
-      columns <- c(columns, lhs_name)
-      cols[[lhs_name]] <- as.double(resp)
+      y <- matrix(as.double(resp), ncol = 1L, dimnames = list(NULL, lhs_name))
     }
     rhs_terms <- stats::delete.response(tt)
     if (length(attr(rhs_terms, "term.labels")) > 0L) {
@@ -331,20 +328,21 @@ print.spatial_spur_halflife_point <- function(x, ...) {
       assign_vec <- attr(mm, "assign")
       keep <- if (is.null(assign_vec)) colnames(mm) != "(Intercept)" else assign_vec != 0L
       mm <- mm[, keep, drop = FALSE]
-      for (j in seq_len(ncol(mm))) {
-        lbl <- colnames(mm)[j]
-        columns <- c(columns, lbl)
-        cols[[lbl]] <- as.double(mm[, j])
+      if (ncol(mm) > 0L && is.null(colnames(mm))) stop("Transform design columns must have names", call. = FALSE)
+      if (ncol(mm) > 0L && (!is.double(mm) || is.object(mm))) {
+        numeric_mm <- matrix(NA_real_, nrow(mm), ncol(mm), dimnames = dimnames(mm))
+        for (j in seq_len(ncol(mm))) numeric_mm[, j] <- as.double(mm[, j])
+        mm <- numeric_mm
       }
+      y <- cbind(y, mm)
     }
-    if (length(columns) == 0L) {
+    if (is.null(y) || ncol(y) == 0L) {
       stop("Supply at least one response variable to transform", call. = FALSE)
     }
-    if (anyDuplicated(columns)) {
+    if (anyDuplicated(colnames(y))) {
       stop("Supply distinct response columns", call. = FALSE)
     }
-    y <- do.call(cbind, cols)
-    dimnames(y) <- list(rownames(mf), columns)
+    rownames(y) <- rownames(mf)
     return(y)
   }
   columns <- formula
