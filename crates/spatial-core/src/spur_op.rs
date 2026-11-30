@@ -7,6 +7,7 @@ use crate::contract::{
 };
 use crate::covariance::{self, Kernel};
 use crate::distance::{Metric, UnitDiameterGeometry};
+use crate::linalg::{center_columns, column_means};
 use crate::mesh::DecayMesh;
 use crate::rng::{
     draw_standard_normal_matrix, validate_and_normalize_draws, RngStream, MIN_TUNING_DRAWS,
@@ -281,19 +282,6 @@ pub struct SpurPipelineOutput {
     pub whitening_rank: usize,
 }
 
-fn column_means(values: &[f64], n: usize, width: usize) -> Vec<f64> {
-    let mut means = vec![0.0; width];
-    for row in values.chunks_exact(width) {
-        for (mean, value) in means.iter_mut().zip(row) {
-            *mean += value;
-        }
-    }
-    for mean in &mut means {
-        *mean /= n as f64;
-    }
-    means
-}
-
 fn double_demean(mat: &mut [f64], n: usize) {
     let col_means = column_means(mat, n, n);
     for row in mat.chunks_exact_mut(n) {
@@ -316,15 +304,6 @@ fn symmetrize(mat: &mut [f64], n: usize) {
             let avg = 0.5 * (mat[i * n + j] + mat[j * n + i]);
             mat[i * n + j] = avg;
             mat[j * n + i] = avg;
-        }
-    }
-}
-
-fn center_columns(out: &mut [f64], n: usize, q: usize) {
-    let col_means = column_means(out, n, q);
-    for row in out.chunks_exact_mut(q) {
-        for (value, mean) in row.iter_mut().zip(&col_means) {
-            *value -= mean;
         }
     }
 }

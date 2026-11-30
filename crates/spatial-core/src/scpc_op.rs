@@ -648,20 +648,7 @@ fn compute_uncond_stats(
     let width = q + 1;
     let mut projected = vec![0.0; checked_len(&[width, k_use])?];
     let (mut wj, scales) = normalized_columns(wj, k_use);
-    let mut means = vec![0.0; k_use];
-    for row in wj.chunks_exact(k_use) {
-        for (mean, &value) in means.iter_mut().zip(row) {
-            *mean += value;
-        }
-    }
-    for mean in &mut means {
-        *mean /= n as f64;
-    }
-    for row in wj.chunks_exact_mut(k_use) {
-        for (value, mean) in row.iter_mut().zip(&means) {
-            *value -= mean;
-        }
-    }
+    linalg::center_columns(&mut wj, n, k_use);
     linalg::multiply(wfin, &wj, &mut projected, width, n, k_use, true);
     let q_root = (q as f64).sqrt();
     let se_denom = q_root * (n as f64).sqrt();

@@ -1,5 +1,27 @@
 use crate::CoreError;
 
+pub(crate) fn column_means(values: &[f64], n: usize, width: usize) -> Vec<f64> {
+    let mut means = vec![0.0; width];
+    for row in values.chunks_exact(width) {
+        for (mean, value) in means.iter_mut().zip(row) {
+            *mean += value;
+        }
+    }
+    for mean in &mut means {
+        *mean /= n as f64;
+    }
+    means
+}
+
+pub(crate) fn center_columns(out: &mut [f64], n: usize, width: usize) {
+    let col_means = column_means(out, n, width);
+    for row in out.chunks_exact_mut(width) {
+        for (value, mean) in row.iter_mut().zip(&col_means) {
+            *value -= mean;
+        }
+    }
+}
+
 #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
 #[link(name = "Accelerate", kind = "framework")]
 extern "C" {
