@@ -7,21 +7,9 @@
 static SEXP sp_r_active_cont = NULL;
 static int sp_r_did_unwind = 0;
 
-typedef struct {
-    SEXP (*fn)(void *);
-    void *arg;
-    jmp_buf env;
-} sp_r_unwind_ctx;
-
-static SEXP sp_r_invoke(void *data) {
-    sp_r_unwind_ctx *ctx = (sp_r_unwind_ctx *) data;
-    return ctx->fn(ctx->arg);
-}
-
 static void sp_r_cleanup(void *data, Rboolean jump) {
     if (jump) {
-        sp_r_unwind_ctx *ctx = (sp_r_unwind_ctx *) data;
-        longjmp(ctx->env, 1);
+        longjmp(*(jmp_buf *) data, 1);
     }
 }
 
@@ -30,11 +18,9 @@ static SEXP sp_r_protected_call(SEXP (*fn)(void *), void *arg, int *jumped) {
         *jumped = 1;
         return R_NilValue;
     }
-    sp_r_unwind_ctx ctx;
-    ctx.fn = fn;
-    ctx.arg = arg;
-    if (setjmp(ctx.env) == 0) {
-        SEXP res = R_UnwindProtect(sp_r_invoke, &ctx, sp_r_cleanup, &ctx, sp_r_active_cont);
+    jmp_buf env;
+    if (setjmp(env) == 0) {
+        SEXP res = R_UnwindProtect(fn, arg, sp_r_cleanup, &env, sp_r_active_cont);
         *jumped = 0;
         return res;
     }
@@ -65,17 +51,17 @@ SEXP sp_r_alloc_matrix(SEXPTYPE tp, int nrow, int ncol, int *jumped) {
     return sp_r_protected_call(sp_thunk_alloc_matrix, &a, jumped);
 }
 
-static SEXP sp_thunk_scalar_real(void *p) { return Rf_ScalarReal(*(double *) p); }
-SEXP sp_r_scalar_real(double v, int *jumped) { return sp_r_protected_call(sp_thunk_scalar_real, &v, jumped); }
+#define SP_DEF_SEXP_CALL(name, arg_type, r_fn) \
+    static SEXP sp_thunk_##name(void *p) { return r_fn(*(arg_type *) p); } \
+    SEXP name(arg_type arg, int *jumped) { \
+        return sp_r_protected_call(sp_thunk_##name, &arg, jumped); \
+    }
 
-static SEXP sp_thunk_scalar_int(void *p) { return Rf_ScalarInteger(*(int *) p); }
-SEXP sp_r_scalar_int(int v, int *jumped) { return sp_r_protected_call(sp_thunk_scalar_int, &v, jumped); }
-
-static SEXP sp_thunk_scalar_lgl(void *p) { return Rf_ScalarLogical(*(int *) p); }
-SEXP sp_r_scalar_lgl(int v, int *jumped) { return sp_r_protected_call(sp_thunk_scalar_lgl, &v, jumped); }
-
-static SEXP sp_thunk_scalar_str(void *p) { return Rf_ScalarString(*(SEXP *) p); }
-SEXP sp_r_scalar_str(SEXP ch, int *jumped) { return sp_r_protected_call(sp_thunk_scalar_str, &ch, jumped); }
+SP_DEF_SEXP_CALL(sp_r_scalar_real, double, Rf_ScalarReal)
+SP_DEF_SEXP_CALL(sp_r_scalar_int, int, Rf_ScalarInteger)
+SP_DEF_SEXP_CALL(sp_r_scalar_lgl, int, Rf_ScalarLogical)
+SP_DEF_SEXP_CALL(sp_r_scalar_str, SEXP, Rf_ScalarString)
+SP_DEF_SEXP_CALL(sp_r_protect, SEXP, Rf_protect)
 
 typedef struct { const char *s; int len; } sp_mk_char_args;
 static SEXP sp_thunk_mk_char(void *p) {
@@ -96,9 +82,6 @@ SEXP sp_r_set_attrib(SEXP vec, SEXP name, SEXP val, int *jumped) {
     sp_set_attrib_args a = { vec, name, val };
     return sp_r_protected_call(sp_thunk_set_attrib, &a, jumped);
 }
-
-static SEXP sp_thunk_protect(void *p) { return Rf_protect(*(SEXP *) p); }
-SEXP sp_r_protect(SEXP x, int *jumped) { return sp_r_protected_call(sp_thunk_protect, &x, jumped); }
 
 typedef struct { SEXP fun; SEXP arg1; } sp_lang2_args;
 static SEXP sp_thunk_lang2(void *p) {
