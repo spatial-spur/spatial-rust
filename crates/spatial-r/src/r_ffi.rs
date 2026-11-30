@@ -409,12 +409,7 @@ unsafe fn make_numeric_matrix<T: Copy>(
     if expected > 0 {
         let ptr = guard_call(|j| write(mat, j))?;
         let dst = slice::from_raw_parts_mut(ptr, expected);
-        for col in 0..ncols {
-            let dst_col = &mut dst[col * nrows..(col + 1) * nrows];
-            for row in 0..nrows {
-                dst_col[row] = row_major[row * ncols + col];
-            }
-        }
+        transpose::transpose(row_major, dst, ncols, nrows);
     }
     Ok(mat)
 }

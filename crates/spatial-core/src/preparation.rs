@@ -515,16 +515,6 @@ pub fn regression_scores(
     Ok((scores, bread))
 }
 
-fn transpose(a: &[f64], rows: usize, cols: usize) -> Vec<f64> {
-    let mut result = vec![0.0; a.len()];
-    for i in 0..rows {
-        for j in 0..cols {
-            result[j * rows + i] = a[i * cols + j];
-        }
-    }
-    result
-}
-
 fn directions(
     xj: &[f64],
     k: usize,
@@ -582,7 +572,8 @@ fn prepare_scpc_inputs_with_rank_warning(
     crate::threads::check_native_process()?;
     req.validate()?;
     let k = req.coefficients.len();
-    let mut bread_t = transpose(req.bread, k, req.n_scores);
+    let mut bread_t = vec![0.0; req.bread.len()];
+    transpose::transpose(req.bread, &mut bread_t, req.n_scores, k);
     let grouped;
     let scores = if let Some(ids) = req.cluster_ids {
         let mut sums = vec![0.0; checked_len(&[req.n_sites, req.n_scores])?];

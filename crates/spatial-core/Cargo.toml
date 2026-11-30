@@ -19,6 +19,7 @@ rand = { version = "0.8.8", default-features = false, features = ["std"] }
 rand_chacha = { version = "0.3.1", default-features = false }
 rand_distr = { version = "0.4.3", default-features = false, features = ["std"] }
 rayon = "1.10"
+transpose = "0.2.3"
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 faer = { version = "0.24", default-features = false, features = ["std"] }

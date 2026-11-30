@@ -12,6 +12,7 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 spatial-core = { path = "../spatial-core" }
+transpose = "0.2.3"
 
 [lints]
 workspace = true

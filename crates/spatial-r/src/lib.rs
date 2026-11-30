@@ -72,11 +72,8 @@ pub fn col_major_to_row_major(
         ));
     }
     let mut row_major = vec![0.0; expected];
-    for col in 0..ncols {
-        let src_col = &data[col * nrows..(col + 1) * nrows];
-        for row in 0..nrows {
-            row_major[row * ncols + col] = src_col[row];
-        }
+    if expected > 0 {
+        transpose::transpose(data, &mut row_major, nrows, ncols);
     }
     Ok(row_major)
 }
