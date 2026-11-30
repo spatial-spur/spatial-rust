@@ -580,25 +580,6 @@ struct PreparedDrawsHL {
     provenance: DrawProvenance,
 }
 
-fn halflife_draw_provenance(seed: Option<u32>, b: usize) -> DrawProvenance {
-    DrawProvenance {
-        source_is_seeded: seed.is_some(),
-        seed,
-        b_inference: b,
-        b_tuning: None,
-    }
-}
-
-fn prepare_hl_draws(raw: Vec<f64>, sq: Vec<f64>, provenance: DrawProvenance) -> PreparedDrawsHL {
-    let emat_inv = sq.iter().map(|v| v.recip()).collect();
-    PreparedDrawsHL {
-        emat: raw,
-        emat_sq: sq,
-        emat_inv,
-        provenance,
-    }
-}
-
 fn validate_halflife_level(level: f64) -> Result<(), CoreError> {
     if !level.is_finite() || level <= 0.0 || level >= 1.0 {
         return Err(CoreError::invalid_input(
@@ -717,26 +698,39 @@ pub struct PreparedHalfLife<'a> {
 
 enum ValidatedDrawsHL {
     Seeded { seed: u32, b: usize },
-    Prepared(PreparedDrawsHL),
+    Supplied { emat: Vec<f64>, emat_sq: Vec<f64> },
 }
 
 impl ValidatedDrawsHL {
     fn provenance(&self) -> DrawProvenance {
-        match self {
-            Self::Seeded { seed, b } => halflife_draw_provenance(Some(*seed), *b),
-            Self::Prepared(p) => p.provenance,
+        let (seed, b_inference) = match self {
+            Self::Seeded { seed, b } => (Some(*seed), *b),
+            Self::Supplied { emat_sq, .. } => (None, emat_sq.len()),
+        };
+        DrawProvenance {
+            source_is_seeded: seed.is_some(),
+            seed,
+            b_inference,
+            b_tuning: None,
         }
     }
 
     fn into_prepared(self, q: usize) -> Result<PreparedDrawsHL, CoreError> {
-        match self {
+        let provenance = self.provenance();
+        let (emat, emat_sq) = match self {
             Self::Seeded { seed, b } => {
-                let raw = draw_standard_normal_matrix(q, b, seed, RngStream::SpurHalfLife)?;
-                let sq = squared_column_norms(&raw, b);
-                Ok(prepare_hl_draws(raw, sq, self.provenance()))
+                let emat = draw_standard_normal_matrix(q, b, seed, RngStream::SpurHalfLife)?;
+                let emat_sq = squared_column_norms(&emat, b);
+                (emat, emat_sq)
             }
-            Self::Prepared(p) => Ok(p),
-        }
+            Self::Supplied { emat, emat_sq } => (emat, emat_sq),
+        };
+        Ok(PreparedDrawsHL {
+            emat_inv: emat_sq.iter().map(|v| v.recip()).collect(),
+            emat,
+            emat_sq,
+            provenance,
+        })
     }
 }
 
@@ -786,13 +780,9 @@ fn validate_halflife_eligibility<'a>(
             ValidatedDrawsHL::Seeded { seed, b }
         }
         HalfLifeDraws::Supplied { emat, b } => {
-            let (norm_e, sq) =
+            let (emat, emat_sq) =
                 validate_and_normalize_draws(emat, q, b, 1, "half-life simulation draws")?;
-            ValidatedDrawsHL::Prepared(prepare_hl_draws(
-                norm_e,
-                sq,
-                halflife_draw_provenance(None, b),
-            ))
+            ValidatedDrawsHL::Supplied { emat, emat_sq }
         }
     };
 
