@@ -550,27 +550,28 @@ pub(super) fn half_life_covariances_from_h(
     mr: &[f64],
     q: usize,
     half_lives_norm: &[f64],
-) -> Result<Vec<Vec<f64>>, CoreError> {
-    let d_min_norm = geom.d_min_norm;
-    let mut finite_kernels = Vec::new();
-    for &h in half_lives_norm {
-        if let Some(k) = kernel_for_half_life_norm(h, d_min_norm) {
-            finite_kernels.push(k);
-        }
-    }
-    let mut projected = geom.projected_kernels(&finite_kernels, mr, q)?.into_iter();
-    half_lives_norm
+) -> Result<Vec<f64>, CoreError> {
+    let kernels: Vec<_> = half_lives_norm
         .iter()
-        .map(|&h| {
+        .filter_map(|&h| kernel_for_half_life_norm(h, geom.d_min_norm))
+        .collect();
+    let projected = geom.projected_kernels(&kernels, mr, q)?;
+    if kernels.len() == half_lives_norm.len() {
+        return Ok(projected);
+    }
+    let exact = geom.independence_limit(mr, q)?;
+    let mut covariances = projected.chunks_exact(q * q);
+    Ok(half_lives_norm
+        .iter()
+        .flat_map(|&h| {
             if h == 0.0 {
-                geom.independence_limit(mr, q)
+                &exact
             } else {
-                Ok(projected
-                    .next()
-                    .expect("finite/brownian half-life covariance"))
+                covariances.next().expect("projected half-life covariance")
             }
         })
-        .collect()
+        .copied()
+        .collect())
 }
 
 struct PreparedDrawsHL {
@@ -800,8 +801,11 @@ fn validate_halflife_eligibility<'a>(
     })
 }
 
-fn factor_omegas(oms: &[Vec<f64>], q: usize) -> Result<Vec<SpectralFactor>, CoreError> {
-    collect_mapped(oms, use_parallel(), |om| factor_omega_spectral(om, q))
+fn factor_omegas(oms: &[f64], q: usize) -> Result<Vec<SpectralFactor>, CoreError> {
+    let width = q * q;
+    collect_mapped(0..oms.len() / width, use_parallel(), |i| {
+        factor_omega_spectral(&oms[i * width..(i + 1) * width], q)
+    })
 }
 
 impl<'a> PreparedHalfLife<'a> {
@@ -848,9 +852,7 @@ impl<'a> PreparedHalfLife<'a> {
         // Check uninformative within profile over endpoints + mixture nodes.
         let om_zero = geom.independence_limit(&mr, q)?;
         let om_zero_f = factor_omega_spectral(&om_zero, q)?;
-        let om_inf = geom
-            .projected_kernels(&[Kernel::Brownian], &mr, q)?
-            .remove(0);
+        let om_inf = geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
         let om_inf_f = factor_omega_spectral(&om_inf, q)?;
 
         let om_ha = half_life_covariances_from_h(&geom, &mr, q, &half_lives)?;
@@ -1166,7 +1168,7 @@ impl<'a> PreparedHalfLife<'a> {
         let covariances: BTreeMap<_, _> = to_project
             .into_iter()
             .map(canonical_h_bits)
-            .zip(projected)
+            .zip(projected.chunks_exact(q * q))
             .collect();
         let make_scratch = || {
             HalfLifeScratch::new(
@@ -1181,7 +1183,7 @@ impl<'a> PreparedHalfLife<'a> {
             if let Some(factor) = self.pending_factors.get(&key) {
                 self.eval_null_factor(scratch, factor)
             } else {
-                let factor = factor_omega_spectral(&covariances[&key], q)?;
+                let factor = factor_omega_spectral(covariances[&key], q)?;
                 self.eval_null_factor(scratch, &factor)
             }
         };

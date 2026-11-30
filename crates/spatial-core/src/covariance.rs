@@ -128,22 +128,27 @@ pub(crate) fn project_mesh(
         .copied()
         .map(Kernel::Exponential)
         .collect::<Vec<_>>();
-    let mut grid = project_kernels(locations.ids.len(), bases, width, &kernels, fill_tile)?;
-    for (&basis, values) in bases.iter().zip(&mut grid) {
-        values.extend(independence_limit(locations, basis, width)?);
-    }
-    Ok(grid)
+    let grid = project_kernels(locations.ids.len(), bases, width, &kernels, fill_tile)?;
+    let stride = grid.len() / bases.len();
+    bases
+        .iter()
+        .zip(grid.chunks_exact(stride))
+        .map(|(&basis, values)| {
+            let exact = independence_limit(locations, basis, width)?;
+            Ok(values.iter().copied().chain(exact).collect())
+        })
+        .collect()
 }
 
-/// Tile pairwise distances strictly ONCE per tile across all kernels and bases, preserving
-/// deterministic tile-ordered summation independent of worker thread count.
+/// Project a flat basis-major, kernel-major, row-major grid, evaluating each distance tile
+/// once. Fixed tile reduction order is independent of worker count.
 pub(crate) fn project_kernels(
     n: usize,
     bases: &[&[f64]],
     width: usize,
     kernels: &[Kernel],
     fill_tile: impl Fn(usize, usize, usize, usize, &mut [f64]) + Sync,
-) -> Result<Vec<Vec<f64>>, CoreError> {
+) -> Result<Vec<f64>, CoreError> {
     if n == 0 || bases.is_empty() || kernels.is_empty() {
         return Err(CoreError::invalid_input(
             "expected positive covariance-grid dimensions",
@@ -196,10 +201,7 @@ pub(crate) fn project_kernels(
         }
     }
 
-    Ok(result
-        .chunks_exact(basis_stride)
-        .map(<[f64]>::to_vec)
-        .collect())
+    Ok(result)
 }
 
 fn accumulate_tiles(
@@ -304,10 +306,11 @@ mod tests {
             };
             let grouped = project(&bases, &kernels, 4);
             assert_eq!(grouped, project(&bases, &kernels, 1));
-            for (&basis, result) in bases.iter().zip(grouped) {
+            let stride = kernels.len() * width * width;
+            for (&basis, result) in bases.iter().zip(grouped.chunks_exact(stride)) {
                 for (kernel, matrix) in kernels.into_iter().zip(result.chunks_exact(width * width))
                 {
-                    assert_eq!(matrix, project(&[basis], &[kernel], 1)[0]);
+                    assert_eq!(matrix, project(&[basis], &[kernel], 1));
                 }
             }
         }

@@ -67,16 +67,13 @@ impl<'a> UnitDiameterGeometry<'a> {
         kernels: &[Kernel],
         mr: &[f64],
         q: usize,
-    ) -> Result<Vec<Vec<f64>>, CoreError> {
+    ) -> Result<Vec<f64>, CoreError> {
         if kernels.is_empty() {
             return Ok(Vec::new());
         }
-        let grid =
-            covariance::project_kernels(self.n(), &[mr], q, kernels, |i, j, ni, nj, tile| {
-                self.fill_tile_norm(i, j, ni, nj, tile);
-            })?
-            .remove(0);
-        Ok(grid.chunks_exact(q * q).map(<[f64]>::to_vec).collect())
+        covariance::project_kernels(self.n(), &[mr], q, kernels, |i, j, ni, nj, tile| {
+            self.fill_tile_norm(i, j, ni, nj, tile);
+        })
     }
 
     fn independence_limit(&self, mr: &[f64], q: usize) -> Result<Vec<f64>, CoreError> {
@@ -92,7 +89,7 @@ impl<'a> UnitDiameterGeometry<'a> {
         if scale == f64::INFINITY {
             return self.independence_limit(mr, q);
         }
-        Ok(self.projected_omega_grid(&[scale], mr, q)?.remove(0))
+        self.projected_omega_grid(&[scale], mr, q)
     }
 
     fn projected_omega_grid(
@@ -100,7 +97,7 @@ impl<'a> UnitDiameterGeometry<'a> {
         scales: &[f64],
         mr: &[f64],
         q: usize,
-    ) -> Result<Vec<Vec<f64>>, CoreError> {
+    ) -> Result<Vec<f64>, CoreError> {
         let kernels = scales
             .iter()
             .map(|&scale| {
@@ -1121,20 +1118,19 @@ fn run_spur_i0_from_basis(
         add_tuning_advisories(&mut advisories, tune_power, tune_status);
 
         // Build nuisance covariances across finite mesh + K(infinity).
-        let mut om_grid = if mesh.rates_norm.is_empty() {
-            Vec::new()
-        } else {
-            geom.projected_omega_grid(&mesh.rates_norm, &basis.mr, q)?
-        };
-        om_grid.push(geom.independence_limit(&basis.mr, q)?);
-
-        let eval_grid_point = |omega: &Vec<f64>| -> Result<_, CoreError> {
+        let om_grid = geom.projected_omega_grid(&mesh.rates_norm, &basis.mr, q)?;
+        let exact = geom.independence_limit(&basis.mr, q)?;
+        let matrices: Vec<_> = om_grid
+            .chunks_exact(q * q)
+            .chain([exact.as_slice()])
+            .collect();
+        let eval_grid_point = |&omega: &&[f64]| -> Result<_, CoreError> {
             let null_f = factor_omega_spectral(omega, q)?;
             let mut lr_ho = eval_sim_lr_ratio(&null_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
             Ok(summarize_sim_lr(&lr, &mut lr_ho))
         };
         let grid_results: Vec<_> =
-            collect_mapped::<_, _, _, Result<_, _>>(&om_grid, use_parallel(), eval_grid_point)?;
+            collect_mapped::<_, _, _, Result<_, _>>(&matrices, use_parallel(), eval_grid_point)?;
 
         let mut cvalue_mat = Vec::with_capacity(m_pts * 3);
         let mut mesh_exceedances = Vec::with_capacity(m_pts * n_y);
@@ -1364,9 +1360,7 @@ fn prepare_lbm_basis(
     let q = meta.q_effective;
     let mut mr = basis_r.clone();
     center_columns(&mut mr, geom.n(), q);
-    let om_bm = geom
-        .projected_kernels(&[Kernel::Brownian], &mr, q)?
-        .remove(0);
+    let om_bm = geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
     Ok(SpurBasis {
         basis_r,
         meta,

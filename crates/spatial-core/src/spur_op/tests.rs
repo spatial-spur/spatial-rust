@@ -926,11 +926,14 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         let ref_om = geom_200.projected_omega_from_mr(c, &mr_200, 8).unwrap();
         for k in 0..64 {
             assert!(
-                (grid_serial[idx][k] - ref_om[k]).abs() < 1e-12,
+                (grid_serial[idx * 64 + k] - ref_om[k]).abs() < 1e-12,
                 "n=200 serial diff at c={c}: {}",
-                (grid_serial[idx][k] - ref_om[k]).abs()
+                (grid_serial[idx * 64 + k] - ref_om[k]).abs()
             );
-            assert_eq!(grid_serial[idx][k].to_bits(), grid_par[idx][k].to_bits());
+            assert_eq!(
+                grid_serial[idx * 64 + k].to_bits(),
+                grid_par[idx * 64 + k].to_bits()
+            );
         }
     }
     let _ = lbm_200.basis_r;
@@ -961,8 +964,11 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
     for (idx, &c) in c_vals.iter().enumerate() {
         let ref_om = geom_big.projected_omega_from_mr(c, &mr_big, 6).unwrap();
         for k in 0..36 {
-            assert!((big_serial[idx][k] - ref_om[k]).abs() < 1e-12);
-            assert_eq!(big_serial[idx][k].to_bits(), big_par[idx][k].to_bits());
+            assert!((big_serial[idx * 36 + k] - ref_om[k]).abs() < 1e-12);
+            assert_eq!(
+                big_serial[idx * 36 + k].to_bits(),
+                big_par[idx * 36 + k].to_bits()
+            );
         }
     }
 
@@ -1008,13 +1014,13 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         let (_, compact_h) = half_life_search_grid_060(g.d_min_norm).unwrap();
         let ho_f: Vec<_> = half_life_covariances_from_h(&g, &mr, q_hl, &compact_h)
             .unwrap()
-            .iter()
+            .chunks_exact(q_hl * q_hl)
             .map(|omega| factor_omega_spectral(omega, q_hl).unwrap())
             .collect();
         let (half_lives, masses, _) = half_life_mixture_checked(g.d_min_norm, g.diameter).unwrap();
         let ha_f: Vec<_> = half_life_covariances_from_h(&g, &mr, q_hl, &half_lives)
             .unwrap()
-            .iter()
+            .chunks_exact(q_hl * q_hl)
             .map(|omega| factor_omega_spectral(omega, q_hl).unwrap())
             .collect();
         let q_f = q_hl as f64;
@@ -1299,7 +1305,7 @@ fn half_life_mixture_resolves_the_close_pair_contrast() {
         half_life_mixture_checked(geom.d_min_norm, geom.diameter).unwrap();
     let mixture: f64 = half_life_covariances_from_h(&geom, &basis, 4, &half_lives)
         .unwrap()
-        .iter()
+        .chunks_exact(16)
         .zip(weights)
         .map(|(omega, weight)| {
             let factor = factor_omega_spectral(omega, 4).unwrap();
