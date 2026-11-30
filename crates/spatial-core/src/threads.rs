@@ -168,6 +168,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha20Rng;
 
     #[test]
     fn single_thread_budget_runs_serially_on_caller_thread() {
@@ -188,6 +190,40 @@ mod tests {
             run_with_threads(Some(1), || (is_serial(), std::thread::current().id())).unwrap();
         assert!(after_serial);
         assert_eq!(after_tid, caller);
+    }
+
+    #[test]
+    fn nested_budgets_survive_concurrent_pool_replacement() {
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                scope.spawn(move || {
+                    let mut rng = ChaCha20Rng::seed_from_u64(9277 + worker);
+                    for _ in 0..40 {
+                        let outer = rng.gen_range(1..=4);
+                        let inner = rng.gen_range(1..=4);
+                        run_with_threads(Some(outer), || {
+                            let caller = std::thread::current().id();
+                            assert_eq!(is_serial(), outer == 1);
+                            run_with_threads(Some(inner), || {
+                                assert_eq!(is_serial(), inner == 1);
+                                if inner == 1 {
+                                    assert_eq!(std::thread::current().id(), caller);
+                                } else {
+                                    assert_eq!(rayon::current_num_threads(), inner);
+                                }
+                            })
+                            .unwrap();
+                            assert_eq!(is_serial(), outer == 1);
+                            if outer > 1 {
+                                assert_eq!(rayon::current_num_threads(), outer);
+                            }
+                        })
+                        .unwrap();
+                        assert!(!is_serial());
+                    }
+                });
+            }
+        });
     }
 
     #[cfg(unix)]
