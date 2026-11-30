@@ -75,71 +75,58 @@ fn opt_usize_slice_to_i32(
 struct RListBuilder {
     guard: ProtectGuard,
     items: Vec<(&'static str, SEXP)>,
-    err: Option<String>,
 }
 
 impl RListBuilder {
-    unsafe fn new() -> Self {
+    fn new() -> Self {
         Self {
             guard: ProtectGuard::new(),
             items: Vec::new(),
-            err: None,
         }
     }
-    unsafe fn push_with(
+    unsafe fn push(&mut self, key: &'static str, sexp: SEXP) -> Result<SEXP, String> {
+        let protected = self.guard.protect(sexp)?;
+        self.items.push((key, protected));
+        Ok(protected)
+    }
+    unsafe fn optional(
         &mut self,
         key: &'static str,
-        make: impl FnOnce() -> Result<SEXP, String>,
-    ) -> SEXP {
-        if self.err.is_some() || has_unwound() {
-            return r_nil();
+        value: Option<Result<SEXP, String>>,
+    ) -> Result<SEXP, String> {
+        if let Some(value) = value {
+            return self.push(key, value?);
         }
-        match make().and_then(|sexp| self.guard.protect(sexp)) {
-            Ok(p) => {
-                self.items.push((key, p));
-                p
-            }
-            Err(e) => {
-                self.err = Some(e);
-                r_nil()
-            }
-        }
+        let nil = r_nil();
+        self.items.push((key, nil));
+        Ok(nil)
     }
-    unsafe fn push(&mut self, key: &'static str, sexp: SEXP) -> SEXP {
-        self.push_with(key, || Ok(sexp))
+    unsafe fn real(&mut self, key: &'static str, v: f64) -> Result<SEXP, String> {
+        self.push(key, make_scalar_real(v)?)
     }
-    unsafe fn real(&mut self, key: &'static str, v: f64) -> SEXP {
-        self.push_with(key, || make_scalar_real(v))
+    unsafe fn bool(&mut self, key: &'static str, v: bool) -> Result<SEXP, String> {
+        self.push(key, make_scalar_bool(v)?)
     }
-    unsafe fn bool(&mut self, key: &'static str, v: bool) {
-        self.push_with(key, || make_scalar_bool(v));
+    unsafe fn int(&mut self, key: &'static str, v: i32) -> Result<SEXP, String> {
+        self.push(key, make_scalar_int(v)?)
     }
-    unsafe fn int(&mut self, key: &'static str, v: i32) {
-        self.push_with(key, || make_scalar_int(v));
+    unsafe fn usize(&mut self, key: &'static str, v: usize) -> Result<SEXP, String> {
+        self.int(key, usize_to_i32(v, key)?)
     }
-    unsafe fn usize(&mut self, key: &'static str, v: usize) -> Result<(), String> {
-        self.int(key, usize_to_i32(v, key)?);
-        self.check_err()
+    unsafe fn str(&mut self, key: &'static str, v: &str) -> Result<SEXP, String> {
+        self.push(key, make_scalar_str(v)?)
     }
-    unsafe fn str(&mut self, key: &'static str, v: &str) -> Result<(), String> {
-        self.push(key, make_scalar_str(v)?);
-        self.check_err()
+    unsafe fn real_vec(&mut self, key: &'static str, v: &[f64]) -> Result<SEXP, String> {
+        self.push(key, make_real_vec(v)?)
     }
-    unsafe fn real_vec(&mut self, key: &'static str, v: &[f64]) -> Result<(), String> {
-        self.push(key, make_real_vec(v)?);
-        self.check_err()
+    unsafe fn bool_vec(&mut self, key: &'static str, v: &[bool]) -> Result<SEXP, String> {
+        self.push(key, make_bool_vec(v)?)
     }
-    unsafe fn bool_vec(&mut self, key: &'static str, v: &[bool]) -> Result<(), String> {
-        self.push(key, make_bool_vec(v)?);
-        self.check_err()
+    unsafe fn int_vec(&mut self, key: &'static str, v: &[i32]) -> Result<SEXP, String> {
+        self.push(key, make_int_vec(v)?)
     }
-    unsafe fn int_vec(&mut self, key: &'static str, v: &[i32]) -> Result<(), String> {
-        self.push(key, make_int_vec(v)?);
-        self.check_err()
-    }
-    unsafe fn str_vec(&mut self, key: &'static str, v: &[&str]) -> Result<(), String> {
-        self.push(key, make_str_vec(v)?);
-        self.check_err()
+    unsafe fn str_vec(&mut self, key: &'static str, v: &[&str]) -> Result<SEXP, String> {
+        self.push(key, make_str_vec(v)?)
     }
     unsafe fn real_mat(
         &mut self,
@@ -147,44 +134,19 @@ impl RListBuilder {
         v: &[f64],
         r: usize,
         c: usize,
-    ) -> Result<(), String> {
-        self.push(key, make_real_matrix_col_major_from_row_major(v, r, c)?);
-        self.check_err()
+    ) -> Result<SEXP, String> {
+        self.push(key, make_real_matrix_col_major_from_row_major(v, r, c)?)
     }
-    unsafe fn opt_usize(&mut self, key: &'static str, v: Option<usize>) -> Result<(), String> {
-        if let Some(n) = v {
-            self.usize(key, n)?;
-        } else {
-            self.items.push((key, r_nil()));
-        }
-        self.check_err()
+    unsafe fn opt_usize(&mut self, key: &'static str, v: Option<usize>) -> Result<SEXP, String> {
+        self.optional(key, v.map(|v| make_scalar_int(usize_to_i32(v, key)?)))
     }
-    unsafe fn opt_f64(&mut self, key: &'static str, v: Option<f64>) -> SEXP {
-        if let Some(x) = v {
-            self.real(key, x)
-        } else {
-            self.items.push((key, r_nil()));
-            r_nil()
-        }
+    unsafe fn opt_f64(&mut self, key: &'static str, v: Option<f64>) -> Result<SEXP, String> {
+        self.optional(key, v.map(|v| make_scalar_real(v)))
     }
-    unsafe fn opt_bool(&mut self, key: &'static str, v: Option<bool>) {
-        if let Some(b) = v {
-            self.bool(key, b);
-        } else {
-            self.items.push((key, r_nil()));
-        }
-    }
-    unsafe fn check_err(&self) -> Result<(), String> {
-        if let Some(ref e) = self.err {
-            return Err(e.clone());
-        }
-        if has_unwound() {
-            return Err("R execution unwound".to_string());
-        }
-        Ok(())
+    unsafe fn opt_bool(&mut self, key: &'static str, v: Option<bool>) -> Result<SEXP, String> {
+        self.optional(key, v.map(|v| make_scalar_bool(v)))
     }
     unsafe fn finish(self) -> Result<SEXP, String> {
-        self.check_err()?;
         make_named_list(&self.items)
     }
 }
@@ -199,15 +161,15 @@ unsafe fn build_r_basis_metadata(meta: &BasisMetadata) -> Result<SEXP, String> {
     b.opt_bool(
         "all_positive_directions_used",
         meta.all_positive_directions_used,
-    );
+    )?;
     b.usize("retained_tie_count", meta.retained_tie_count)?;
     b.finish()
 }
 
 unsafe fn build_r_draw_provenance(prov: &DrawProvenance) -> Result<SEXP, String> {
     let mut b = RListBuilder::new();
-    b.bool("source_is_seeded", prov.source_is_seeded);
-    b.opt_f64("seed", prov.seed.map(f64::from));
+    b.bool("source_is_seeded", prov.source_is_seeded)?;
+    b.opt_f64("seed", prov.seed.map(f64::from))?;
     b.usize("b_inference", prov.b_inference)?;
     b.opt_usize("b_tuning", prov.b_tuning)?;
     if prov.source_is_seeded {
@@ -223,42 +185,42 @@ unsafe fn build_r_mesh_summary(s: &DecayMeshSummary) -> Result<SEXP, String> {
     b.str("calibration_status", s.calibration_status.as_str())?;
     if let Some(cal) = s.calibration {
         let mut diagnostics = RListBuilder::new();
-        diagnostics.real("achieved_avc", cal.achieved_avc);
-        diagnostics.real("residual", cal.residual);
+        diagnostics.real("achieved_avc", cal.achieved_avc)?;
+        diagnostics.real("residual", cal.residual)?;
         diagnostics.real_vec("bracket_norm", &cal.bracket_norm)?;
         diagnostics.usize("iterations", cal.iterations)?;
         diagnostics.str("criterion", cal.criterion.as_str())?;
-        b.push("calibration", diagnostics.finish()?);
+        b.push("calibration", diagnostics.finish()?)?;
     } else {
         b.items.push(("calibration", r_nil()));
     }
-    b.real("target_correlation", s.target_correlation);
-    b.real("colocation_fraction", s.colocation_fraction);
-    b.real("d_min_norm", s.d_min_norm);
-    b.real("diameter", s.diameter);
+    b.real("target_correlation", s.target_correlation)?;
+    b.real("colocation_fraction", s.colocation_fraction)?;
+    b.real("d_min_norm", s.d_min_norm)?;
+    b.real("diameter", s.diameter)?;
     b.str("distance_units", s.distance_units.as_str())?;
     b.str("rate_units", s.rate_units.as_str())?;
-    b.opt_f64("c0_norm", s.c0_norm);
-    b.opt_f64("c0_phys", s.c0_phys);
-    b.opt_f64("c_end_norm", s.c_end_norm);
-    b.opt_f64("c_end_phys", s.c_end_phys);
+    b.opt_f64("c0_norm", s.c0_norm)?;
+    b.opt_f64("c0_phys", s.c0_phys)?;
+    b.opt_f64("c_end_norm", s.c_end_norm)?;
+    b.opt_f64("c_end_phys", s.c_end_phys)?;
     b.usize("n_finite_points", s.n_finite_points)?;
-    b.bool("include_exact_limit", s.include_exact_limit);
+    b.bool("include_exact_limit", s.include_exact_limit)?;
     b.finish()
 }
 
 unsafe fn build_r_endpoint_state(ep: &HalfLifeEndpointState) -> Result<SEXP, String> {
     let mut b = RListBuilder::new();
-    b.bool("evaluated", ep.evaluated);
+    b.bool("evaluated", ep.evaluated)?;
     b.str("bypass_reason", ep.bypass_reason.as_str())?;
-    b.bool("has_count", ep.has_count);
+    b.bool("has_count", ep.has_count)?;
     b.opt_usize("exceedance_count", ep.exceedance_count)?;
     b.usize("b_draws", ep.b_draws)?;
-    b.opt_f64("pvalue", ep.pvalue);
-    b.bool("accepted", ep.accepted);
-    b.bool("bound_is_extreme", ep.bound_is_extreme);
-    b.bool("inf_from_overflow", ep.inf_from_overflow);
-    b.bool("endpoint_closed", ep.endpoint_closed);
+    b.opt_f64("pvalue", ep.pvalue)?;
+    b.bool("accepted", ep.accepted)?;
+    b.bool("bound_is_extreme", ep.bound_is_extreme)?;
+    b.bool("inf_from_overflow", ep.inf_from_overflow)?;
+    b.bool("endpoint_closed", ep.endpoint_closed)?;
     b.finish()
 }
 
@@ -266,23 +228,25 @@ unsafe fn build_r_scpc_list(out: ScpcOutput, n: usize, k_use: usize) -> Result<S
     let mut b = RListBuilder::new();
     b.real_mat("scpcstats", &out.scpcstats, k_use, 6)?;
     match out.scpccvs {
-        Some(ref cvs_rm) => b.real_mat("scpccvs", cvs_rm, k_use, 4)?,
+        Some(ref cvs_rm) => {
+            b.real_mat("scpccvs", cvs_rm, k_use, 4)?;
+        }
         None => b.items.push(("scpccvs", r_nil())),
     }
     b.real_mat("wfin", &out.wfin, n, out.q + 1)?;
-    b.real("c0", out.c0);
-    let cmax = b.real("cmax", out.cmax);
+    b.real("c0", out.c0)?;
+    let cmax = b.real("cmax", out.cmax)?;
     b.items.push(("c_end", cmax));
-    b.real("cvfin", out.cvfin);
+    b.real("cvfin", out.cvfin)?;
     b.real_vec("critical_95", &out.critical_95)?;
-    b.real("distance_scale", out.distance_scale);
+    b.real("distance_scale", out.distance_scale)?;
     b.usize("q", out.q)?;
-    b.bool("tied", out.tied);
-    b.real("diameter", out.diameter);
-    b.real("c0_norm", out.c0_norm);
-    b.real("c_end_norm", out.c_end_norm);
-    b.real("colocation_fraction", out.colocation_fraction);
-    b.real("d_min_norm", out.d_min_norm);
+    b.bool("tied", out.tied)?;
+    b.real("diameter", out.diameter)?;
+    b.real("c0_norm", out.c0_norm)?;
+    b.real("c_end_norm", out.c_end_norm)?;
+    b.real("colocation_fraction", out.colocation_fraction)?;
+    b.real("d_min_norm", out.d_min_norm)?;
     b.str("distance_units", out.distance_units.as_str())?;
     b.str("rate_units", out.rate_units.as_str())?;
     b.real_vec("mesh_rates_norm", &out.mesh_rates_norm)?;
@@ -291,9 +255,9 @@ unsafe fn build_r_scpc_list(out: ScpcOutput, n: usize, k_use: usize) -> Result<S
     b.push(
         "basis_metadata",
         build_r_basis_metadata(&out.basis_metadata)?,
-    );
-    b.push("mesh_summary", build_r_mesh_summary(&out.mesh_summary)?);
-    b.real("advisory_flags", f64::from(out.advisory_flags.0));
+    )?;
+    b.push("mesh_summary", build_r_mesh_summary(&out.mesh_summary)?)?;
+    b.real("advisory_flags", f64::from(out.advisory_flags.0))?;
     b.str_vec("advisories", &out.advisory_flags.labels())?;
     b.bool_vec("reject_95", &out.reject_95)?;
     b.real_vec("cv_loc_bracket", &out.cv_loc_bracket)?;
@@ -307,19 +271,19 @@ unsafe fn build_r_scpc_list(out: ScpcOutput, n: usize, k_use: usize) -> Result<S
 
 macro_rules! push_r_spur_common {
     ($b:expr, $out:expr, $du:expr, $ru:expr, $diam:expr) => {{
-        let lr = $b.push("LR", make_real_vec(&$out.lr)?);
+        let lr = $b.push("LR", make_real_vec(&$out.lr)?)?;
         $b.items.push(("lr", lr));
         $b.real_vec("pvalue", &$out.pvalue)?;
-        let ha = $b.real("ha_parm", $out.ha_param);
+        let ha = $b.real("ha_parm", $out.ha_param)?;
         $b.items.push(("ha_param", ha));
-        let btp = $b.opt_f64("best_tuning_power", $out.best_tuning_power);
+        let btp = $b.opt_f64("best_tuning_power", $out.best_tuning_power)?;
         $b.items.push(("reference_tuning_power", btp));
-        $b.bool("tied", $out.tied);
-        $b.bool("all_directions", $out.all_directions);
+        $b.bool("tied", $out.tied)?;
+        $b.bool("all_directions", $out.all_directions)?;
         $b.bool_vec("reject_10", &$out.reject_10)?;
         $b.bool_vec("reject_05", &$out.reject_05)?;
         $b.bool_vec("reject_01", &$out.reject_01)?;
-        $b.real("alternative_strength", $out.alternative_strength);
+        $b.real("alternative_strength", $out.alternative_strength)?;
         $b.str("calibration_status", $out.calibration_status.as_str())?;
         $b.str("tuning_status", $out.tuning_status.as_str())?;
         $b.usize(
@@ -335,15 +299,15 @@ macro_rules! push_r_spur_common {
         $b.push(
             "basis_metadata",
             build_r_basis_metadata(&$out.basis_metadata)?,
-        );
+        )?;
         $b.push(
             "draw_provenance",
             build_r_draw_provenance(&$out.draw_provenance)?,
-        );
-        $b.real("diameter", $diam);
+        )?;
+        $b.real("diameter", $diam)?;
         $b.str("distance_units", $du.as_str())?;
         $b.str("rate_units", $ru.as_str())?;
-        $b.real("advisory_flags", f64::from($out.advisory_flags.0));
+        $b.real("advisory_flags", f64::from($out.advisory_flags.0))?;
         $b.str_vec("advisories", &$out.advisory_flags.labels())?;
     }};
 }
@@ -372,7 +336,7 @@ unsafe fn build_r_spur_i0_list(out: SpurI0Output, n_y: usize) -> Result<SEXP, St
             n_rho,
             n_y,
         )?,
-    );
+    )?;
     b.int_vec(
         "max_exceedance_count",
         &opt_usize_slice_to_i32(&out.max_exceedance_count, n_y, "max_exceedance_count")?,
@@ -381,58 +345,58 @@ unsafe fn build_r_spur_i0_list(out: SpurI0Output, n_y: usize) -> Result<SEXP, St
         "worst_mesh_index",
         &usize_slice_to_i32(&out.worst_mesh_index, "worst_mesh_index", true)?,
     )?;
-    b.real("reference_c_star_norm", out.reference_c_star_norm);
-    b.real("reference_c_star_phys", out.reference_c_star_phys);
-    b.bool("reference_is_exact_limit", out.reference_is_exact_limit);
-    b.push("mesh_summary", build_r_mesh_summary(&out.mesh_summary)?);
+    b.real("reference_c_star_norm", out.reference_c_star_norm)?;
+    b.real("reference_c_star_phys", out.reference_c_star_phys)?;
+    b.bool("reference_is_exact_limit", out.reference_is_exact_limit)?;
+    b.push("mesh_summary", build_r_mesh_summary(&out.mesh_summary)?)?;
     b.finish()
 }
 
 unsafe fn build_r_spur_i1_list(out: SpurI1Output) -> Result<SEXP, String> {
     let mut b = RListBuilder::new();
     push_r_spur_common!(b, out, out.distance_units, out.rate_units, out.diameter);
-    let cv = b.push("cv_vec", make_real_vec(&out.cvalue)?);
+    let cv = b.push("cv_vec", make_real_vec(&out.cvalue)?)?;
     b.items.push(("cvalue", cv));
     b.int_vec(
         "exceedance_count",
         &opt_usize_slice_to_i32(&out.exceedance_count, out.lr.len(), "exceedance_count")?,
     )?;
-    b.real("c_ref_norm", out.c_ref_norm);
-    b.real("c_ref_phys", out.c_ref_phys);
-    b.real("c_a_norm", out.c_a_norm);
-    b.real("c_a_phys", out.c_a_phys);
-    b.opt_f64("achieved_avc", out.achieved_avc);
-    b.bool("alternative_is_exact_limit", out.alternative_is_exact_limit);
+    b.real("c_ref_norm", out.c_ref_norm)?;
+    b.real("c_ref_phys", out.c_ref_phys)?;
+    b.real("c_a_norm", out.c_a_norm)?;
+    b.real("c_a_phys", out.c_a_phys)?;
+    b.opt_f64("achieved_avc", out.achieved_avc)?;
+    b.bool("alternative_is_exact_limit", out.alternative_is_exact_limit)?;
     b.finish()
 }
 
 unsafe fn build_r_hl_component(comp: &HalfLifeComponent) -> Result<SEXP, String> {
     let mut b = RListBuilder::new();
-    b.real("t_lo", comp.t_lo);
-    b.real("t_hi", comp.t_hi);
-    b.real("h_lo_norm", comp.h_lo_norm);
-    b.real("h_hi_norm", comp.h_hi_norm);
-    b.real("h_lo_phys", comp.h_lo_phys);
-    b.real("h_hi_phys", comp.h_hi_phys);
-    b.bool("lower_is_zero", comp.lower_is_zero);
-    b.bool("lower_closed", comp.lower_closed);
-    b.bool("upper_is_inf", comp.upper_is_inf);
-    b.bool("upper_inf_from_overflow", comp.upper_inf_from_overflow);
-    b.bool("upper_closed", comp.upper_closed);
+    b.real("t_lo", comp.t_lo)?;
+    b.real("t_hi", comp.t_hi)?;
+    b.real("h_lo_norm", comp.h_lo_norm)?;
+    b.real("h_hi_norm", comp.h_hi_norm)?;
+    b.real("h_lo_phys", comp.h_lo_phys)?;
+    b.real("h_hi_phys", comp.h_hi_phys)?;
+    b.bool("lower_is_zero", comp.lower_is_zero)?;
+    b.bool("lower_closed", comp.lower_closed)?;
+    b.bool("upper_is_inf", comp.upper_is_inf)?;
+    b.bool("upper_inf_from_overflow", comp.upper_inf_from_overflow)?;
+    b.bool("upper_closed", comp.upper_closed)?;
     b.finish()
 }
 
 unsafe fn build_r_hl_bracket(br: &HalfLifeBracket) -> Result<SEXP, String> {
     let mut b = RListBuilder::new();
-    b.real("initial_t_lo", br.initial_t_lo);
-    b.real("initial_t_hi", br.initial_t_hi);
-    b.real("final_t_lo", br.final_t_lo);
-    b.real("final_t_hi", br.final_t_hi);
-    b.real("h_lo_norm", br.h_lo_norm);
-    b.real("h_hi_norm", br.h_hi_norm);
-    b.real("h_lo_phys", br.h_lo_phys);
-    b.real("h_hi_phys", br.h_hi_phys);
-    b.bool("left_accepted", br.left_accepted);
+    b.real("initial_t_lo", br.initial_t_lo)?;
+    b.real("initial_t_hi", br.initial_t_hi)?;
+    b.real("final_t_lo", br.final_t_lo)?;
+    b.real("final_t_hi", br.final_t_hi)?;
+    b.real("h_lo_norm", br.h_lo_norm)?;
+    b.real("h_hi_norm", br.h_hi_norm)?;
+    b.real("h_lo_phys", br.h_lo_phys)?;
+    b.real("h_hi_phys", br.h_hi_phys)?;
+    b.bool("left_accepted", br.left_accepted)?;
     b.usize("bisection_steps", br.bisection_steps)?;
     b.finish()
 }
@@ -447,38 +411,38 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput, normdist: bool) -> Resul
     let bounds: Vec<f64> = comp_bounds.into_iter().flatten().collect();
     let (hl_grid, pv_mat) = out.initial_grid(normdist);
     let (exact_zero, exact_inf, advisories) = out.resolved_endpoints(normdist);
-    b.real("hl_ci_lower", ci_lower);
-    b.real("hl_ci_upper", ci_upper);
-    b.real("max_dist", out.max_dist);
+    b.real("hl_ci_lower", ci_lower)?;
+    b.real("hl_ci_upper", ci_upper)?;
+    b.real("max_dist", out.max_dist)?;
     b.real_vec("pv_mat", &pv_mat)?;
     b.real_vec("hl_grid_ho", &hl_grid)?;
     b.real_mat("components", &bounds, n_components, 2)?;
-    b.bool("tied", out.tied);
-    b.bool("all_directions", out.all_directions);
+    b.bool("tied", out.tied)?;
+    b.bool("all_directions", out.all_directions)?;
     b.str("status", out.status.as_str())?;
-    b.real("level", out.level);
+    b.real("level", out.level)?;
     b.str("distance_units", out.distance_units.as_str())?;
     b.usize("quadrature_panels", out.quadrature_panels)?;
     b.usize("quadrature_nodes", out.quadrature_nodes)?;
     b.push(
         "basis_metadata",
         build_r_basis_metadata(&out.basis_metadata)?,
-    );
+    )?;
     b.push(
         "draw_provenance",
         build_r_draw_provenance(&out.draw_provenance)?,
-    );
-    b.push("exact_zero", build_r_endpoint_state(&exact_zero)?);
-    b.push("exact_inf", build_r_endpoint_state(&exact_inf)?);
-    b.bool("exact_inf_accepted", exact_inf.accepted);
-    b.bool("upper_bound_is_inf", exact_inf.bound_is_extreme);
+    )?;
+    b.push("exact_zero", build_r_endpoint_state(&exact_zero)?)?;
+    b.push("exact_inf", build_r_endpoint_state(&exact_inf)?)?;
+    b.bool("exact_inf_accepted", exact_inf.accepted)?;
+    b.bool("upper_bound_is_inf", exact_inf.bound_is_extreme)?;
 
     let comp_items: Vec<SEXP> = out
         .component_details
         .iter()
         .map(|c| b.guard.protect(build_r_hl_component(c)?))
         .collect::<Result<_, String>>()?;
-    b.push("component_details", make_unnamed_list(&comp_items)?);
+    b.push("component_details", make_unnamed_list(&comp_items)?)?;
 
     let mut tb = RListBuilder::new();
     let n_tr = out.trace.len();
@@ -513,44 +477,44 @@ unsafe fn build_r_spur_hl_list(out: SpurHalfLifeOutput, normdist: bool) -> Resul
     tb.real_vec("pvalue", &pv_v)?;
     tb.bool_vec("accepted", &acc_v)?;
     tb.str_vec("stage", &st_v)?;
-    b.push("trace", tb.finish()?);
+    b.push("trace", tb.finish()?)?;
 
     let br_items: Vec<SEXP> = out
         .brackets
         .iter()
         .map(|br| b.guard.protect(build_r_hl_bracket(br)?))
         .collect::<Result<_, String>>()?;
-    b.push("brackets", make_unnamed_list(&br_items)?);
-    b.real("advisory_flags", f64::from(advisories.0));
+    b.push("brackets", make_unnamed_list(&br_items)?)?;
+    b.real("advisory_flags", f64::from(advisories.0))?;
     b.str_vec("advisories", &advisories.labels())?;
     b.finish()
 }
 
 unsafe fn build_r_spur_hl_point_list(out: SpurHalfLifePointOutput) -> Result<SEXP, String> {
     let mut b = RListBuilder::new();
-    b.real("h0_norm", out.h0_norm);
-    b.real("h0_phys", out.h0_phys);
-    b.real("t0", out.t0);
-    b.bool("has_count", out.has_count);
+    b.real("h0_norm", out.h0_norm)?;
+    b.real("h0_phys", out.h0_phys)?;
+    b.real("t0", out.t0)?;
+    b.bool("has_count", out.has_count)?;
     b.opt_usize("exceedance_count", out.exceedance_count)?;
     b.usize("b_draws", out.b_draws)?;
-    b.real("pvalue", out.pvalue);
-    b.bool("accepted", out.accepted);
-    b.real("level", out.level);
-    b.real("diameter", out.diameter);
+    b.real("pvalue", out.pvalue)?;
+    b.bool("accepted", out.accepted)?;
+    b.real("level", out.level)?;
+    b.real("diameter", out.diameter)?;
     b.str("distance_units", out.distance_units.as_str())?;
     b.usize("quadrature_panels", out.quadrature_panels)?;
     b.usize("quadrature_nodes", out.quadrature_nodes)?;
     b.push(
         "basis_metadata",
         build_r_basis_metadata(&out.basis_metadata)?,
-    );
+    )?;
     b.push(
         "draw_provenance",
         build_r_draw_provenance(&out.draw_provenance)?,
-    );
+    )?;
     b.str("bypass_reason", out.bypass_reason.as_str())?;
-    b.real("advisory_flags", f64::from(out.advisory_flags.0));
+    b.real("advisory_flags", f64::from(out.advisory_flags.0))?;
     b.str_vec("advisories", &out.advisory_flags.labels())?;
     b.finish()
 }
@@ -767,16 +731,16 @@ pub unsafe extern "C" fn wrap__rust_build_info() -> SEXP {
         b.str("profile_id", spatial_core::PROFILE_ID)?;
         b.str("rng_id", spatial_core::RNG_ID)?;
         b.str("precision", "f64")?;
-        b.real("earth_circumference_m", spatial_core::EARTH_CIRCUMFERENCE_M);
+        b.real("earth_circumference_m", spatial_core::EARTH_CIRCUMFERENCE_M)?;
         b.str("os", std::env::consts::OS)?;
         b.str("arch", std::env::consts::ARCH)?;
         b.str("linalg_provider", spatial_core::linalg_provider())?;
         b.bool(
             "inherited_accelerate_state",
             spatial_core::threads::inherited_accelerate_state(),
-        );
-        b.int("scpc_api_version", spatial_core::SCPC_API_VERSION as i32);
-        b.int("spur_api_version", spatial_core::SPUR_API_VERSION as i32);
+        )?;
+        b.int("scpc_api_version", spatial_core::SCPC_API_VERSION as i32)?;
+        b.int("spur_api_version", spatial_core::SPUR_API_VERSION as i32)?;
         Ok(b.finish()?)
     })
 }
@@ -1093,10 +1057,10 @@ pub unsafe extern "C" fn wrap__rust_run_spur_pipeline(
         })?;
 
         let mut b = RListBuilder::new();
-        b.push("i0", build_r_spur_i0_list(out.i0, 1)?);
-        b.push("i1", build_r_spur_i1_list(out.i1)?);
-        b.push("i0resid", build_r_spur_i0_list(out.i0resid, 1)?);
-        b.push("i1resid", build_r_spur_i1_list(out.i1resid)?);
+        b.push("i0", build_r_spur_i0_list(out.i0, 1)?)?;
+        b.push("i1", build_r_spur_i1_list(out.i1)?)?;
+        b.push("i0resid", build_r_spur_i0_list(out.i0resid, 1)?)?;
+        b.push("i1resid", build_r_spur_i1_list(out.i1resid)?)?;
         b.real_mat("transformed_vars", &out.transformed_vars, n, n_tr)?;
         b.usize("whitening_rank", out.whitening_rank)?;
         Ok(b.finish()?)
