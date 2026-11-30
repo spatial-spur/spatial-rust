@@ -244,35 +244,25 @@ pub unsafe fn as_opt_uint32(sexp: SEXP, name: &str) -> Result<Option<u32>, Strin
     if is_null(sexp) {
         return Ok(None);
     }
-    if TYPEOF(sexp) == INTSXP as c_int {
-        if guard_call(|j| sp_r_xlength(sexp, j))? != 1 {
-            return Err(format!(
-                "`{name}` must be a scalar integer in [0, 2^32 - 1]"
-            ));
-        }
+    const RANGE: &str = "[0, 2^32 - 1]";
+    let kind = TYPEOF(sexp) as SEXPTYPE;
+    if !matches!(kind, INTSXP | REALSXP) || guard_call(|j| sp_r_xlength(sexp, j))? != 1 {
+        let numeric = if kind == REALSXP { "numeric " } else { "" };
+        return Err(format!(
+            "`{name}` must be a scalar {numeric}integer in {RANGE}"
+        ));
+    }
+    if kind == INTSXP {
         let val = *guard_call(|j| sp_r_integer_ro(sexp, j))?;
-        if val == i32::MIN || val < 0 {
-            return Err(format!(
-                "`{name}` must be a non-NA integer in [0, 2^32 - 1]"
-            ));
-        }
-        return Ok(Some(val as u32));
+        return u32::try_from(val)
+            .map(Some)
+            .map_err(|_| format!("`{name}` must be a non-NA integer in {RANGE}"));
     }
-    if TYPEOF(sexp) == REALSXP as c_int {
-        if guard_call(|j| sp_r_xlength(sexp, j))? != 1 {
-            return Err(format!(
-                "`{name}` must be a scalar numeric integer in [0, 2^32 - 1]"
-            ));
-        }
-        let val = *guard_call(|j| sp_r_real_ro(sexp, j))?;
-        if !val.is_finite() || val.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&val) {
-            return Err(format!("`{name}` must be an integer in [0, 2^32 - 1]"));
-        }
-        return Ok(Some(val as u32));
+    let val = *guard_call(|j| sp_r_real_ro(sexp, j))?;
+    if !val.is_finite() || val.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&val) {
+        return Err(format!("`{name}` must be an integer in {RANGE}"));
     }
-    Err(format!(
-        "`{name}` must be a scalar integer in [0, 2^32 - 1]"
-    ))
+    Ok(Some(val as u32))
 }
 
 pub unsafe fn as_str<'a>(sexp: SEXP, name: &str) -> Result<&'a str, String> {
