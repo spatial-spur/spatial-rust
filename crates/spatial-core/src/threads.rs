@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-static CACHED_POOL: Mutex<Option<(u32, usize, Arc<ThreadPool>)>> = Mutex::new(None);
+static CACHED_POOL: Mutex<Option<(usize, Arc<ThreadPool>)>> = Mutex::new(None);
 static POOL_OWNER_PID: AtomicU32 = AtomicU32::new(0);
 #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
 static ACCELERATE_OWNER_PID: AtomicU32 = AtomicU32::new(0);
@@ -67,12 +67,15 @@ pub fn is_serial() -> bool {
 /// Record this process as owning Rayon's global thread pool when running in
 /// parallel and return `true` if parallel Rayon dispatch is allowed.
 pub(crate) fn use_parallel() -> bool {
-    if is_serial() {
-        return false;
-    }
+    !SERIAL_MODE.with(Cell::get) && claim_pool()
+}
+
+fn claim_pool() -> bool {
     let pid = std::process::id();
-    let _ = POOL_OWNER_PID.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire);
-    POOL_OWNER_PID.load(Ordering::Acquire) == pid
+    match POOL_OWNER_PID.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(owner) => owner == pid,
+    }
 }
 
 /// Collect a mapped sequence in input order using the caller's parallel threshold.
@@ -102,12 +105,7 @@ struct SerialGuard(bool);
 
 impl SerialGuard {
     fn enter(serial: bool) -> Self {
-        let prev = SERIAL_MODE.with(|flag| {
-            let prev = flag.get();
-            flag.set(serial);
-            prev
-        });
-        Self(prev)
+        Self(SERIAL_MODE.with(|flag| flag.replace(serial)))
     }
 }
 
@@ -131,19 +129,10 @@ where
 {
     validate_nthreads(nthreads)?;
     check_native_process()?;
-    if matches!(nthreads, Some(1)) || is_forked_after_pool_init() {
+    // A forked child must return before taking the inherited pool lock.
+    if nthreads == Some(1) || !claim_pool() {
         let _guard = SerialGuard::enter(true);
         return Ok(f());
-    }
-
-    let current_pid = std::process::id();
-    if let Err(owner) =
-        POOL_OWNER_PID.compare_exchange(0, current_pid, Ordering::AcqRel, Ordering::Acquire)
-    {
-        if owner != current_pid {
-            let _guard = SerialGuard::enter(true);
-            return Ok(f());
-        }
     }
 
     let Some(count) = nthreads else {
@@ -154,14 +143,9 @@ where
         let mut guard = CACHED_POOL
             .lock()
             .map_err(|_| CoreError::internal("thread pool mutex was poisoned"))?;
-        if let Some((owner_pid, cached_count, ref pool)) = *guard {
-            if owner_pid != current_pid {
-                let _guard = SerialGuard::enter(true);
-                return Ok(f());
-            }
-            if cached_count == count {
-                Arc::clone(pool)
-            } else {
+        match &*guard {
+            Some((cached_count, pool)) if *cached_count == count => Arc::clone(pool),
+            _ => {
                 let built = Arc::new(
                     ThreadPoolBuilder::new()
                         .num_threads(count)
@@ -170,18 +154,9 @@ where
                             CoreError::internal("failed to initialize Rayon thread pool")
                         })?,
                 );
-                *guard = Some((current_pid, count, Arc::clone(&built)));
+                *guard = Some((count, Arc::clone(&built)));
                 built
             }
-        } else {
-            let built = Arc::new(
-                ThreadPoolBuilder::new()
-                    .num_threads(count)
-                    .build()
-                    .map_err(|_| CoreError::internal("failed to initialize Rayon thread pool"))?,
-            );
-            *guard = Some((current_pid, count, Arc::clone(&built)));
-            built
         }
     };
     Ok(pool.install(|| {
