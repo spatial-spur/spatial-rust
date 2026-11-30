@@ -16,29 +16,6 @@ use std::collections::HashMap;
 
 const HALF_LIFE_COMPONENT_ROWS: usize = 65;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpurTestFlavor {
-    I0,
-    I1,
-    I0Resid,
-    I1Resid,
-}
-
-impl SpurTestFlavor {
-    fn is_residual(self) -> bool {
-        matches!(self, Self::I0Resid | Self::I1Resid)
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::I0 => "spur_i0",
-            Self::I1 => "spur_i1",
-            Self::I0Resid => "spur_i0_resid",
-            Self::I1Resid => "spur_i1_resid",
-        }
-    }
-}
-
 fn parse_spur_metric(d: usize, latlong: bool) -> Result<Metric, String> {
     if d == 0 {
         return Err("coordinate dimension d must be at least 1".to_string());
@@ -326,9 +303,27 @@ fn save_finite_scalar(name: &str, v: f64) -> Result<(), String> {
     save_scalar_or_missing(name, v.is_finite().then_some(v))
 }
 
-pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<(), String> {
-    let ctx = flavor.label();
-    let args = check_args(args, 18, ctx)?;
+pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), String> {
+    let pipeline = ctx == "spur_pipeline";
+    let output_names: &[&str] = if pipeline {
+        &[
+            "diag_mat_name",
+            "cvs_mat_name",
+            "info_mat_name",
+            "whitening_rank_name",
+        ]
+    } else {
+        &[
+            "cv_mat_name",
+            "stat_scal_name",
+            "p_scal_name",
+            "ha_scal_name",
+            "info_mat_name",
+            "mesh_path",
+            "tune_eval_path",
+        ]
+    };
+    let args = check_args(args, 11 + output_names.len(), ctx)?;
     let d = parse_usize(args[0], "d")?;
     let k_x_raw = parse_usize(args[1], "k_x_raw")?;
     let include_intercept = parse_bool_flag(args[2], "include_intercept")?;
@@ -341,95 +336,187 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
     let nthreads = parse_nthreads(args[8])?;
 
     let metric = parse_spur_metric(d, latlong)?;
-    if q == 0 || nrep == 0 {
-        return Err(format!("invalid simulation dimensions: q={q}, nrep={nrep}"));
-    }
-    if !flavor.is_residual() && (k_x_raw != 0 || include_intercept) {
-        return Err(format!("{ctx} requires k_x_raw=0 and include_intercept=0"));
-    }
-    let k_x_checked = k_x_raw
-        .checked_add(usize::from(include_intercept))
-        .ok_or_else(|| format!("{ctx} regressor count overflow"))?;
-    if flavor.is_residual() && k_x_checked == 0 {
-        return Err(format!(
-            "{ctx} requires at least one regressor or intercept"
-        ));
-    }
-    require_non_empty_all(
-        &[
-            (args[9], "emat_path"),
-            (args[10], "tune_path"),
-            (args[11], "cv_mat_name"),
-            (args[12], "stat_scal_name"),
-            (args[13], "p_scal_name"),
-            (args[14], "ha_scal_name"),
-            (args[15], "info_mat_name"),
-            (args[16], "mesh_path"),
-            (args[17], "tune_eval_path"),
-        ],
-        ctx,
-    )?;
 
-    let expected_vars = d
-        .checked_add(1)
-        .and_then(|v| v.checked_add(k_x_raw))
-        .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
-    let obs = check_plugin_vars(expected_vars, ctx)?;
-    let n = obs.len();
-    let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
-    let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
-    let (x_in_buf, k_x) = if flavor.is_residual() {
-        let x_raw = if k_x_raw > 0 {
-            read_var_matrix(&obs, 2 + d, k_x_raw, "regressors (X)")?
-        } else {
-            Vec::new()
-        };
-        let (buf, kx) = build_x_in(&x_raw, n, k_x_raw, include_intercept)?;
-        (Some(buf), kx)
+    let read_sample = |expected_vars| {
+        let obs = check_plugin_vars(expected_vars, ctx)?;
+        let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
+        Ok::<_, String>((obs, coords))
+    };
+    let load_draws =
+        || resolve_stata_spur_draws(q, nrep, nrep_tune_raw, args[7], args[9], args[10]);
+
+    let residual = ctx.ends_with("_resid");
+    if pipeline {
+        if k_x_raw == 0 || q == 0 || nrep == 0 {
+            return Err(format!(
+                "invalid pipeline dimensions: k_x_raw={k_x_raw}, q={q}, nrep={nrep}"
+            ));
+        }
     } else {
-        (None, 0)
-    };
-    let draws = resolve_stata_spur_draws(q, nrep, nrep_tune_raw, args[7], args[9], args[10])?;
-
-    let req = SpurRequest {
-        coords: &coords,
-        n,
-        d,
-        metric,
-        y: &y,
-        n_y: 1,
-        x_in: x_in_buf.as_deref(),
-        k_x,
-        draws: draws.as_borrowed(),
-        q,
-        nthreads,
-    };
-
-    let summary = match flavor {
-        SpurTestFlavor::I0 => summarize_i0(run_spur_i0(&req).map_err(format_core_error)?, true),
-        SpurTestFlavor::I1 => summarize_i1(run_spur_i1(&req).map_err(format_core_error)?, true),
-        SpurTestFlavor::I0Resid => {
-            summarize_i0(run_spur_i0_resid(&req).map_err(format_core_error)?, true)
+        if q == 0 || nrep == 0 {
+            return Err(format!("invalid simulation dimensions: q={q}, nrep={nrep}"));
         }
-        SpurTestFlavor::I1Resid => {
-            summarize_i1(run_spur_i1_resid(&req).map_err(format_core_error)?, true)
+        if !residual && (k_x_raw != 0 || include_intercept) {
+            return Err(format!("{ctx} requires k_x_raw=0 and include_intercept=0"));
         }
-    };
+        let k_x_checked = k_x_raw
+            .checked_add(usize::from(include_intercept))
+            .ok_or_else(|| format!("{ctx} regressor count overflow"))?;
+        if residual && k_x_checked == 0 {
+            return Err(format!(
+                "{ctx} requires at least one regressor or intercept"
+            ));
+        }
+    }
+    require_non_empty(args[9], "emat_path", ctx)?;
+    require_non_empty(args[10], "tune_path", ctx)?;
+    for (&value, &name) in args[11..].iter().zip(output_names) {
+        require_non_empty(value, name, ctx)?;
+    }
 
-    write_matrix_with_infinity(args[15], 1, 9, &summary.info)?;
-    write_matrix_with_infinity(args[11], 3, 1, &summary.cvalue)?;
-    save_finite_scalar(args[12], summary.lr)?;
-    save_finite_scalar(args[13], summary.pvalue)?;
-    save_finite_scalar(args[14], summary.ha_param)?;
-    write_f64_bin_file(
-        args[16],
-        summary.mesh_rows.len() / I0_MESH_COLS,
-        I0_MESH_COLS,
-        &summary.mesh_rows,
-    )?;
-    write_f64_bin_file(args[17], summary.tune_rows.len() / 2, 2, &summary.tune_rows)?;
-    save_macro("_native_cal_status", summary.cal_status)?;
-    save_macro("_native_tune_status", summary.tune_status)
+    if pipeline {
+        let n_vars_tr = 1usize
+            .checked_add(k_x_raw)
+            .ok_or_else(|| format!("{ctx} regressor count overflow"))?;
+        let expected_vars = n_vars_tr
+            .checked_mul(2)
+            .and_then(|v| d.checked_add(v))
+            .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
+        let (obs, coords) = read_sample(expected_vars)?;
+        let n = obs.len();
+        let y_and_x = read_var_matrix(&obs, 1 + d, n_vars_tr, "spur variables (depvar indepvars)")?;
+        let draws = load_draws()?;
+
+        let k_x = k_x_raw
+            .checked_add(usize::from(include_intercept))
+            .ok_or_else(|| format!("{ctx} regressor count overflow"))?;
+        let x_len = n
+            .checked_mul(k_x)
+            .ok_or_else(|| format!("{ctx} regressor matrix dimensions overflow"))?;
+        let mut y = Vec::with_capacity(n);
+        let mut x_in = Vec::with_capacity(x_len);
+        for row in y_and_x.chunks_exact(n_vars_tr) {
+            y.push(row[0]);
+            if include_intercept {
+                x_in.push(1.0);
+            }
+            x_in.extend_from_slice(&row[1..]);
+        }
+
+        let out = run_spur_pipeline(&SpurPipelineRequest {
+            coords: &coords,
+            n,
+            d,
+            metric,
+            y: &y,
+            x_in: &x_in,
+            k_x,
+            draws: draws.as_borrowed(),
+            q,
+            transform_vars: &y_and_x,
+            n_transform_vars: n_vars_tr,
+            nthreads,
+        })
+        .map_err(format_core_error)?;
+
+        let summaries = [
+            summarize_i0(out.i0, false),
+            summarize_i1(out.i1, false),
+            summarize_i0(out.i0resid, false),
+            summarize_i1(out.i1resid, false),
+        ];
+        let info: Vec<f64> = summaries
+            .iter()
+            .flat_map(|s| s.info[..8].iter().copied())
+            .collect();
+        let to_storable = |v: f64| if v.is_finite() { v } else { f64::INFINITY };
+        let diag: Vec<f64> = summaries
+            .iter()
+            .flat_map(|s| {
+                [
+                    to_storable(s.lr),
+                    to_storable(s.pvalue),
+                    to_storable(s.ha_param),
+                ]
+            })
+            .collect();
+        let cvs: Vec<f64> = summaries
+            .iter()
+            .flat_map(|s| s.cvalue.iter().copied())
+            .collect();
+        write_matrix_with_infinity(args[13], 4, 8, &info)?;
+        write_matrix_with_infinity(args[11], 4, 3, &diag)?;
+        write_matrix_with_infinity(args[12], 4, 3, &cvs)?;
+        save_scalar(args[14], out.whitening_rank as f64)?;
+        write_var_matrix(
+            &obs,
+            1 + d + n_vars_tr,
+            n_vars_tr,
+            &out.transformed_vars,
+            "transformed spur variables",
+        )
+    } else {
+        let expected_vars = d
+            .checked_add(1)
+            .and_then(|v| v.checked_add(k_x_raw))
+            .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
+        let (obs, coords) = read_sample(expected_vars)?;
+        let n = obs.len();
+        let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
+        let (x_in_buf, k_x) = if residual {
+            let x_raw = if k_x_raw > 0 {
+                read_var_matrix(&obs, 2 + d, k_x_raw, "regressors (X)")?
+            } else {
+                Vec::new()
+            };
+            let (buf, kx) = build_x_in(&x_raw, n, k_x_raw, include_intercept)?;
+            (Some(buf), kx)
+        } else {
+            (None, 0)
+        };
+        let draws = load_draws()?;
+
+        let req = SpurRequest {
+            coords: &coords,
+            n,
+            d,
+            metric,
+            y: &y,
+            n_y: 1,
+            x_in: x_in_buf.as_deref(),
+            k_x,
+            draws: draws.as_borrowed(),
+            q,
+            nthreads,
+        };
+
+        let summary = match ctx {
+            "spur_i0" => summarize_i0(run_spur_i0(&req).map_err(format_core_error)?, true),
+            "spur_i1" => summarize_i1(run_spur_i1(&req).map_err(format_core_error)?, true),
+            "spur_i0_resid" => {
+                summarize_i0(run_spur_i0_resid(&req).map_err(format_core_error)?, true)
+            }
+            "spur_i1_resid" => {
+                summarize_i1(run_spur_i1_resid(&req).map_err(format_core_error)?, true)
+            }
+            _ => return Err(format!("unknown spatial-stata subcommand '{ctx}'")),
+        };
+
+        write_matrix_with_infinity(args[15], 1, 9, &summary.info)?;
+        write_matrix_with_infinity(args[11], 3, 1, &summary.cvalue)?;
+        save_finite_scalar(args[12], summary.lr)?;
+        save_finite_scalar(args[13], summary.pvalue)?;
+        save_finite_scalar(args[14], summary.ha_param)?;
+        write_f64_bin_file(
+            args[16],
+            summary.mesh_rows.len() / I0_MESH_COLS,
+            I0_MESH_COLS,
+            &summary.mesh_rows,
+        )?;
+        write_f64_bin_file(args[17], summary.tune_rows.len() / 2, 2, &summary.tune_rows)?;
+        save_macro("_native_cal_status", summary.cal_status)?;
+        save_macro("_native_tune_status", summary.tune_status)
+    }
 }
 
 struct HlCommon {
@@ -797,121 +884,6 @@ pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
         n_y,
         &out.values,
         "transformed variables",
-    )
-}
-
-pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
-    const CTX: &str = "spur_pipeline";
-    let args = check_args(args, 15, CTX)?;
-    let d = parse_usize(args[0], "d")?;
-    let k_x_raw = parse_usize(args[1], "k_x_raw")?;
-    let include_intercept = parse_bool_flag(args[2], "include_intercept")?;
-    let latlong = parse_bool_flag(args[3], "latlong")?;
-    let q = parse_usize(args[4], "q")?;
-    let nrep = parse_usize(args[5], "nrep")?;
-    let nrep_tune_raw = args[6]
-        .parse::<isize>()
-        .map_err(|_| format!("invalid nrep_tune argument '{}'", args[6]))?;
-    let nthreads = parse_nthreads(args[8])?;
-
-    let metric = parse_spur_metric(d, latlong)?;
-    if k_x_raw == 0 || q == 0 || nrep == 0 {
-        return Err(format!(
-            "invalid pipeline dimensions: k_x_raw={k_x_raw}, q={q}, nrep={nrep}"
-        ));
-    }
-    require_non_empty_all(
-        &[
-            (args[9], "emat_path"),
-            (args[10], "tune_path"),
-            (args[11], "diag_mat_name"),
-            (args[12], "cvs_mat_name"),
-            (args[13], "info_mat_name"),
-            (args[14], "whitening_rank_name"),
-        ],
-        CTX,
-    )?;
-
-    let n_vars_tr = 1usize
-        .checked_add(k_x_raw)
-        .ok_or_else(|| format!("{CTX} regressor count overflow"))?;
-    let expected_vars = n_vars_tr
-        .checked_mul(2)
-        .and_then(|v| d.checked_add(v))
-        .ok_or_else(|| format!("{CTX} varlist count overflow"))?;
-    let obs = check_plugin_vars(expected_vars, CTX)?;
-    let n = obs.len();
-    let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
-    let y_and_x = read_var_matrix(&obs, 1 + d, n_vars_tr, "spur variables (depvar indepvars)")?;
-    let draws = resolve_stata_spur_draws(q, nrep, nrep_tune_raw, args[7], args[9], args[10])?;
-
-    let k_x = k_x_raw
-        .checked_add(usize::from(include_intercept))
-        .ok_or_else(|| format!("{CTX} regressor count overflow"))?;
-    let x_len = n
-        .checked_mul(k_x)
-        .ok_or_else(|| format!("{CTX} regressor matrix dimensions overflow"))?;
-    let mut y = Vec::with_capacity(n);
-    let mut x_in = Vec::with_capacity(x_len);
-    for row in y_and_x.chunks_exact(n_vars_tr) {
-        y.push(row[0]);
-        if include_intercept {
-            x_in.push(1.0);
-        }
-        x_in.extend_from_slice(&row[1..]);
-    }
-
-    let out = run_spur_pipeline(&SpurPipelineRequest {
-        coords: &coords,
-        n,
-        d,
-        metric,
-        y: &y,
-        x_in: &x_in,
-        k_x,
-        draws: draws.as_borrowed(),
-        q,
-        transform_vars: &y_and_x,
-        n_transform_vars: n_vars_tr,
-        nthreads,
-    })
-    .map_err(format_core_error)?;
-
-    let summaries = [
-        summarize_i0(out.i0, false),
-        summarize_i1(out.i1, false),
-        summarize_i0(out.i0resid, false),
-        summarize_i1(out.i1resid, false),
-    ];
-    let info: Vec<f64> = summaries
-        .iter()
-        .flat_map(|s| s.info[..8].iter().copied())
-        .collect();
-    let to_storable = |v: f64| if v.is_finite() { v } else { f64::INFINITY };
-    let diag: Vec<f64> = summaries
-        .iter()
-        .flat_map(|s| {
-            [
-                to_storable(s.lr),
-                to_storable(s.pvalue),
-                to_storable(s.ha_param),
-            ]
-        })
-        .collect();
-    let cvs: Vec<f64> = summaries
-        .iter()
-        .flat_map(|s| s.cvalue.iter().copied())
-        .collect();
-    write_matrix_with_infinity(args[13], 4, 8, &info)?;
-    write_matrix_with_infinity(args[11], 4, 3, &diag)?;
-    write_matrix_with_infinity(args[12], 4, 3, &cvs)?;
-    save_scalar(args[14], out.whitening_rank as f64)?;
-    write_var_matrix(
-        &obs,
-        1 + d + n_vars_tr,
-        n_vars_tr,
-        &out.transformed_vars,
-        "transformed spur variables",
     )
 }
 

@@ -262,18 +262,12 @@ fn dispatch(args: &[&str]) -> Result<(), String> {
             stata_spi::save_macro("_native_rng", spatial_core::RNG_ID)
         }
         "build_info" => handle_build_info(&args[1..]),
-        "spur_i0" => spur_stata::handle_spur_test(&args[1..], spur_stata::SpurTestFlavor::I0),
-        "spur_i1" => spur_stata::handle_spur_test(&args[1..], spur_stata::SpurTestFlavor::I1),
-        "spur_i0_resid" => {
-            spur_stata::handle_spur_test(&args[1..], spur_stata::SpurTestFlavor::I0Resid)
-        }
-        "spur_i1_resid" => {
-            spur_stata::handle_spur_test(&args[1..], spur_stata::SpurTestFlavor::I1Resid)
+        "spur_i0" | "spur_i1" | "spur_i0_resid" | "spur_i1_resid" | "spur_pipeline" => {
+            spur_stata::handle_spur_simulation(&args[1..], subcmd)
         }
         "spur_halflife" => spur_stata::handle_spur_halflife(&args[1..]),
         "spur_halflife_point" => spur_stata::handle_spur_halflife_point(&args[1..]),
         "spur_transform" => spur_stata::handle_spur_transform(&args[1..]),
-        "spur_pipeline" => spur_stata::handle_spur_pipeline(&args[1..]),
         other => Err(format!("unknown spatial-stata subcommand '{other}'")),
     }
 }
