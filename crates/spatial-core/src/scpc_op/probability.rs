@@ -294,19 +294,16 @@ impl ProbabilityWorkspace {
 
         // Check global family at `start` to establish an initial direction cleanly.
         let (init_max, init_idx) = self.maximum_with_tail(family, start, TailKind::Strict, true)?;
-        let init_refined = (!is_valid_upper(init_max))
-            .then(|| self.eval_refined(&family.laws[init_idx], start, level))
-            .transpose()?
-            .filter(|&ev| is_valid_lower(ev));
+        let starts_above_level = !is_valid_upper(init_max)
+            && is_valid_lower(self.eval_refined(&family.laws[init_idx], start, level)?);
 
-        let (mut cv0, mut cv1, mut active) = if init_refined.is_some() {
+        let (mut cv0, mut cv1, mut active) = if starts_above_level {
             (start, start, init_idx)
         } else {
             // Search downward until some covariance is certified > level, or hit 0.
             let mut upper = start;
             let mut lower = start * 0.5;
-            let mut found_lower = false;
-            let mut low_idx = init_idx;
+            let mut bracket = None;
             for _ in 0..2048 {
                 if lower <= f64::MIN_POSITIVE {
                     let (zmax, zidx) =
@@ -318,36 +315,25 @@ impl ProbabilityWorkspace {
                             max_index: zidx,
                         });
                     }
-                    lower = 0.0;
-                    low_idx = zidx;
-                    found_lower = true;
+                    bracket = Some((0.0, upper, zidx));
                     break;
                 }
                 let (m_eval, m_idx) =
                     self.maximum_with_tail(family, lower, TailKind::Strict, true)?;
                 if is_valid_upper(m_eval) {
                     upper = lower;
-                    lower *= 0.5;
-                } else {
-                    let refined = self.eval_refined(&family.laws[m_idx], lower, level)?;
-                    if is_valid_lower(refined) {
-                        low_idx = m_idx;
-                        found_lower = true;
-                        break;
-                    }
-                    lower *= 0.5;
+                } else if is_valid_lower(self.eval_refined(&family.laws[m_idx], lower, level)?) {
+                    bracket = Some((lower, upper, m_idx));
+                    break;
                 }
+                lower *= 0.5;
             }
-            if !found_lower {
-                return Err(CoreError::numerical_accuracy(
+            bracket.ok_or_else(|| {
+                CoreError::numerical_accuracy(
                     "failed to locate lower rejection bracket for SCPC critical value",
-                ));
-            }
-            (lower, upper, low_idx)
+                )
+            })?
         };
-
-        let mut converged = false;
-        let mut final_idx = active;
 
         for _ in 0..=grid_count + 8 {
             let law = &family.laws[active];
@@ -432,9 +418,11 @@ impl ProbabilityWorkspace {
             }
 
             let Some((worst_i, worst_ev)) = worst_fail else {
-                converged = true;
-                final_idx = worst_ok_idx;
-                break;
+                return Ok(CriticalSolution {
+                    cv: cv1 * root_q,
+                    bracket: [cv0 * root_q, cv1 * root_q],
+                    max_index: worst_ok_idx,
+                });
             };
             active = worst_i;
             if is_valid_lower(worst_ev) {
@@ -444,17 +432,9 @@ impl ProbabilityWorkspace {
             }
         }
 
-        if !converged {
-            return Err(CoreError::numerical_accuracy(
-                "SCPC critical value calibration did not satisfy upper family criterion within budget",
-            ));
-        }
-
-        Ok(CriticalSolution {
-            cv: cv1 * root_q,
-            bracket: [cv0 * root_q, cv1 * root_q],
-            max_index: final_idx,
-        })
+        Err(CoreError::numerical_accuracy(
+            "SCPC critical value calibration did not satisfy upper family criterion within budget",
+        ))
     }
 }
 
