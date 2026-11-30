@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 
 pub(super) const MAX_HALFLIFE_TILE_BYTES: usize = 4 * 1024 * 1024;
 const HALFLIFE_MAX_PANELS: usize = 64;
+const HALFLIFE_QUADRATURE_ORDER: usize = 10;
 const HALFLIFE_MIN_D_EXPONENT: i32 = -58;
 const HALFLIFE_PROBES_PER_DOUBLING: f64 = 8.0;
 const HALFLIFE_H_MAX: f64 = 1e6;
@@ -405,7 +406,7 @@ pub(super) fn half_life_mixture_checked(
     min_distance: f64,
     diameter: f64,
 ) -> Result<(Vec<f64>, Vec<f64>, usize), CoreError> {
-    const NODES: [f64; 10] = [
+    const NODES: [f64; HALFLIFE_QUADRATURE_ORDER] = [
         -0.9739065285171717,
         -0.8650633666889844,
         -0.6794095682990244,
@@ -417,7 +418,7 @@ pub(super) fn half_life_mixture_checked(
         0.8650633666889844,
         0.9739065285171717,
     ];
-    const WEIGHTS: [f64; 10] = [
+    const WEIGHTS: [f64; HALFLIFE_QUADRATURE_ORDER] = [
         0.06667134430868787,
         0.14945134915058075,
         0.2190863625159821,
@@ -430,14 +431,14 @@ pub(super) fn half_life_mixture_checked(
         0.06667134430868787,
     ];
     let (mut right, panels) = half_life_quadrature_preflight(min_distance, diameter)?;
-    let mut half_lives = Vec::with_capacity(10 * panels);
-    let mut masses = Vec::with_capacity(10 * panels);
+    let mut half_lives = Vec::with_capacity(HALFLIFE_QUADRATURE_ORDER * panels);
+    let mut masses = Vec::with_capacity(HALFLIFE_QUADRATURE_ORDER * panels);
     let mut left = 0.0;
     for _ in 0..panels {
         let half_width = (right - left) * 0.5;
-        for j in 0..10 {
-            half_lives.push(left + half_width * (1.0 + NODES[j]));
-            masses.push(half_width * WEIGHTS[j]);
+        for (node, weight) in NODES.into_iter().zip(WEIGHTS) {
+            half_lives.push(left + half_width * (1.0 + node));
+            masses.push(half_width * weight);
         }
         left = right;
         right *= 2.0;
@@ -632,21 +633,25 @@ fn make_component(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bypass_halflife_output(
     level: f64,
-    diameter: f64,
-    distance_units: DistanceUnits,
+    geom: &SpurGeometry<'_>,
     panels: usize,
-    n_alternatives: usize,
     basis_metadata: BasisMetadata,
     tied: bool,
     draw_provenance: DrawProvenance,
-    status: HalfLifeStatus,
     bypass_reason: BypassReason,
-    pvalue: Option<f64>,
-    advisory_flags: AdvisoryFlags,
 ) -> SpurHalfLifeOutput {
+    let (status, pvalue, advisory) = match bypass_reason {
+        BypassReason::UninformativeWithinProfile => (
+            HalfLifeStatus::UninformativeWithinProfile,
+            Some(1.0),
+            Some(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE),
+        ),
+        BypassReason::UnattainableRankLevel => (HalfLifeStatus::UnattainableRankLevel, None, None),
+        BypassReason::None => unreachable!("bypassed half-life evaluation requires a reason"),
+    };
+    let diameter = geom.inner.diameter;
     let bypass = HalfLifeEndpointState {
         evaluated: false,
         bypass_reason,
@@ -665,9 +670,9 @@ fn bypass_halflife_output(
         all_directions: basis_metadata.all_positive_directions_used.unwrap_or(false),
         status,
         level,
-        distance_units,
+        distance_units: geom.inner.metric().distance_units(),
         quadrature_panels: panels,
-        quadrature_nodes: n_alternatives,
+        quadrature_nodes: HALFLIFE_QUADRATURE_ORDER * panels,
         basis_metadata,
         draw_provenance,
         exact_zero: bypass,
@@ -675,7 +680,7 @@ fn bypass_halflife_output(
         component_details: vec![make_component(0.0, 1.0, true, true, diameter)],
         trace: Vec::new(),
         brackets: Vec::new(),
-        advisory_flags,
+        advisory_flags: base_halflife_advisories(&basis_metadata, advisory),
     }
 }
 
@@ -1230,30 +1235,6 @@ impl<'a> PreparedHalfLife<'a> {
             .collect())
     }
 
-    fn bypass_output(
-        &self,
-        level: f64,
-        status: HalfLifeStatus,
-        bypass_reason: BypassReason,
-        pvalue: Option<f64>,
-        advisory_flags: AdvisoryFlags,
-    ) -> SpurHalfLifeOutput {
-        bypass_halflife_output(
-            level,
-            self.geom.inner.diameter,
-            self.geom.inner.metric().distance_units(),
-            self.panels,
-            self.n_alternatives,
-            self.basis_metadata,
-            self.tied,
-            self.draws.provenance,
-            status,
-            bypass_reason,
-            pvalue,
-            advisory_flags,
-        )
-    }
-
     /// Evaluate a point-null test at `h0_norm in [0, infinity]`, reusing prepared state.
     pub fn evaluate_point(
         &mut self,
@@ -1323,25 +1304,22 @@ impl<'a> PreparedHalfLife<'a> {
         let b = self.draws.provenance.b_inference;
         let diameter = self.geom.inner.diameter;
         let units = self.geom.inner.metric().distance_units();
-        if self.uninformative_within_profile {
-            return Ok(self.bypass_output(
+        let bypass = if self.uninformative_within_profile {
+            Some(BypassReason::UninformativeWithinProfile)
+        } else if halflife_level_unattainable(b, level) {
+            Some(BypassReason::UnattainableRankLevel)
+        } else {
+            None
+        };
+        if let Some(reason) = bypass {
+            return Ok(bypass_halflife_output(
                 level,
-                HalfLifeStatus::UninformativeWithinProfile,
-                BypassReason::UninformativeWithinProfile,
-                Some(1.0),
-                base_halflife_advisories(
-                    &self.basis_metadata,
-                    Some(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE),
-                ),
-            ));
-        }
-        if halflife_level_unattainable(b, level) {
-            return Ok(self.bypass_output(
-                level,
-                HalfLifeStatus::UnattainableRankLevel,
-                BypassReason::UnattainableRankLevel,
-                None,
-                base_halflife_advisories(&self.basis_metadata, None),
+                &self.geom,
+                self.panels,
+                self.basis_metadata,
+                self.tied,
+                self.draws.provenance,
+                reason,
             ));
         }
         let mut advisories = base_halflife_advisories(
@@ -1538,20 +1516,14 @@ pub fn run_spur_halflife(req: &SpurHalfLifeRequest<'_>) -> Result<SpurHalfLifeOu
 
         let draw_provenance = v.validated_draws.provenance();
         if halflife_level_unattainable(draw_provenance.b_inference, req.level) {
-            let advisories = base_halflife_advisories(&v.basis_metadata, None);
             return Ok(bypass_halflife_output(
                 req.level,
-                v.geom.inner.diameter,
-                v.geom.inner.metric().distance_units(),
-                0,
+                &v.geom,
                 0,
                 v.basis_metadata,
                 v.tied,
                 draw_provenance,
-                HalfLifeStatus::UnattainableRankLevel,
                 BypassReason::UnattainableRankLevel,
-                None,
-                advisories,
             ));
         }
 
