@@ -5,8 +5,8 @@ use crate::basis::{self, positive_blocks, PositiveBlocks};
 use crate::contract::{BasisKind, BasisMetadata};
 use crate::distance::{Distances, Metric, UnitDiameterGeometry};
 use crate::rng::{rng_for_stream, sample_without_replacement, RngStream};
+use crate::threads::{collect_mapped, use_parallel};
 use crate::{checked_len, linalg, CoreError};
-use rayon::prelude::*;
 
 const ROW_TILE: usize = 128;
 
@@ -145,93 +145,53 @@ pub(crate) fn landmark_basis_prepared(
         });
     }
 
-    let pairs = checked_len(&[m, m - 1])? / 2;
-    let samples = subsets.len();
-    let mut sub_distances = crate::zeroed(&[samples, pairs], "landmark pairwise distances")?;
-    if !crate::threads::use_parallel() || samples == 1 {
-        for (block, subset) in sub_distances.chunks_exact_mut(pairs).zip(subsets) {
-            let mut k = 0;
-            for j in 0..m - 1 {
-                for i in j + 1..m {
-                    block[k] = geom.dist_norm(subset[i], subset[j]);
-                    k += 1;
-                }
+    let extend_one = |idx: usize| {
+        let subset = &subsets[idx];
+        let mut dense = crate::zeroed(&[m, m], "landmark distances")?;
+        for j in 0..m - 1 {
+            for i in j + 1..m {
+                let distance = geom.dist_norm(subset[i], subset[j]);
+                dense[i * m + j] = distance;
+                dense[j * m + i] = distance;
             }
         }
-    } else {
-        sub_distances
-            .par_chunks_exact_mut(pairs)
-            .zip(subsets)
-            .for_each(|(block, subset)| {
-                let mut k = 0;
-                for j in 0..m - 1 {
-                    for i in j + 1..m {
-                        block[k] = geom.dist_norm(subset[i], subset[j]);
-                        k += 1;
-                    }
-                }
-            });
-    }
-
-    let extend_one =
-        |(idx, (triangle, subset)): (usize, (&[f64], &Vec<usize>))| -> Result<(Vec<f64>, usize, bool), CoreError> {
-            let mut dense = crate::zeroed(&[m, m], "landmark distances")?;
-            let mut k = 0;
-            for j in 0..m - 1 {
-                for i in j + 1..m {
-                    dense[i * m + j] = triangle[k];
-                    dense[j * m + i] = triangle[k];
-                    k += 1;
-                }
+        // Local Nystrom operator H_r uses m_op = m (= ell).
+        let mut requested = q;
+        let (local, retained) = loop {
+            let local = basis::scpc_basis_with_op_size(&dense, m, c0_norm, requested, m)?;
+            if local.cutoff_tied && requested < m - 1 {
+                requested = (requested * 2).min(m - 1);
+                continue;
             }
-            // Local Nystrom operator H_r uses m_op = m (= ell).
-            let mut requested = q;
-            let (local, retained) = loop {
-                let local = basis::scpc_basis_with_op_size(&dense, m, c0_norm, requested, m)?;
-                if local.cutoff_tied && requested < m - 1 {
-                    requested = (requested * 2).min(m - 1);
-                    continue;
-                }
-                let Some(&retained) = local.candidates.last() else {
-                    let lmax = local.eigenvalues.first().copied().unwrap_or(0.0);
-                    let tau = basis::tau_floor(m);
-                    return Err(CoreError::calibration("unusable Nyström landmark subset").with_message(format!(
+            let Some(&retained) = local.candidates.last() else {
+                let lmax = local.eigenvalues.first().copied().unwrap_or(0.0);
+                let tau = basis::tau_floor(m);
+                return Err(CoreError::calibration("unusable Nyström landmark subset").with_message(format!(
                         "Landmark sample {idx} (l={m}) yielded no complete positive spatial block (lambda_max={lmax:.3e}, tau_floor={tau:.3e}); increase landmarks or use exact SCPC geometry."
                     )));
-                };
-                break (local, retained);
             };
-
-            // Compute U_r A_r^{-1/2} directly from the local eigenbasis (`A_r = diag(lambda_r)`).
-            let weights = scale_local_eigenvectors(
-                m,
-                &local.weights,
-                &local.eigenvalues,
-                requested + 1,
-                retained,
-            )?;
-
-            let projected = project_landmarks(geom, n, subset, &weights, retained, c0_norm, idx)?;
-            Ok((projected, retained, local.more_positive))
+            break (local, retained);
         };
 
-    let projected: Vec<(Vec<f64>, usize, bool)> = if !crate::threads::use_parallel() || samples == 1
-    {
-        sub_distances
-            .chunks_exact(pairs)
-            .zip(subsets)
-            .enumerate()
-            .map(extend_one)
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        sub_distances
-            .par_chunks_exact(pairs)
-            .zip(subsets)
-            .enumerate()
-            .map(extend_one)
-            .collect::<Result<Vec<_>, _>>()?
+        // Compute U_r A_r^{-1/2} directly from the local eigenbasis (`A_r = diag(lambda_r)`).
+        let weights = scale_local_eigenvectors(
+            m,
+            &local.weights,
+            &local.eigenvalues,
+            requested + 1,
+            retained,
+        )?;
+
+        let projected = project_landmarks(geom, n, subset, &weights, retained, c0_norm, idx)?;
+        Ok((projected, retained, local.more_positive))
     };
-    drop(sub_distances);
+
+    let samples = subsets.len();
+    let projected = collect_mapped::<_, _, _, Result<Vec<_>, CoreError>>(
+        0..samples,
+        use_parallel() && samples > 1,
+        extend_one,
+    )?;
 
     let any_local_more_positive = projected.iter().any(|(_, _, more)| *more);
     let total_columns = projected.iter().map(|(_, width, _)| width).sum();
