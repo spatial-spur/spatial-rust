@@ -1305,7 +1305,9 @@ fn half_life_mixture_resolves_the_close_pair_contrast() {
         half_life_mixture_checked(geom.d_min_norm, geom.diameter).unwrap();
     let mixture: f64 = half_life_covariances_from_h(&geom, &basis, 4, &half_lives)
         .unwrap()
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .zip(weights)
         .map(|(omega, weight)| {
             let factor = factor_omega_spectral(omega, 4).unwrap();
