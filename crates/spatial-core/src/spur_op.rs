@@ -1018,9 +1018,7 @@ fn resolve_draws(draws: SpurDraws<'_>, n: usize, q: usize) -> Result<PreparedDra
     })
 }
 
-fn prepare_i0_cal(
-    geom: &UnitDiameterGeometry<'_>,
-) -> Result<(DecayMesh, f64, f64, bool), CoreError> {
+fn prepare_i0_cal(geom: &UnitDiameterGeometry<'_>) -> Result<(DecayMesh, f64, f64), CoreError> {
     let floor = geom.colocation_fraction;
     if floor > RHO_I0_MAX {
         return Err(
@@ -1035,13 +1033,13 @@ fn prepare_i0_cal(
     } else {
         DecayMesh::build(geom, RHO_I0_MAX, true)?
     };
-    let (c_star_norm, c_star_phys, ref_is_inf) = if floor < RHO_I0_REF {
+    let (c_star_norm, c_star_phys) = if floor < RHO_I0_REF {
         let cal_star = crate::calibration::calibrate_geometry(geom, RHO_I0_REF)?;
-        (cal_star.c_norm, cal_star.c_phys, false)
+        (cal_star.c_norm, cal_star.c_phys)
     } else {
-        (f64::INFINITY, f64::INFINITY, true)
+        (f64::INFINITY, f64::INFINITY)
     };
-    Ok((mesh, c_star_norm, c_star_phys, ref_is_inf))
+    Ok((mesh, c_star_norm, c_star_phys))
 }
 
 fn run_spur_i0_from_basis(
@@ -1049,22 +1047,19 @@ fn run_spur_i0_from_basis(
     basis: &SpurBasis,
     p_mat: &[f64],
     draws: &PreparedDraws,
-    (mesh, c_star_norm, c_star_phys, ref_is_inf): &(DecayMesh, f64, f64, bool),
+    (mesh, c_star_norm, c_star_phys): (DecayMesh, f64, f64),
 ) -> Result<SpurI0Output, CoreError> {
     let meta = basis.meta;
     let q = meta.q_effective;
     let n_y = p_mat.len() / q;
-    let (c_star_norm, c_star_phys, ref_is_inf) = (*c_star_norm, *c_star_phys, *ref_is_inf);
     let mut advisories = AdvisoryFlags::for_basis(&meta);
     let om_star = geom.projected_omega_from_mr(c_star_norm, &basis.mr, q)?;
     let ho_f = factor_omega_spectral(&om_star, q)?;
     let bm_f = factor_omega_spectral(&basis.om_bm, q)?;
 
-    let mesh_is_exact: Vec<bool> = (0..mesh.rates_norm.len())
-        .map(|_| false)
-        .chain(std::iter::once(true))
-        .collect();
     let m_pts = mesh.total_points();
+    let mut mesh_is_exact = vec![false; m_pts];
+    mesh_is_exact[m_pts - 1] = true;
 
     // Pre-tuning shape equivalence check (`spur.md` §7), else 20-candidate bounded strength tuning.
     let (lr, w_a, tune_power, tune_status, tune_evals, ha_f_opt) =
@@ -1191,10 +1186,10 @@ fn run_spur_i0_from_basis(
         all_directions: meta.all_positive_directions_used.unwrap_or(false),
         pvalue_mat,
         cvalue_mat,
-        rho_grid: mesh.achieved_avc.clone(),
+        rho_grid: mesh.achieved_avc,
         tied: meta.retained_tie_count > 0,
-        mesh_rates_norm: mesh.rates_norm.clone(),
-        mesh_rates_phys: mesh.rates_phys.clone(),
+        mesh_rates_norm: mesh.rates_norm,
+        mesh_rates_phys: mesh.rates_phys,
         mesh_is_exact_limit: mesh_is_exact,
         mesh_exceedances,
         max_exceedance_count,
@@ -1205,14 +1200,14 @@ fn run_spur_i0_from_basis(
         alternative_strength: w_a,
         reference_c_star_norm: c_star_norm,
         reference_c_star_phys: c_star_phys,
-        reference_is_exact_limit: ref_is_inf,
+        reference_is_exact_limit: c_star_norm.is_infinite(),
         calibration_status,
         tuning_status,
         tuning_candidates_evaluated: tune_evals.len(),
         tuning_evaluations: tune_evals,
         basis_metadata: meta,
         draw_provenance: draws.provenance,
-        mesh_summary: mesh.summary.clone(),
+        mesh_summary: mesh.summary,
         advisory_flags: advisories,
     })
 }
@@ -1467,7 +1462,7 @@ fn run_spur<T: Send>(
 
 pub fn run_spur_i0(req: &SpurRequest<'_>) -> Result<SpurI0Output, CoreError> {
     run_spur(req, false, |g, b, p, d| {
-        run_spur_i0_from_basis(g, b, p, d, &prepare_i0_cal(g)?)
+        run_spur_i0_from_basis(g, b, p, d, prepare_i0_cal(g)?)
     })
 }
 
@@ -1477,7 +1472,7 @@ pub fn run_spur_i1(req: &SpurRequest<'_>) -> Result<SpurI1Output, CoreError> {
 
 pub fn run_spur_i0_resid(req: &SpurRequest<'_>) -> Result<SpurI0Output, CoreError> {
     run_spur(req, true, |g, b, p, d| {
-        run_spur_i0_from_basis(g, b, p, d, &prepare_i0_cal(g)?)
+        run_spur_i0_from_basis(g, b, p, d, prepare_i0_cal(g)?)
     })
 }
 
@@ -1527,16 +1522,17 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
         drop(decomposition);
 
         let i0_cal = prepare_i0_cal(&geom)?;
-        let diagnostics = |basis: &SpurBasis, design: Option<&[f64]>| -> Result<_, CoreError> {
-            let p = prepare_y_projections(req.y, req.n, 1, &basis.basis_r, req.q, design)?;
-            Ok((
-                run_spur_i0_from_basis(&geom, basis, &p, &draws, &i0_cal)?,
-                run_spur_i1_from_basis(&geom, basis, &p, &draws)?,
-            ))
-        };
-        let (i0, i1) = diagnostics(&lbm, None)?;
+        let diagnostics =
+            |basis: &SpurBasis, design: Option<&[f64]>, i0_cal| -> Result<_, CoreError> {
+                let p = prepare_y_projections(req.y, req.n, 1, &basis.basis_r, req.q, design)?;
+                Ok((
+                    run_spur_i0_from_basis(&geom, basis, &p, &draws, i0_cal)?,
+                    run_spur_i1_from_basis(&geom, basis, &p, &draws)?,
+                ))
+            };
+        let (i0, i1) = diagnostics(&lbm, None, i0_cal.clone())?;
         let resid = prepare_resid_basis(&geom, &design, req.q)?;
-        let (i0resid, i1resid) = diagnostics(&resid, Some(&design))?;
+        let (i0resid, i1resid) = diagnostics(&resid, Some(&design), i0_cal)?;
 
         Ok(SpurPipelineOutput {
             i0,
