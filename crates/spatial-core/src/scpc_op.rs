@@ -574,22 +574,6 @@ fn validate_prepared_request(req: &ScpcRequest<'_>) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn trim_basis_columns(
-    weights: &[f64],
-    n: usize,
-    full_width: usize,
-    width: usize,
-) -> Result<Vec<f64>, CoreError> {
-    let mut wfin = vec![0.0; checked_len(&[n, width])?];
-    for (dst, src) in wfin
-        .chunks_exact_mut(width)
-        .zip(weights.chunks_exact(full_width))
-    {
-        dst.copy_from_slice(&src[..width]);
-    }
-    Ok(wfin)
-}
-
 // SCPC weights are homogeneous within each coefficient. Work in bounded units
 // before projections and restore the score column's units only on its SE.
 fn normalized_columns(values: &[f64], width: usize) -> (Vec<f64>, Vec<f64>) {
@@ -936,8 +920,16 @@ pub(crate) fn run_scpc_prepared(
                 blocks.more_positive,
                 &blocks.ends,
             );
-            let full_width = qmax + 1;
-            let wfin = trim_basis_columns(&weights, n, full_width, q + 1)?;
+            let wfin = if q == qmax {
+                weights
+            } else {
+                let width = q + 1;
+                let mut prefix = Vec::with_capacity(checked_len(&[n, width])?);
+                for row in weights.chunks_exact(qmax + 1) {
+                    prefix.extend_from_slice(&row[..width]);
+                }
+                prefix
+            };
             Ok(ScpcPhaseOne {
                 geom,
                 mesh,
