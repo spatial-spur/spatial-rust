@@ -14,7 +14,7 @@ use crate::distance::Metric;
 use crate::rng::{
     draw_standard_normal_matrix, validate_and_normalize_draws, OwnedHalfLifeDraws, RngStream,
 };
-use crate::threads::{check_native_process, run_with_threads, use_parallel};
+use crate::threads::{check_native_process, collect_mapped, run_with_threads, use_parallel};
 use crate::{linalg, CoreError};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -609,19 +609,7 @@ fn validate_halflife_level(level: f64) -> Result<(), CoreError> {
 }
 
 fn t_to_h(t: f64) -> f64 {
-    if t >= 1.0 {
-        f64::INFINITY
-    } else {
-        t / (1.0 - t)
-    }
-}
-
-fn h_to_phys(h: f64, diameter: f64) -> f64 {
-    if h.is_infinite() {
-        f64::INFINITY
-    } else {
-        h * diameter
-    }
+    t / (1.0 - t)
 }
 
 fn make_component(
@@ -633,8 +621,8 @@ fn make_component(
 ) -> HalfLifeComponent {
     let h_lo_norm = t_to_h(t_lo);
     let h_hi_norm = t_to_h(t_hi);
-    let h_lo_phys = h_to_phys(h_lo_norm, diameter);
-    let h_hi_phys = h_to_phys(h_hi_norm, diameter);
+    let h_lo_phys = h_lo_norm * diameter;
+    let h_hi_phys = h_hi_norm * diameter;
     let upper_is_inf = t_hi >= 1.0;
     HalfLifeComponent {
         t_lo,
@@ -823,24 +811,7 @@ fn validate_halflife_eligibility<'a>(
 }
 
 fn factor_omegas(oms: &[Vec<f64>], q: usize) -> Result<Vec<SpectralFactor>, CoreError> {
-    if !use_parallel() {
-        oms.iter().map(|om| factor_omega_spectral(om, q)).collect()
-    } else {
-        oms.par_iter()
-            .map(|om| factor_omega_spectral(om, q))
-            .collect()
-    }
-}
-
-fn dedup_missing(hs: &[f64], map: &BTreeMap<u64, usize>) -> Vec<f64> {
-    let mut missing = Vec::new();
-    for &h in hs {
-        let bits = canonical_h_bits(h);
-        if !map.contains_key(&bits) && !missing.iter().any(|&x| canonical_h_bits(x) == bits) {
-            missing.push(h);
-        }
-    }
-    missing
+    collect_mapped(oms, use_parallel(), |om| factor_omega_spectral(om, q))
 }
 
 impl<'a> PreparedHalfLife<'a> {
@@ -1181,8 +1152,16 @@ impl<'a> PreparedHalfLife<'a> {
         Ok(exceed)
     }
 
-    fn ensure_cached(&mut self, hs: &[f64]) -> Result<(), CoreError> {
-        let missing = dedup_missing(hs, &self.point_cache);
+    fn ensure_cached(&mut self, hs: impl IntoIterator<Item = f64>) -> Result<(), CoreError> {
+        let mut missing = Vec::new();
+        for h in hs {
+            let bits = canonical_h_bits(h);
+            if !self.point_cache.contains_key(&bits)
+                && !missing.iter().any(|&x| canonical_h_bits(x) == bits)
+            {
+                missing.push(h);
+            }
+        }
         if missing.is_empty() {
             return Ok(());
         }
@@ -1240,7 +1219,7 @@ impl<'a> PreparedHalfLife<'a> {
 
     #[cfg(test)]
     pub(super) fn evaluate_h_batch(&mut self, hs: &[f64]) -> Result<Vec<usize>, CoreError> {
-        self.ensure_cached(hs)?;
+        self.ensure_cached(hs.iter().copied())?;
         Ok(hs
             .iter()
             .map(|&h| self.point_cache[&canonical_h_bits(h)])
@@ -1266,7 +1245,7 @@ impl<'a> PreparedHalfLife<'a> {
         } else {
             h0_norm / (1.0 + h0_norm)
         };
-        let h0_phys = h_to_phys(h0_norm, diameter);
+        let h0_phys = h0_norm * diameter;
         let b = self.draws.provenance.b_inference;
         let (exceedance_count, pvalue, accepted, bypass_reason, extra_flag) =
             if self.uninformative_within_profile {
@@ -1278,7 +1257,7 @@ impl<'a> PreparedHalfLife<'a> {
                     Some(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE),
                 )
             } else {
-                self.ensure_cached(&[h0_norm])?;
+                self.ensure_cached([h0_norm])?;
                 let count = self.point_cache[&canonical_h_bits(h0_norm)];
                 (
                     Some(count),
@@ -1338,14 +1317,14 @@ impl<'a> PreparedHalfLife<'a> {
             .with(AdvisoryFlags::HEURISTIC_CONFIDENCE_SET);
 
         let (t_init, h_init) = half_life_search_grid_060(self.geom.d_min_norm)?;
-        self.ensure_cached(&h_init)?;
+        self.ensure_cached(h_init.iter().copied())?;
 
         let mut trace = Vec::with_capacity(t_init.len());
         let to_entry =
             |t: f64, h_norm: f64, count: usize, stage: HalfLifeTraceStage| HalfLifeTraceEntry {
                 t,
                 h_norm,
-                h_phys: h_to_phys(h_norm, diameter),
+                h_phys: h_norm * diameter,
                 exceedance_count: Some(count),
                 b_draws: b,
                 pvalue: Some((count + 1) as f64 / (b + 1) as f64),
@@ -1375,24 +1354,23 @@ impl<'a> PreparedHalfLife<'a> {
             .collect();
         trace.reserve_exact(transitions.len() * HALFLIFE_BISECTION_STEPS);
 
-        for _step in 0..HALFLIFE_BISECTION_STEPS {
-            let mut step_hs = Vec::with_capacity(transitions.len());
-            for &mut (_, _, lo, hi, _) in &mut transitions {
+        let mut midpoints = Vec::with_capacity(transitions.len());
+        for _ in 0..HALFLIFE_BISECTION_STEPS {
+            midpoints.clear();
+            for &(_, _, lo, hi, _) in &transitions {
                 let mid = 0.5 * (lo + hi);
                 if mid <= lo || mid >= hi || !mid.is_finite() {
                     return Err(CoreError::numerical_accuracy(
                         "half-life t-bisection midpoint collapsed before 20 steps",
                     ));
                 }
-                step_hs.push(t_to_h(mid));
+                midpoints.push((mid, t_to_h(mid)));
             }
-            self.ensure_cached(&step_hs)?;
-            for &mut (_, _, ref mut lo, ref mut hi, left_acc) in &mut transitions {
-                let mid = 0.5 * (*lo + *hi);
-                let h_mid = t_to_h(mid);
-                let cnt = self.point_cache[&canonical_h_bits(h_mid)];
-                let entry = to_entry(mid, h_mid, cnt, HalfLifeTraceStage::Bisection);
-                if entry.accepted == left_acc {
+            self.ensure_cached(midpoints.iter().map(|&(_, h)| h))?;
+            for ((_, _, lo, hi, left_acc), &(mid, h)) in transitions.iter_mut().zip(&midpoints) {
+                let cnt = self.point_cache[&canonical_h_bits(h)];
+                let entry = to_entry(mid, h, cnt, HalfLifeTraceStage::Bisection);
+                if entry.accepted == *left_acc {
                     *lo = mid;
                 } else {
                     *hi = mid;
@@ -1412,8 +1390,8 @@ impl<'a> PreparedHalfLife<'a> {
                     final_t_hi: fin_hi,
                     h_lo_norm,
                     h_hi_norm,
-                    h_lo_phys: h_to_phys(h_lo_norm, diameter),
-                    h_hi_phys: h_to_phys(h_hi_norm, diameter),
+                    h_lo_phys: h_lo_norm * diameter,
+                    h_hi_phys: h_hi_norm * diameter,
                     left_accepted: left_acc,
                     bisection_steps: HALFLIFE_BISECTION_STEPS,
                 }
