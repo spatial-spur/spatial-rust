@@ -514,7 +514,7 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
     let geometry = UnitDiameterGeometry::for_spur(&coords_col, 5, 2, Metric::Euclidean).unwrap();
     let mut sigma: Vec<f64> = geometry.dense_brownian().unwrap();
     double_demean(&mut sigma, 5);
-    let pairs = basis::dense_eigenpairs(&mut sigma, 5, 5).unwrap();
+    let pairs = basis::dense_eigen(&mut sigma, 5, 5).unwrap();
     let mut h = [0.0; 25];
     let mut rank = 0;
     for (vector, &val) in pairs.vectors.as_chunks::<5>().0.iter().zip(&pairs.values) {
@@ -2045,8 +2045,7 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
     let geom_big =
         UnitDiameterGeometry::for_spur(&coords_big, n_big, 2, Metric::Euclidean).unwrap();
     let decomp =
-        crate::basis::dense_eigenpairs(&mut geom_big.sigma_lbm_dm().unwrap(), n_big, n_big)
-            .unwrap();
+        crate::basis::dense_eigen(&mut geom_big.sigma_lbm_dm().unwrap(), n_big, n_big).unwrap();
     let (r_pipe, _) =
         select_leading_subspace(&decomp.values, &decomp.vectors, None, &geom_big, q_big).unwrap();
     let (r_ind, _) =

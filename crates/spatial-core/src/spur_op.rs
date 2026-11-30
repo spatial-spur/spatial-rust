@@ -423,7 +423,7 @@ impl SpectralFactor {
 pub(super) fn factor_omega_spectral(raw: &[f64], q: usize) -> Result<SpectralFactor, CoreError> {
     let (shape, _) = normalize_trace_shape(raw, q)?;
     let mut work = shape.clone();
-    let eigen = basis::dense_eigenpairs(&mut work, q, q)?;
+    let eigen = basis::dense_eigen(&mut work, q, q)?;
     let lmax = eigen.values[0];
     if !lmax.is_finite() || lmax <= 0.0 {
         return Err(CoreError::degenerate(
@@ -1501,7 +1501,7 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
         let geom = UnitDiameterGeometry::for_spur(req.coords, req.n, req.d, req.metric)?;
         let mut sigdm_lbm = geom.sigma_lbm_dm()?;
         // Solve the Brownian eigensystem once for both LBM inference and LBM-GLS whitening.
-        let decomposition = basis::dense_eigenpairs(&mut sigdm_lbm, req.n, req.n)?;
+        let decomposition = basis::dense_eigen(&mut sigdm_lbm, req.n, req.n)?;
         drop(sigdm_lbm);
         let lbm = prepare_lbm_basis(
             &geom,

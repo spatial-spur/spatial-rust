@@ -209,7 +209,7 @@ pub fn run_spur_transform_detailed(
                 .ok_or_else(|| CoreError::invalid_input("lbmgls transform requires coordinates"))?;
             let geom = UnitDiameterGeometry::new(coords, n, req.d, req.metric, false)?;
             let mut sigdm = geom.sigma_lbm_dm()?;
-            let pairs = basis::dense_eigenpairs(&mut sigdm, n, n)?;
+            let pairs = basis::dense_eigen(&mut sigdm, n, n)?;
             drop(sigdm);
             let (values, rank) = apply_lbmgls_eigen_with_rank(&pairs, n, req.y, req.n_y)?;
             Ok(SpurTransformOutput {

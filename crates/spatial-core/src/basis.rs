@@ -182,7 +182,7 @@ fn leading_eigenpairs(
             });
         }
     }
-    let mut pairs = dense_eigenpairs(covariance.to_mut(), n, (q + 1).min(n))?;
+    let mut pairs = dense_eigen(covariance.to_mut(), n, (q + 1).min(n))?;
     let tied = has_tied_values(&pairs.values, m_op);
     let next_value = pairs.values.get(q).copied();
     pairs.values.truncate(q);
@@ -339,8 +339,9 @@ fn has_tied_values(values: &[f64], m_op: usize) -> bool {
     values.windows(2).any(|pair| pair[0] - pair[1] <= tolerance)
 }
 
-pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
-    if q > n || a.len() < checked_len(&[n, n])? {
+/// Diagonalize a square matrix. A full solve takes the buffer for its eigenvectors.
+pub(crate) fn dense_eigen(a: &mut Vec<f64>, n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
+    if q > n || a.len() != checked_len(&[n, n])? {
         return Err(CoreError::invalid_input(
             "symmetric eigenproblem dimensions do not match",
         ));
@@ -361,10 +362,8 @@ pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eige
 }
 
 #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
+fn dense_eigenpairs_backend(a: &mut Vec<f64>, n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
     let n_i32 = i32::try_from(n)
-        .map_err(|_| CoreError::invalid_input("matrix dimension exceeds LAPACK i32 range"))?;
-    let q_i32 = i32::try_from(q)
         .map_err(|_| CoreError::invalid_input("matrix dimension exceeds LAPACK i32 range"))?;
     let mut values = crate::zeroed(&[n], "eigenvalues")?;
     let alloc_ints = |len: usize, msg: &'static str| -> Result<Vec<i32>, CoreError> {
@@ -385,7 +384,7 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
         let support = alloc_ints(support_len, "eigensolver support allocation failed")?;
         (vectors, support)
     };
-    let lower = n_i32 - q_i32 + 1;
+    let lower = n_i32 - q as i32 + 1;
     let mut found = 0;
     let mut decompose = |work: &mut [f64], lwork: i32, iwork: &mut [i32], liwork: i32| {
         let mut status = 0;
@@ -480,12 +479,8 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
         ));
     }
     if full {
-        values.reverse();
-        let mut vectors = crate::zeroed(&[n, n], "eigenvectors")?;
-        for j in 0..n {
-            vectors[(n - 1 - j) * n..(n - j) * n].copy_from_slice(&a[j * n..(j + 1) * n]);
-        }
-        return Ok(Eigenpairs { values, vectors });
+        // DSYEVD writes column-major eigenvectors into the input, one contiguous vector each.
+        vectors = std::mem::take(a);
     }
     values.truncate(q);
     values.reverse();
@@ -497,7 +492,7 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
 }
 
 #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
-fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
+fn dense_eigenpairs_backend(a: &mut Vec<f64>, n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
     let par = linalg::faer_par();
     let a_view = faer::MatRef::from_row_major_slice(&a[..n * n], n, n);
     let mut u = faer::Mat::<f64>::zeros(n, n);
@@ -523,16 +518,15 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_unstable_by(|&i, &j| diag[j].total_cmp(&diag[i]));
     let values: Vec<f64> = order[..q].iter().map(|&idx| diag[idx]).collect();
-    let mut vectors = Vec::with_capacity(q * n);
+    let mut vectors = if q == n {
+        std::mem::take(a)
+    } else {
+        Vec::new()
+    };
+    vectors.clear();
+    vectors.reserve_exact(q * n);
     for &idx in &order[..q] {
-        let col = u.col(idx);
-        if let Some(slice) = col.try_as_col_major().map(|c| c.as_slice()) {
-            vectors.extend_from_slice(slice);
-        } else {
-            for row in 0..n {
-                vectors.push(col[row]);
-            }
-        }
+        vectors.extend_from_slice(u.col_as_slice(idx));
     }
     Ok(Eigenpairs { values, vectors })
 }
@@ -732,7 +726,7 @@ fn partial_eigenvectors(
             }
         }
 
-        let ritz = dense_eigenpairs(&mut projected, steps, retained)?;
+        let ritz = dense_eigen(&mut projected, steps, retained)?;
         let row_major_coefficients: Vec<_> = (0..steps)
             .flat_map(|i| {
                 ritz.vectors
@@ -859,7 +853,7 @@ mod tests {
             }
         }
         let orig = a.clone();
-        let pairs = dense_eigenpairs(&mut a, n, n).unwrap();
+        let pairs = dense_eigen(&mut a, n, n).unwrap();
         assert_eq!(pairs.values.len(), n);
         assert_eq!(pairs.vectors.len(), n * n);
         for w in pairs.values.windows(2) {
@@ -914,17 +908,18 @@ mod tests {
 
     #[test]
     fn dense_eigenpairs_validates_dimensions_and_base_cases() {
-        let mut empty = [];
-        let zero = dense_eigenpairs(&mut empty, 0, 0).unwrap();
+        let mut empty = vec![];
+        let zero = dense_eigen(&mut empty, 0, 0).unwrap();
         assert!(zero.values.is_empty() && zero.vectors.is_empty());
 
-        let mut single = [3.5];
-        let one = dense_eigenpairs(&mut single, 1, 1).unwrap();
+        let mut single = vec![3.5];
+        let one = dense_eigen(&mut single, 1, 1).unwrap();
         assert_eq!(one.values, vec![3.5]);
         assert_eq!(one.vectors, vec![1.0]);
 
-        let mut small = [1.0, 0.0, 0.0, 1.0];
-        assert!(dense_eigenpairs(&mut small, 2, 3).is_err());
-        assert!(dense_eigenpairs(&mut small[..3], 2, 1).is_err());
+        let mut small = vec![1.0, 0.0, 0.0, 1.0];
+        assert!(dense_eigen(&mut small, 2, 3).is_err());
+        small.truncate(3);
+        assert!(dense_eigen(&mut small, 2, 1).is_err());
     }
 }
