@@ -30,13 +30,7 @@ pub(crate) fn independence_limit(
     linalg::add_grouped_rows(basis, &locations.ids, width, &mut sums);
     let mut grid = crate::zeroed(&[width, width], "infinite-decay covariance")?;
     linalg::multiply(&sums, &sums, &mut grid, width, n, width, true);
-    for i in 0..width {
-        for j in 0..i {
-            let value = grid[i * width + j].midpoint(grid[j * width + i]);
-            grid[i * width + j] = value;
-            grid[j * width + i] = value;
-        }
-    }
+    linalg::symmetrize(&mut grid, width, f64::midpoint);
     Ok(grid)
 }
 

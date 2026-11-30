@@ -37,6 +37,16 @@ pub(crate) fn center_columns(out: &mut [f64], n: usize, width: usize) {
     }
 }
 
+pub(crate) fn symmetrize(mat: &mut [f64], n: usize, combine: impl Fn(f64, f64) -> f64) {
+    for i in 0..n {
+        for j in 0..i {
+            let value = combine(mat[i * n + j], mat[j * n + i]);
+            mat[i * n + j] = value;
+            mat[j * n + i] = value;
+        }
+    }
+}
+
 #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
 #[link(name = "Accelerate", kind = "framework")]
 extern "C" {

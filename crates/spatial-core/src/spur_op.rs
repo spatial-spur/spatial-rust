@@ -292,17 +292,7 @@ fn double_demean(mat: &mut [f64], n: usize) {
             *v -= row_mean;
         }
     }
-    symmetrize(mat, n);
-}
-
-fn symmetrize(mat: &mut [f64], n: usize) {
-    for i in 0..n {
-        for j in 0..i {
-            let avg = 0.5 * (mat[i * n + j] + mat[j * n + i]);
-            mat[i * n + j] = avg;
-            mat[j * n + i] = avg;
-        }
-    }
+    linalg::symmetrize(mat, n, |a, b| 0.5 * (a + b));
 }
 
 fn residual_project_matrix(src: &[f64], qx: &[f64], n: usize, k_x: usize, q: usize) -> Vec<f64> {
@@ -1383,7 +1373,7 @@ fn prepare_resid_basis(
     linalg::multiply(&sigdm_bm, &basis_r, &mut sig_r, n, n, q, false);
     let mut om_bm = vec![0.0_f64; q * q];
     linalg::multiply(&basis_r, &sig_r, &mut om_bm, q, n, q, true);
-    symmetrize(&mut om_bm, q);
+    linalg::symmetrize(&mut om_bm, q, |a, b| 0.5 * (a + b));
     Ok(SpurBasis {
         basis_r,
         meta,
