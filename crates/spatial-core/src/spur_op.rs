@@ -495,15 +495,6 @@ fn monte_carlo_cutoffs(draws: &mut [f64]) -> Vec<f64> {
         .collect()
 }
 
-struct TuningEvaluator<'a> {
-    q: usize,
-    b_tune: usize,
-    emat_tune: &'a [f64],
-    e_sq: Vec<f64>,
-    ref_factor: &'a SpectralFactor,
-    cutoff_rank: usize,
-}
-
 fn squared_column_norms(emat: &[f64], cols: usize) -> Vec<f64> {
     let mut norms = vec![0.0; cols];
     for row in emat.chunks_exact(cols) {
@@ -553,50 +544,40 @@ fn accumulate_quad_forms(
     (qa, qb)
 }
 
-impl<'a> TuningEvaluator<'a> {
-    fn new(
-        ref_factor: &'a SpectralFactor,
-        emat_tune: &'a [f64],
+impl PreparedDraws {
+    fn tune_strength(
+        &self,
+        reference: &SpectralFactor,
         q: usize,
-        b_tune: usize,
-    ) -> Result<Self, CoreError> {
-        let cutoff_rank = spur_rank_cutoff_index(b_tune, 20).ok_or_else(|| {
+        covariance_at_strength: impl Fn(f64) -> Result<Vec<f64>, CoreError>,
+    ) -> TuningResult {
+        let b = self.b_tune;
+        let cutoff_rank = spur_rank_cutoff_index(b, 20).ok_or_else(|| {
             CoreError::invalid_input("tuning draw count must be at least 19 for a finite 5% cutoff")
         })?;
-        Ok(Self {
-            q,
-            b_tune,
-            emat_tune,
-            e_sq: squared_column_norms(emat_tune, b_tune),
-            ref_factor,
-            cutoff_rank,
+        let e_sq = squared_column_norms(&self.tune, b);
+        bounded_strength_search(|w| {
+            let alt = factor_omega_spectral(&covariance_at_strength(w)?, q)?;
+            // Conservative zero-power rule for equivalent shapes (`spur.md` §5.2).
+            if shape_frob_distance(&reference.shape, &alt.shape) <= SHAPE_FROB_TOL {
+                return Ok(0.0);
+            }
+            let m_null = alt.whiten_coloring(reference, q);
+            let m_alt = reference.whiten_coloring(&alt, q);
+            let (mut null_stats, q0_alt) = accumulate_quad_forms(&m_null, &m_alt, &self.tune, q, b);
+            for (stat, &norm) in null_stats.iter_mut().zip(&e_sq) {
+                *stat = norm / *stat;
+            }
+            let cutoff = *null_stats
+                .select_nth_unstable_by(b - cutoff_rank, f64::total_cmp)
+                .1;
+            let exceed = (0..b).filter(|&k| (q0_alt[k] / e_sq[k]) > cutoff).count();
+            Ok((exceed as f64) / (b as f64))
         })
-    }
-
-    fn eval_power(&self, om_a_raw: &[f64]) -> Result<f64, CoreError> {
-        let (q, b) = (self.q, self.b_tune);
-        let alt = factor_omega_spectral(om_a_raw, q)?;
-        // Conservative zero-power rule if shape agrees with reference within 1e-12 (`spur.md` §5.2).
-        if shape_frob_distance(&self.ref_factor.shape, &alt.shape) <= SHAPE_FROB_TOL {
-            return Ok(0.0);
-        }
-        let m_null = alt.whiten_coloring(self.ref_factor, q);
-        let m_alt = self.ref_factor.whiten_coloring(&alt, q);
-        let (mut null_stats, q0_alt) = accumulate_quad_forms(&m_null, &m_alt, self.emat_tune, q, b);
-        for (stat, &norm) in null_stats.iter_mut().zip(&self.e_sq) {
-            *stat = norm / *stat;
-        }
-        let cutoff = *null_stats
-            .select_nth_unstable_by(b - self.cutoff_rank, f64::total_cmp)
-            .1;
-        let exceed = (0..b)
-            .filter(|&k| (q0_alt[k] / self.e_sq[k]) > cutoff)
-            .count();
-        Ok((exceed as f64) / (b as f64))
     }
 }
 
-type TuningEvaluationList = Vec<(f64, f64)>;
+type TuningResult = Result<(f64, f64, TuningStatus, Vec<(f64, f64)>), CoreError>;
 
 struct SpurBasis {
     basis_r: Vec<f64>,
@@ -609,7 +590,7 @@ struct SpurBasis {
 /// evaluates `w = 1.0`, `w = 0.5`, then up to 19 bisection midpoints (`<= 20` interior candidates).
 fn bounded_strength_search(
     build_shape_and_power: impl Fn(f64) -> Result<f64, CoreError>,
-) -> Result<(f64, f64, TuningStatus, TuningEvaluationList), CoreError> {
+) -> TuningResult {
     let mut evaluated: Vec<(f64, f64)> = Vec::with_capacity(TUNING_MAX_INTERIOR_CANDIDATES + 1);
 
     // 1. Evaluate w = 1.0 (exact strong endpoint) and w = 0.5.
@@ -1073,7 +1054,6 @@ fn run_spur_i0_from_basis(
                 None,
             )
         } else {
-            let tuner = TuningEvaluator::new(&ho_f, &draws.tune, q, draws.b_tune)?;
             let mix_shape = |w: f64| -> Vec<f64> {
                 ho_f.shape
                     .iter()
@@ -1082,7 +1062,7 @@ fn run_spur_i0_from_basis(
                     .collect()
             };
             let (w_a, tune_power, tune_status, tune_evals) =
-                bounded_strength_search(|w| tuner.eval_power(&mix_shape(w)))?;
+                draws.tune_strength(&ho_f, q, |w| Ok(mix_shape(w)))?;
             let ha_f = factor_omega_spectral(&mix_shape(w_a), q)?;
             let lr = eval_observed_lr(&ho_f, &ha_f, p_mat, q, n_y)?;
             let ha_opt =
@@ -1253,11 +1233,8 @@ fn run_spur_i1_from_basis(
         }
     };
 
-    let tuner = TuningEvaluator::new(&ho_f, &draws.tune, q, draws.b_tune)?;
-    let (w_a, tune_power, tune_status, tune_evals) = bounded_strength_search(|w| {
-        let (om_w, _, _) = omega_at_w(w)?;
-        tuner.eval_power(&om_w)
-    })?;
+    let (w_a, tune_power, tune_status, tune_evals) =
+        draws.tune_strength(&ho_f, q, |w| omega_at_w(w).map(|(omega, _, _)| omega))?;
 
     let (om_ha, c_a_norm, alt_is_inf) = omega_at_w(w_a)?;
     let c_a_phys = if alt_is_inf {
