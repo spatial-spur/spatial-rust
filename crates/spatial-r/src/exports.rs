@@ -22,13 +22,14 @@ use crate::r_ffi::{
 use crate::{col_major_to_row_major, parse_r_index_slice, parse_r_nthreads, ScpcError};
 
 unsafe fn wrap_call(body: impl FnOnce() -> Result<SEXP, ScpcError>) -> SEXP {
-    match catch_unwind(AssertUnwindSafe(body)) {
-        Ok(Ok(res)) if !has_unwound() => res,
-        Ok(Ok(_)) => r_nil(),
-        Ok(Err(err)) if !has_unwound() => make_error_obj(&err.message, err.class),
-        Ok(Err(_)) => r_nil(),
-        Err(_) if !has_unwound() => make_error_obj("native spatial Rust call panicked", None),
-        Err(_) => r_nil(),
+    let result = catch_unwind(AssertUnwindSafe(body));
+    if has_unwound() {
+        return r_nil();
+    }
+    match result {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => make_error_obj(&err.message, err.class),
+        Err(_) => make_error_obj("native spatial Rust call panicked", None),
     }
 }
 

@@ -152,11 +152,9 @@ pub unsafe fn as_opt_f64_matrix<'a>(
     sexp: SEXP,
     name: &str,
 ) -> Result<Option<RealMatrixView<'a>>, String> {
-    if is_null(sexp) {
-        Ok(None)
-    } else {
-        Ok(Some(as_f64_matrix(sexp, name)?))
-    }
+    (!is_null(sexp))
+        .then(|| as_f64_matrix(sexp, name))
+        .transpose()
 }
 
 unsafe fn data_slice<'a, T>(ptr: *const T, len: usize, name: &str) -> Result<&'a [T], String> {
@@ -200,11 +198,9 @@ pub unsafe fn as_f64_slice<'a>(sexp: SEXP, name: &str) -> Result<&'a [f64], Stri
 }
 
 pub unsafe fn as_opt_i32_slice<'a>(sexp: SEXP, name: &str) -> Result<Option<&'a [i32]>, String> {
-    if is_null(sexp) {
-        Ok(None)
-    } else {
-        numeric_slice(sexp, name, INTSXP, "an integer vector", sp_r_integer_ro).map(Some)
-    }
+    (!is_null(sexp))
+        .then(|| numeric_slice(sexp, name, INTSXP, "an integer vector", sp_r_integer_ro))
+        .transpose()
 }
 
 pub unsafe fn as_bool(sexp: SEXP, name: &str) -> Result<bool, String> {
@@ -226,11 +222,7 @@ pub unsafe fn as_f64(sexp: SEXP, name: &str) -> Result<f64, String> {
 }
 
 pub unsafe fn as_opt_f64(sexp: SEXP, name: &str) -> Result<Option<f64>, String> {
-    if is_null(sexp) {
-        Ok(None)
-    } else {
-        Ok(Some(as_f64(sexp, name)?))
-    }
+    (!is_null(sexp)).then(|| as_f64(sexp, name)).transpose()
 }
 
 pub unsafe fn as_i32(sexp: SEXP, name: &str) -> Result<i32, String> {
@@ -245,11 +237,7 @@ pub unsafe fn as_i32(sexp: SEXP, name: &str) -> Result<i32, String> {
 }
 
 pub unsafe fn as_opt_i32(sexp: SEXP, name: &str) -> Result<Option<i32>, String> {
-    if is_null(sexp) {
-        Ok(None)
-    } else {
-        Ok(Some(as_i32(sexp, name)?))
-    }
+    (!is_null(sexp)).then(|| as_i32(sexp, name)).transpose()
 }
 
 pub unsafe fn as_opt_uint32(sexp: SEXP, name: &str) -> Result<Option<u32>, String> {
@@ -495,23 +483,17 @@ pub unsafe fn make_named_list(entries: &[(&str, SEXP)]) -> Result<SEXP, String> 
 }
 
 pub unsafe fn make_error_obj(message: &str, class: Option<&str>) -> SEXP {
-    let mut guard = ProtectGuard::new();
-    let Ok(msg_sexp) = make_scalar_str(message).and_then(|s| guard.protect(s)) else {
-        return r_nil();
+    let make_error = || -> Result<SEXP, String> {
+        let mut guard = ProtectGuard::new();
+        let mut protected_string = |text| guard.protect(make_scalar_str(text)?);
+        let message = protected_string(message)?;
+        let class = class
+            .map(protected_string)
+            .transpose()?
+            .unwrap_or_else(|| r_nil());
+        let obj = guard.protect(make_named_list(&[("message", message), ("class", class)])?)?;
+        let _ = set_class(obj, &["spatial_native_error"]);
+        Ok(obj)
     };
-    let cls_sexp = match class {
-        Some(c) => match make_scalar_str(c).and_then(|s| guard.protect(s)) {
-            Ok(s) => s,
-            Err(_) => return r_nil(),
-        },
-        None => r_nil(),
-    };
-    let Ok(obj) = make_named_list(&[("message", msg_sexp), ("class", cls_sexp)]) else {
-        return r_nil();
-    };
-    let Ok(obj) = guard.protect(obj) else {
-        return r_nil();
-    };
-    let _ = set_class(obj, &["spatial_native_error"]);
-    obj
+    make_error().unwrap_or_else(|_| r_nil())
 }

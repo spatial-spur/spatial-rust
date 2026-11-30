@@ -37,10 +37,7 @@ impl From<String> for ScpcError {
 
 impl From<&str> for ScpcError {
     fn from(message: &str) -> Self {
-        Self {
-            message: message.to_string(),
-            class: None,
-        }
+        message.to_string().into()
     }
 }
 
