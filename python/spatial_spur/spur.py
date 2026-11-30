@@ -270,8 +270,10 @@ class PipelineResult:
         )
 
 
-def _draw_blocks(q, nrep, nrep_tune, seed, draws, tuning_draws, *, tune, rng_id=None):
+def _simulation_options(q, nrep, nrep_tune, seed, draws, tuning_draws, *, tune, rng_id=None):
     q = integer(q, "q", 2)
+    inference = tuning = None
+    b_tune = 0
     if draws is None:
         if tuning_draws is not None:
             raise ValueError("Supply both inference and tuning draws for a diagnostic")
@@ -282,30 +284,31 @@ def _draw_blocks(q, nrep, nrep_tune, seed, draws, tuning_draws, *, tune, rng_id=
             )
         seed = integer(seed, "seed", 0, 2**32 - 1)
         nrep = 100_000 if nrep is None else integer(nrep, "nrep", 1)
-        b_tune = (
-            (100_000 if nrep_tune is None else integer(nrep_tune, "nrep_tune", 19)) if tune else 0
-        )
-        return None, None, Simulation(q, nrep, nrep, b_tune, seed, rng_id)
-
-    inference = numeric_matrix(draws, "Inference draws")
-    if inference.shape[0] != q:
-        raise ValueError("Inference draws must have shape (q, nrep)")
-    if nrep is not None and integer(nrep, "nrep", 1) != inference.shape[1]:
-        raise ValueError("nrep does not match the supplied draws")
-    b_inf = inference.shape[1]
+        if tune:
+            b_tune = 100_000 if nrep_tune is None else integer(nrep_tune, "nrep_tune", 19)
+    else:
+        inference = numeric_matrix(draws, "Inference draws")
+        if inference.shape[0] != q:
+            raise ValueError("Inference draws must have shape (q, nrep)")
+        if nrep is not None and integer(nrep, "nrep", 1) != inference.shape[1]:
+            raise ValueError("nrep does not match the supplied draws")
+        nrep = inference.shape[1]
+        seed = rng_id = None
+        if tune:
+            if tuning_draws is None:
+                raise ValueError("Diagnostics require a separate tuning draw block")
+            tuning = numeric_matrix(tuning_draws, "Tuning draws")
+            if tuning.shape[0] != q:
+                raise ValueError("Tuning draws must have q rows")
+            if nrep_tune is not None and integer(nrep_tune, "nrep_tune", 19) != tuning.shape[1]:
+                raise ValueError("nrep_tune does not match the supplied tuning_draws")
+            b_tune = tuning.shape[1]
+        elif tuning_draws is not None:
+            raise ValueError("Half-life uses one supplied draw block")
+    options = {"nrep": nrep, "seed": seed, "draws": inference}
     if tune:
-        if tuning_draws is None:
-            raise ValueError("Diagnostics require a separate tuning draw block")
-        tuning = numeric_matrix(tuning_draws, "Tuning draws")
-        if tuning.shape[0] != q:
-            raise ValueError("Tuning draws must have q rows")
-        if nrep_tune is not None and integer(nrep_tune, "nrep_tune", 19) != tuning.shape[1]:
-            raise ValueError("nrep_tune does not match the supplied tuning_draws")
-        b_tune = tuning.shape[1]
-        return inference, tuning, Simulation(q, b_inf, b_inf, b_tune, None, None)
-    if tuning_draws is not None:
-        raise ValueError("Half-life uses one supplied draw block")
-    return inference, None, Simulation(q, b_inf, b_inf, 0, None, None)
+        options.update(nrep_tune=b_tune, tuning_draws=tuning)
+    return Simulation(q, nrep, nrep, b_tune, seed, rng_id), options
 
 
 def _coordinates(frame, lon, lat, coords_euclidean):
@@ -497,7 +500,7 @@ def spurtest(
     coords, geographic = _coordinates(sample, lon, lat, coords_euclidean)
     if q > max_q:
         raise ValueError("q exceeds the available spatial or residual degrees of freedom")
-    d_inf, d_tune, sim = _draw_blocks(
+    sim, draw_options = _simulation_options(
         q, nrep, nrep_tune, seed, draws, tuning_draws, tune=True, rng_id=execution.get("rng_id")
     )
     compute = {
@@ -510,13 +513,9 @@ def spurtest(
         coords,
         *model_inputs,
         sim.q,
-        nrep=sim.inference_draws,
-        nrep_tune=sim.tuning_draws,
-        seed=sim.seed,
-        draws=d_inf,
-        tuning_draws=d_tune,
         latlong=geographic,
         nthreads=execution["nthreads_requested"],
+        **draw_options,
     )
     out = _diagnostic(test, result, sim, sample.index, geographic, execution)
     _warn_spur_inference(sim.q, sim.inference_draws, [out])
@@ -575,7 +574,7 @@ def _halflife(var, data, spatial, q, nrep, level, normdist, seed, draws, runtime
     coords, geographic = _coordinates(data, *spatial)
     if q >= len(coords):
         raise ValueError("q must be smaller than the fitted sample size")
-    d_inf, _, sim = _draw_blocks(
+    sim, draw_options = _simulation_options(
         q, nrep, None, seed, draws, None, tune=False, rng_id=execution.get("rng_id")
     )
     compute = _native.run_spur_halflife_point if h0_args else _native.run_spur_halflife
@@ -584,13 +583,11 @@ def _halflife(var, data, spatial, q, nrep, level, normdist, seed, draws, runtime
         _response(data, var),
         q,
         *h0_args,
-        nrep=sim.inference_draws,
-        seed=sim.seed,
-        draws=d_inf,
         level=level / 100,
         normdist=normdist,
         latlong=geographic,
         nthreads=execution["nthreads_requested"],
+        **draw_options,
     )
     out.update(level=level, normdist=normdist, simulation=sim, execution=execution)
     return out
@@ -879,7 +876,7 @@ def spur(
     coords, geographic = _coordinates(sample, lon, lat, coords_euclidean)
     if integer(q, "q", 2) > len(coords) - x.shape[1]:
         raise ValueError("q exceeds the residual degrees of freedom")
-    d_inf, d_tune, sim = _draw_blocks(
+    sim, draw_options = _simulation_options(
         q, nrep, nrep_tune, seed, draws, tuning_draws, tune=True, rng_id=execution.get("rng_id")
     )
     out = _native.run_spur_pipeline(
@@ -888,13 +885,9 @@ def spur(
         x,
         sim.q,
         np.column_stack((y, x[:, regressors])),
-        nrep=sim.inference_draws,
-        nrep_tune=sim.tuning_draws,
-        seed=sim.seed,
-        draws=d_inf,
-        tuning_draws=d_tune,
         latlong=geographic,
         nthreads=execution["nthreads_requested"],
+        **draw_options,
     )
     tests = {
         test: _diagnostic(test, out[test], sim, sample.index, geographic, execution)
