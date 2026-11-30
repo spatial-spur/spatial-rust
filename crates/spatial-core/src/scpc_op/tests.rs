@@ -567,7 +567,7 @@ fn identity_covariance_probability_matches_student_t_and_near_zero_tail() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     assert_eq!(out.q, 1);
@@ -662,7 +662,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         cv_tolerance: 0.001,
         nthreads: Some(2),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
 
@@ -730,7 +730,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     assert_eq!(out_one.q, out_euclid.q);
@@ -762,7 +762,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     assert_eq!(out_ys.q, out_euclid.q);
@@ -803,7 +803,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         cv_tolerance: 0.001,
         nthreads: Some(2),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     assert_eq!(out_cs.q, out_euclid.q);
@@ -834,7 +834,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::DegenerateVariance);
@@ -860,7 +860,7 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         cv_tolerance: 0.001,
         nthreads: Some(2),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     assert_eq!(out_geo.q, 18);
@@ -892,7 +892,7 @@ fn exact_scpc_matches_release_score_statistics_bench_1000() {
         cv_tolerance: 0.001,
         nthreads: Some(4),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
 
@@ -1016,7 +1016,7 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     let cv5_int = out_int.scpccvs.as_ref().unwrap()[2];
@@ -1081,7 +1081,7 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     let cv5_no = out_no.scpccvs.as_ref().unwrap()[2];
@@ -1115,7 +1115,7 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     let out_sing = run_scpc(ScpcRequest {
@@ -1138,7 +1138,7 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     for (a, b) in out_none.scpcstats.iter().zip(out_sing.scpcstats.iter()) {
@@ -1275,7 +1275,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     let out_dum_ols = run_scpc(ScpcRequest {
@@ -1298,7 +1298,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     assert_eq!(out_fe_ols.q, out_dum_ols.q);
@@ -1390,7 +1390,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         cv_tolerance: 0.001,
         nthreads: Some(2),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     let out_dum_ols_c = run_scpc(ScpcRequest {
@@ -1413,7 +1413,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         cv_tolerance: 0.001,
         nthreads: Some(2),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     for (a, b) in out_fe_ols_c
@@ -1538,7 +1538,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         cv_tolerance: 0.001,
         nthreads: Some(2),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     let out_dum_iv_c = run_scpc(ScpcRequest {
@@ -1561,7 +1561,7 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         cv_tolerance: 0.001,
         nthreads: Some(2),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     assert_eq!(out_fe_iv_c.q, out_dum_iv_c.q);
@@ -1626,7 +1626,7 @@ fn nystrom_conditional_results_follow_the_coefficient_across_subsets_and_order()
             cv_tolerance: 0.001,
             nthreads: Some(1),
             raw_ols: None,
-            mode: ScpcMode::Nystrom {
+            mode: ScpcGeometry::Nystrom {
                 seed: 1,
                 landmarks: 100,
                 samples: 3,
@@ -1695,7 +1695,7 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
             cv_tolerance: 0.001,
             nthreads: Some(1),
             raw_ols: None,
-            mode: ScpcMode::Nystrom {
+            mode: ScpcGeometry::Nystrom {
                 seed: 1,
                 landmarks: 1000,
                 samples: 20,
@@ -1723,7 +1723,7 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
             cv_tolerance: 0.001,
             nthreads: Some(4),
             raw_ols: None,
-            mode: ScpcMode::Nystrom {
+            mode: ScpcGeometry::Nystrom {
                 seed: 1,
                 landmarks: 1000,
                 samples: 20,
@@ -1804,7 +1804,7 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Nystrom {
+        mode: ScpcGeometry::Nystrom {
             seed: 1,
             landmarks: 1000,
             samples: 20,
@@ -1831,7 +1831,7 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
         cv_tolerance: 0.001,
         nthreads: Some(4),
         raw_ols: None,
-        mode: ScpcMode::Nystrom {
+        mode: ScpcGeometry::Nystrom {
             seed: 1,
             landmarks: 1000,
             samples: 20,
@@ -1926,7 +1926,7 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
 
@@ -1956,7 +1956,7 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
 
@@ -2252,7 +2252,7 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         cv_tolerance: 1e-4,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     assert!(
@@ -2302,7 +2302,7 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         cv_tolerance: 1e-4,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     let dm = distance_matrix(&sites, 6, 2, Metric::Euclidean).unwrap();
@@ -2378,7 +2378,7 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     })
     .unwrap();
     assert!(
@@ -2410,7 +2410,7 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
         cv_tolerance: 0.001,
         nthreads: Some(1),
         raw_ols: None,
-        mode: ScpcMode::Nystrom {
+        mode: ScpcGeometry::Nystrom {
             seed: 1,
             landmarks: 60,
             samples: 2,

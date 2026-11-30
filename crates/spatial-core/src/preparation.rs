@@ -1,6 +1,6 @@
 //! Regression-side preparation for exact and Nyström SCPC. All matrices are row-major.
 
-use crate::scpc_op::{run_scpc_prepared, Residualize, ScpcMode, ScpcRequest};
+use crate::scpc_op::{run_scpc_prepared, Residualize, ScpcRequest};
 use crate::{
     checked_len, linalg, nystrom::normalize_coords, AdvisoryFlags, CoreError, Metric, ScpcOutput,
 };
@@ -822,16 +822,11 @@ pub fn run_fitted_scpc(
         raw_ols,
         cv_tolerance: options.cv_tolerance,
         nthreads: options.nthreads,
-        mode: ScpcMode::Exact,
+        mode: options.geometry,
     };
-    let ScpcGeometry::Nystrom {
-        seed,
-        landmarks,
-        samples,
-    } = options.geometry
-    else {
+    if options.geometry == ScpcGeometry::Exact {
         return run_scpc_prepared(request, residualize).map(add_rank_advisory);
-    };
+    }
     let (coords, perm) = normalize_coords(coords, n, d, metric)?;
     let wj: Vec<_> = perm
         .iter()
@@ -850,11 +845,6 @@ pub fn run_fitted_scpc(
             coords: &coords,
             wj: &wj,
             cluster_id: Some(cluster_ids.as_deref().unwrap_or(&inverse)),
-            mode: ScpcMode::Nystrom {
-                seed,
-                landmarks,
-                samples,
-            },
             ..request
         },
         residualize,

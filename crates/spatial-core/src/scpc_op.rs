@@ -9,6 +9,7 @@ use crate::distance::{Locations, Metric, UnitDiameterGeometry};
 use crate::linalg::{self, TailKind};
 use crate::mesh::DecayMesh;
 use crate::nystrom::{generate_landmarks, landmark_basis_prepared};
+use crate::preparation::ScpcGeometry;
 use crate::threads::{collect_mapped, run_with_threads, use_parallel};
 use crate::{checked_len, CoreError};
 use rayon::prelude::*;
@@ -19,17 +20,6 @@ use probability::{CriticalSolution, ProbabilityFamily, ProbabilityWorkspace};
 const EXTRA_CV_LEVELS: [f64; 3] = [0.32, 0.10, 0.01];
 const SCALE_REL_TOL: f64 = 1e-12;
 const INITIAL_PREFIX_LIMIT: usize = 20;
-
-/// Selection between exact dense eigendecomposition and landmark Nyström approximation.
-#[derive(Clone, Copy)]
-pub(crate) enum ScpcMode {
-    Exact,
-    Nystrom {
-        seed: u32,
-        landmarks: usize,
-        samples: usize,
-    },
-}
 
 /// Complete internal input bundle for exact or Nyström SCPC inference.
 ///
@@ -54,7 +44,7 @@ pub(crate) struct ScpcRequest<'a> {
     pub(crate) raw_ols: Option<(&'a [f64], usize, &'a [f64])>,
     pub(crate) cv_tolerance: f64,
     pub(crate) nthreads: Option<usize>,
-    pub(crate) mode: ScpcMode,
+    pub(crate) mode: ScpcGeometry,
 }
 
 /// Output of exact and approximate SCPC inference.
@@ -247,7 +237,7 @@ fn build_conditional_basis(
         raw_ols: None,
         cv_tolerance: 0.001,
         nthreads: None,
-        mode: ScpcMode::Exact,
+        mode: ScpcGeometry::Exact,
     };
     conditional_basis(wfin, q, &common, xj, xjs, col_j, None)
 }
@@ -905,23 +895,18 @@ pub(crate) fn run_scpc_prepared(
     // and finiteness of the influence and direction arrays before this call.
     validate_prepared_request(&common)?;
     let n = common.n;
-    if let ScpcMode::Nystrom {
-        landmarks, samples, ..
-    } = common.mode
-    {
-        if landmarks < 2 || samples == 0 {
-            return Err(CoreError::invalid_input(
-                "invalid Nystrom landmark or sampling parameters",
-            ));
-        }
-    }
     let (exact, q_limit, subsets_opt) = match common.mode {
-        ScpcMode::Exact => (true, n - 1, None),
-        ScpcMode::Nystrom {
+        ScpcGeometry::Exact => (true, n - 1, None),
+        ScpcGeometry::Nystrom {
             seed,
             landmarks,
             samples,
         } => {
+            if landmarks < 2 || samples == 0 {
+                return Err(CoreError::invalid_input(
+                    "invalid Nystrom landmark or sampling parameters",
+                ));
+            }
             let m = landmarks.min(n);
             (false, m - 1, Some(generate_landmarks(n, m, samples, seed)?))
         }
