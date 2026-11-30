@@ -1271,6 +1271,8 @@ fn half_life_mixture_has_exact_mean_and_weights() {
     let (half_lives, weights, panels) = half_life_mixture_checked(1e-8, 1.0).unwrap();
     assert!((1..=64).contains(&panels));
     assert!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+    // Rounding the outer weight differently can change near-tied Monte Carlo ranks.
+    assert_eq!(weights.last(), Some(&(0.06667134430868787 / 4.0)));
     let mean = half_lives
         .iter()
         .zip(weights)
