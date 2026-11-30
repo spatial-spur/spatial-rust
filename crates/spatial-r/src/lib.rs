@@ -9,13 +9,8 @@ use spatial_core::{CoreError, ErrorKind};
 
 fn core_err(err: CoreError) -> String {
     match err.kind() {
-        ErrorKind::InvalidInput | ErrorKind::TiedEigenspace => err.message().to_string(),
-        ErrorKind::UnsupportedCase => format!("unsupported case: {}", err.message()),
-        ErrorKind::CalibrationFailed => format!("calibration failed: {}", err.message()),
-        ErrorKind::DegenerateVariance => format!("degenerate variance: {}", err.message()),
-        ErrorKind::ResourceLimit => format!("resource limit: {}", err.message()),
-        ErrorKind::NumericalAccuracy => format!("numerical accuracy: {}", err.message()),
-        ErrorKind::InternalFailure => format!("internal failure: {}", err.message()),
+        ErrorKind::InvalidInput | ErrorKind::TiedEigenspace => err.message.into_owned(),
+        kind => format!("{}: {}", kind.as_str(), err.message()),
     }
 }
 

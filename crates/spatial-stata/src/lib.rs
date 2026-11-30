@@ -4,31 +4,18 @@ mod fitted;
 mod spur_stata;
 mod stata_spi;
 
+use spatial_core::CoreError;
 #[cfg(test)]
 use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
 };
-use spatial_core::{CoreError, ErrorKind};
 use stata_spi::{error, STATA_ERR, STATA_OK};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-fn error_kind_label(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::InvalidInput => "invalid input",
-        ErrorKind::UnsupportedCase => "unsupported case",
-        ErrorKind::TiedEigenspace => "tied eigenspace",
-        ErrorKind::CalibrationFailed => "calibration failed",
-        ErrorKind::DegenerateVariance => "degenerate variance",
-        ErrorKind::ResourceLimit => "resource limit",
-        ErrorKind::NumericalAccuracy => "numerical accuracy",
-        ErrorKind::InternalFailure => "internal failure",
-    }
-}
-
 pub(crate) fn format_core_error(err: CoreError) -> String {
-    format!("{}: {}", error_kind_label(err.kind()), err.message())
+    format!("{}: {}", err.kind().as_str(), err.message())
 }
 
 pub(crate) fn parse_bool_flag(raw: &str, name: &str) -> Result<bool, String> {

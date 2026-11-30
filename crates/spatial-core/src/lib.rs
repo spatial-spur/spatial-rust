@@ -61,10 +61,11 @@ pub const fn linalg_provider() -> &'static str {
 use std::fmt;
 
 macro_rules! error_kinds {
-    ($(#[$meta:meta])* $($kind:ident => $constructor:ident),+ $(,)?) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum ErrorKind { $($kind),+ }
+    ($(#[$meta:meta])* $($kind:ident => $constructor:ident, $label:literal);+ $(;)?) => {
+        crate::contract::labeled_enum! {
+            $(#[$meta])*
+            ErrorKind { $($kind => $label),+ }
+        }
 
         impl CoreError {
             $(pub const fn $constructor(message: &'static str) -> Self {
@@ -77,14 +78,14 @@ macro_rules! error_kinds {
 error_kinds! {
     /// Categorized error kind so host adapters can distinguish recoverable states
     /// (e.g. tied eigenspaces, degenerate variance, calibration failure) from bugs.
-    InvalidInput => invalid_input,
-    UnsupportedCase => unsupported,
-    TiedEigenspace => tied,
-    CalibrationFailed => calibration,
-    DegenerateVariance => degenerate,
-    ResourceLimit => resource_limit,
-    NumericalAccuracy => numerical_accuracy,
-    InternalFailure => internal,
+    InvalidInput => invalid_input, "invalid input";
+    UnsupportedCase => unsupported, "unsupported case";
+    TiedEigenspace => tied, "tied eigenspace";
+    CalibrationFailed => calibration, "calibration failed";
+    DegenerateVariance => degenerate, "degenerate variance";
+    ResourceLimit => resource_limit, "resource limit";
+    NumericalAccuracy => numerical_accuracy, "numerical accuracy";
+    InternalFailure => internal, "internal failure";
 }
 
 /// A numerical input or calculation error, translated by each host adapter.
