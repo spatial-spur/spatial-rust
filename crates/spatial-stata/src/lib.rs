@@ -1049,8 +1049,7 @@ mod tests {
         let (scores, _) =
             spatial_core::preparation::regression_scores(&design.x, &u_orth, p, None).unwrap();
         assert!(
-            fitted::verify_normal_equations(&scores, &u_orth, &design.x, &b, false, 0.0, n, p)
-                .is_ok()
+            fitted::verify_normal_equations(&scores, &u_orth, &design.x, &b, false, 0.0).is_ok()
         );
 
         // Swapping two elements preserves RSS = sum(u_orth^2) identically while breaking X'u = 0.
@@ -1058,17 +1057,9 @@ mod tests {
         u_stale.swap(0, 1);
         let (stale_scores, _) =
             spatial_core::preparation::regression_scores(&design.x, &u_stale, p, None).unwrap();
-        let err = fitted::verify_normal_equations(
-            &stale_scores,
-            &u_stale,
-            &design.x,
-            &b,
-            false,
-            0.0,
-            n,
-            p,
-        )
-        .unwrap_err();
+        let err =
+            fitted::verify_normal_equations(&stale_scores, &u_stale, &design.x, &b, false, 0.0)
+                .unwrap_err();
         assert!(err.contains("normal equations"), "unexpected err: {err}");
 
         // Tiny outcome units (1e-12) must still reject swapped-residual stale fits.
@@ -1083,8 +1074,6 @@ mod tests {
             &tiny_b,
             false,
             1e-11,
-            n,
-            p,
         )
         .unwrap_err();
         assert!(
@@ -1110,8 +1099,6 @@ mod tests {
             &offset_b,
             false,
             offset,
-            n,
-            p
         )
         .is_ok());
         // areg passes within-demeaned design_x without the absorbed level offset, so y_scale_hint protects it.
@@ -1122,8 +1109,6 @@ mod tests {
             &b,
             false,
             offset,
-            n,
-            p
         )
         .is_ok());
 
@@ -1131,16 +1116,9 @@ mod tests {
         let zero_u = vec![0.0; n];
         let (zero_scores, _) =
             spatial_core::preparation::regression_scores(&design.x, &zero_u, p, None).unwrap();
-        assert!(fitted::verify_normal_equations(
-            &zero_scores,
-            &zero_u,
-            &design.x,
-            &b,
-            false,
-            1.0,
-            n,
-            p
-        )
-        .is_ok());
+        assert!(
+            fitted::verify_normal_equations(&zero_scores, &zero_u, &design.x, &b, false, 1.0)
+                .is_ok()
+        );
     }
 }
