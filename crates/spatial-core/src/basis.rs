@@ -80,16 +80,6 @@ pub fn scpc_basis(
     scale: f64,
     q: usize,
 ) -> Result<ScpcBasis, CoreError> {
-    scpc_basis_with_op_size(distances, n, scale, q, n)
-}
-
-pub(crate) fn scpc_basis_with_op_size(
-    distances: &[f64],
-    n: usize,
-    scale: f64,
-    q: usize,
-    m_op: usize,
-) -> Result<ScpcBasis, CoreError> {
     crate::threads::check_native_process()?;
     if q == 0 || q >= n || n > i32::MAX as usize / 26 || distances.len() != checked_len(&[n, n])? {
         return Err(CoreError::invalid_input(
@@ -109,8 +99,8 @@ pub(crate) fn scpc_basis_with_op_size(
 
     let dimension = n - 1;
     let covariance = contrast_covariance(distances, n, scale);
-    let eigen = leading_eigenpairs(Cow::Owned(covariance), dimension, q, m_op)?;
-    let blocks = positive_blocks(&eigen.values, eigen.next_value, m_op);
+    let eigen = leading_eigenpairs(Cow::Owned(covariance), dimension, q, n)?;
+    let blocks = positive_blocks(&eigen.values, eigen.next_value, n);
 
     let root_n = (n as f64).sqrt();
     let mut result = vec![root_n.recip(); checked_len(&[n, q + 1])?];

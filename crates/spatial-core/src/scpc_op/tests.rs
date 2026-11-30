@@ -48,7 +48,7 @@ fn v09_partial_landmarks_with_near_tied_local_spectra() {
             .iter()
             .flat_map(|&i| subset.iter().map(move |&j| geom_ref.dist_norm(i, j)))
             .collect();
-        let local = scpc_basis_with_op_size(&local_dist, m, c0_norm, q, m).unwrap();
+        let local = scpc_basis(&local_dist, m, c0_norm, q).unwrap();
         assert_eq!(local.candidates, vec![2]);
         let lambda = &local.eigenvalues;
         let gap = lambda[0] - lambda[1];

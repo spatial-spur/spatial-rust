@@ -1,6 +1,6 @@
 //! 0.6.0 exact and Nyström SCPC inference pipeline.
 
-use crate::basis::{scpc_basis_with_op_size, ScpcBasis};
+use crate::basis::scpc_basis;
 use crate::contract::{
     AdvisoryFlags, BasisMetadata, CalibrationStatus, DecayMeshSummary, DistanceUnits, RateUnits,
 };
@@ -942,7 +942,7 @@ pub(crate) fn run_scpc_prepared(
                 let (weights, candidates, cutoff_tied, more_positive, meta) =
                     match (distmat.as_deref(), subsets_opt.as_deref()) {
                         (Some(dm), None) => {
-                            let b: ScpcBasis = scpc_basis_with_op_size(dm, n, c0_norm, qmax, n)?;
+                            let b = scpc_basis(dm, n, c0_norm, qmax)?;
                             let meta = b.metadata(qmax, qmax);
                             (
                                 b.weights,

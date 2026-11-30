@@ -130,7 +130,7 @@ pub(crate) fn landmark_basis_prepared(
     // Complete-sample shortcut when ell == m (single subset containing all sites).
     if allow_exact_shortcut && m == n {
         let dmat = geom.dense_norm_matrix()?;
-        let exact = basis::scpc_basis_with_op_size(&dmat, n, c0_norm, q, n)?;
+        let exact = basis::scpc_basis(&dmat, n, c0_norm, q)?;
         let mut metadata = exact.metadata(q, q);
         metadata.kind = BasisKind::Nystrom;
         return Ok(LandmarkBasis {
@@ -158,7 +158,7 @@ pub(crate) fn landmark_basis_prepared(
         // Local Nystrom operator H_r uses m_op = m (= ell).
         let mut requested = q;
         let (local, retained) = loop {
-            let local = basis::scpc_basis_with_op_size(&dense, m, c0_norm, requested, m)?;
+            let local = basis::scpc_basis(&dense, m, c0_norm, requested)?;
             if local.cutoff_tied && requested < m - 1 {
                 requested = (requested * 2).min(m - 1);
                 continue;
