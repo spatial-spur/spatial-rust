@@ -11,11 +11,12 @@ use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyVal
 use pyo3::marker::Ungil;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+use spatial_core::rng::{OwnedHalfLifeDraws, OwnedSpurDraws};
 use spatial_core::{
     BasisMetadata, CoreError, DecayMeshSummary, DistanceUnits, DrawProvenance, ErrorKind,
-    HalfLifeDraws, HalfLifeEndpointState, Metric, ScpcOutput, SpurDraws, SpurHalfLifeOutput,
-    SpurHalfLifePointOutput, SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurI0Output,
-    SpurI1Output, SpurPipelineRequest, SpurRequest, SpurTransformKind, SpurTransformRequest,
+    HalfLifeEndpointState, Metric, ScpcOutput, SpurHalfLifeOutput, SpurHalfLifePointOutput,
+    SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurI0Output, SpurI1Output, SpurPipelineRequest,
+    SpurRequest, SpurTransformKind, SpurTransformRequest,
 };
 use std::mem::align_of;
 
@@ -864,47 +865,6 @@ fn build_spur_halflife_point_dict<'py>(
     )
 }
 
-enum PySpurDraws {
-    Seeded {
-        seed: u32,
-        b_inf: usize,
-        b_tune: usize,
-    },
-    Supplied {
-        inf: Vec<f64>,
-        b_inf: usize,
-        tune: Vec<f64>,
-        b_tune: usize,
-    },
-}
-
-impl PySpurDraws {
-    fn as_core(&self) -> SpurDraws<'_> {
-        match self {
-            Self::Seeded {
-                seed,
-                b_inf,
-                b_tune,
-            } => SpurDraws::Seeded {
-                seed: *seed,
-                b_inf: *b_inf,
-                b_tune: *b_tune,
-            },
-            Self::Supplied {
-                inf,
-                b_inf,
-                tune,
-                b_tune,
-            } => SpurDraws::SuppliedSeparate {
-                emat_inf: inf,
-                b_inf: *b_inf,
-                emat_tune: tune,
-                b_tune: *b_tune,
-            },
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn resolve_py_spur_draws<'py>(
     require_fn: &Bound<'py, PyAny>,
@@ -915,7 +875,7 @@ fn resolve_py_spur_draws<'py>(
     seed: Option<u32>,
     draws: Option<&Bound<'py, PyAny>>,
     tuning_draws: Option<&Bound<'py, PyAny>>,
-) -> PyResult<PySpurDraws> {
+) -> PyResult<OwnedSpurDraws> {
     match (draws, tuning_draws) {
         (None, Some(_)) => Err(PyValueError::new_err(
             "Supply both draws and tuning_draws for explicit diagnostic draws",
@@ -929,7 +889,7 @@ fn resolve_py_spur_draws<'py>(
             })?;
             let b_inf = nrep.unwrap_or(100_000);
             let b_tune = nrep_tune.unwrap_or(100_000);
-            Ok(PySpurDraws::Seeded {
+            Ok(OwnedSpurDraws::Seeded {
                 seed,
                 b_inf,
                 b_tune,
@@ -964,26 +924,12 @@ fn resolve_py_spur_draws<'py>(
                     ));
                 }
             }
-            Ok(PySpurDraws::Supplied {
-                inf,
+            Ok(OwnedSpurDraws::SuppliedSeparate {
+                emat_inf: inf,
                 b_inf,
-                tune,
+                emat_tune: tune,
                 b_tune,
             })
-        }
-    }
-}
-
-enum PyHalfLifeDraws {
-    Seeded { seed: u32, b: usize },
-    Supplied { emat: Vec<f64>, b: usize },
-}
-
-impl PyHalfLifeDraws {
-    fn as_core(&self) -> HalfLifeDraws<'_> {
-        match self {
-            Self::Seeded { seed, b } => HalfLifeDraws::Seeded { seed: *seed, b: *b },
-            Self::Supplied { emat, b } => HalfLifeDraws::Supplied { emat, b: *b },
         }
     }
 }
@@ -995,12 +941,12 @@ fn resolve_py_halflife_draws<'py>(
     nrep: Option<usize>,
     seed: Option<u32>,
     draws: Option<&Bound<'py, PyAny>>,
-) -> PyResult<PyHalfLifeDraws> {
+) -> PyResult<OwnedHalfLifeDraws> {
     match draws {
         None => {
             let seed = seed
                 .ok_or_else(|| PyValueError::new_err("Supply a uint32 seed or explicit draws"))?;
-            Ok(PyHalfLifeDraws::Seeded {
+            Ok(OwnedHalfLifeDraws::Seeded {
                 seed,
                 b: nrep.unwrap_or(100_000),
             })
@@ -1019,7 +965,7 @@ fn resolve_py_halflife_draws<'py>(
                     ));
                 }
             }
-            Ok(PyHalfLifeDraws::Supplied { emat, b })
+            Ok(OwnedHalfLifeDraws::Supplied { emat, b })
         }
     }
 }
@@ -1074,7 +1020,7 @@ fn run_spur_test_impl<'py>(
                 n_y,
                 x_in: x_vec.as_deref(),
                 k_x,
-                draws: py_draws.as_core(),
+                draws: py_draws.as_borrowed(),
                 q,
                 nthreads: nthreads_usize,
             };
@@ -1097,7 +1043,7 @@ fn run_spur_test_impl<'py>(
                 n_y,
                 x_in: x_vec.as_deref(),
                 k_x,
-                draws: py_draws.as_core(),
+                draws: py_draws.as_borrowed(),
                 q,
                 nthreads: nthreads_usize,
             };
@@ -1195,7 +1141,7 @@ type HlParsedInputs = (
     usize,
     Metric,
     Vec<f64>,
-    PyHalfLifeDraws,
+    OwnedHalfLifeDraws,
     Option<usize>,
 );
 
@@ -1245,7 +1191,7 @@ fn run_spur_halflife<'py>(
             d,
             metric,
             y: &y_vec,
-            draws: py_draws.as_core(),
+            draws: py_draws.as_borrowed(),
             q,
             level,
             nthreads: nthreads_usize,
@@ -1282,7 +1228,7 @@ fn run_spur_halflife_point<'py>(
                 d,
                 metric,
                 y: &y_vec,
-                draws: py_draws.as_core(),
+                draws: py_draws.as_borrowed(),
                 q,
                 h0_norm: h0,
                 level,
@@ -1455,7 +1401,7 @@ fn run_spur_pipeline<'py>(
             y: &y_vec,
             x_in: &x_vec,
             k_x,
-            draws: py_draws.as_core(),
+            draws: py_draws.as_borrowed(),
             q,
             transform_vars: &tr_vec,
             n_transform_vars: n_tr,

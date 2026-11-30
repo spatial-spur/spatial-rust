@@ -1,6 +1,6 @@
 //! Core-owned deterministic RNG streams and draw validation for 0.6.0.
 
-use crate::{checked_len, CoreError};
+use crate::{checked_len, CoreError, HalfLifeDraws, SpurDraws};
 use rand::seq::index;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -10,6 +10,70 @@ pub const DEFAULT_SEED: u32 = 42;
 pub const DEFAULT_NYSTROM_SEED: u32 = 1;
 pub const MIN_TUNING_DRAWS: usize = 19;
 pub const RNG_ID: &str = "rand_chacha::ChaCha20Rng/0.3+rand_distr::StandardNormal/0.4";
+
+/// SPUR draws with owned row-major buffers for host adapters.
+pub enum OwnedSpurDraws {
+    Seeded {
+        seed: u32,
+        b_inf: usize,
+        b_tune: usize,
+    },
+    SuppliedCombined {
+        emat: Vec<f64>,
+        nrep: usize,
+    },
+    SuppliedSeparate {
+        emat_inf: Vec<f64>,
+        b_inf: usize,
+        emat_tune: Vec<f64>,
+        b_tune: usize,
+    },
+}
+
+impl OwnedSpurDraws {
+    /// Borrow the draw buffers for a core SPUR request.
+    pub fn as_borrowed(&self) -> SpurDraws<'_> {
+        match *self {
+            Self::Seeded {
+                seed,
+                b_inf,
+                b_tune,
+            } => SpurDraws::Seeded {
+                seed,
+                b_inf,
+                b_tune,
+            },
+            Self::SuppliedCombined { ref emat, nrep } => SpurDraws::SuppliedCombined { emat, nrep },
+            Self::SuppliedSeparate {
+                ref emat_inf,
+                b_inf,
+                ref emat_tune,
+                b_tune,
+            } => SpurDraws::SuppliedSeparate {
+                emat_inf,
+                b_inf,
+                emat_tune,
+                b_tune,
+            },
+        }
+    }
+}
+
+/// Half-life draws with an owned row-major buffer for host adapters.
+pub enum OwnedHalfLifeDraws {
+    Seeded { seed: u32, b: usize },
+    Supplied { emat: Vec<f64>, b: usize },
+}
+
+impl OwnedHalfLifeDraws {
+    /// Borrow the draw buffer for a core half-life request.
+    pub fn as_borrowed(&self) -> HalfLifeDraws<'_> {
+        match *self {
+            Self::Seeded { seed, b } => HalfLifeDraws::Seeded { seed, b },
+            Self::Supplied { ref emat, b } => HalfLifeDraws::Supplied { emat, b },
+        }
+    }
+}
 
 /// Domain-separated streams keyed from one caller `uint32` seed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

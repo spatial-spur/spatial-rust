@@ -1,13 +1,14 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+use spatial_core::rng::{OwnedHalfLifeDraws, OwnedSpurDraws};
 use spatial_core::{
     run_fitted_scpc, run_spur_halflife, run_spur_halflife_point_in_units, run_spur_i0,
     run_spur_i0_resid, run_spur_i1, run_spur_i1_resid, run_spur_pipeline,
     run_spur_transform_detailed, BasisMetadata, DecayMeshSummary, DistanceUnits, DrawProvenance,
-    HalfLifeBracket, HalfLifeComponent, HalfLifeDraws, HalfLifeEndpointState, Metric, ScpcGeometry,
-    ScpcInference, ScpcOptions, ScpcOutput, ScpcPreparation, SpurDraws, SpurHalfLifeOutput,
-    SpurHalfLifePointOutput, SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurI0Output,
-    SpurI1Output, SpurPipelineRequest, SpurRequest, SpurTransformKind, SpurTransformRequest,
+    HalfLifeBracket, HalfLifeComponent, HalfLifeEndpointState, Metric, ScpcGeometry, ScpcInference,
+    ScpcOptions, ScpcOutput, ScpcPreparation, SpurHalfLifeOutput, SpurHalfLifePointOutput,
+    SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurI0Output, SpurI1Output, SpurPipelineRequest,
+    SpurRequest, SpurTransformKind, SpurTransformRequest,
 };
 
 use crate::r_ffi::{
@@ -571,47 +572,6 @@ unsafe fn build_r_spur_hl_point_list(out: SpurHalfLifePointOutput) -> Result<SEX
     b.finish()
 }
 
-enum RSpurDraws {
-    Seeded {
-        seed: u32,
-        b_inf: usize,
-        b_tune: usize,
-    },
-    Supplied {
-        inf: Vec<f64>,
-        b_inf: usize,
-        tune: Vec<f64>,
-        b_tune: usize,
-    },
-}
-
-impl RSpurDraws {
-    fn as_core(&self) -> SpurDraws<'_> {
-        match self {
-            Self::Seeded {
-                seed,
-                b_inf,
-                b_tune,
-            } => SpurDraws::Seeded {
-                seed: *seed,
-                b_inf: *b_inf,
-                b_tune: *b_tune,
-            },
-            Self::Supplied {
-                inf,
-                b_inf,
-                tune,
-                b_tune,
-            } => SpurDraws::SuppliedSeparate {
-                emat_inf: inf,
-                b_inf: *b_inf,
-                emat_tune: tune,
-                b_tune: *b_tune,
-            },
-        }
-    }
-}
-
 unsafe fn resolve_r_spur_draws(
     q: usize,
     nrep: Option<i32>,
@@ -619,7 +579,7 @@ unsafe fn resolve_r_spur_draws(
     seed: Option<u32>,
     draws: SEXP,
     tuning_draws: SEXP,
-) -> Result<RSpurDraws, String> {
+) -> Result<OwnedSpurDraws, String> {
     let draws_m = as_opt_f64_matrix(draws, "draws")?;
     let tune_m = as_opt_f64_matrix(tuning_draws, "tuning_draws")?;
     match (draws_m, tune_m) {
@@ -639,7 +599,7 @@ unsafe fn resolve_r_spur_draws(
                 Some(nt) if nt >= 19 => nt as usize,
                 Some(_) => return Err("nrep_tune must be an integer >= 19".to_string()),
             };
-            Ok(RSpurDraws::Seeded {
+            Ok(OwnedSpurDraws::Seeded {
                 seed: s,
                 b_inf,
                 b_tune,
@@ -664,26 +624,12 @@ unsafe fn resolve_r_spur_draws(
                     );
                 }
             }
-            Ok(RSpurDraws::Supplied {
-                inf: col_major_to_row_major(d_m.data, q, d_m.ncols)?,
+            Ok(OwnedSpurDraws::SuppliedSeparate {
+                emat_inf: col_major_to_row_major(d_m.data, q, d_m.ncols)?,
                 b_inf: d_m.ncols,
-                tune: col_major_to_row_major(t_m.data, q, t_m.ncols)?,
+                emat_tune: col_major_to_row_major(t_m.data, q, t_m.ncols)?,
                 b_tune: t_m.ncols,
             })
-        }
-    }
-}
-
-enum RHalfLifeDraws {
-    Seeded { seed: u32, b: usize },
-    Supplied { emat: Vec<f64>, b: usize },
-}
-
-impl RHalfLifeDraws {
-    fn as_core(&self) -> HalfLifeDraws<'_> {
-        match self {
-            Self::Seeded { seed, b } => HalfLifeDraws::Seeded { seed: *seed, b: *b },
-            Self::Supplied { emat, b } => HalfLifeDraws::Supplied { emat, b: *b },
         }
     }
 }
@@ -693,7 +639,7 @@ unsafe fn resolve_r_halflife_draws(
     nrep: Option<i32>,
     seed: Option<u32>,
     draws: SEXP,
-) -> Result<RHalfLifeDraws, String> {
+) -> Result<OwnedHalfLifeDraws, String> {
     match as_opt_f64_matrix(draws, "draws")? {
         None => {
             let s = seed.ok_or_else(|| {
@@ -704,7 +650,7 @@ unsafe fn resolve_r_halflife_draws(
                 Some(nr) if nr >= 1 => nr as usize,
                 Some(_) => return Err("nrep must be a positive integer".to_string()),
             };
-            Ok(RHalfLifeDraws::Seeded { seed: s, b })
+            Ok(OwnedHalfLifeDraws::Seeded { seed: s, b })
         }
         Some(d_m) => {
             if d_m.nrows != q {
@@ -715,7 +661,7 @@ unsafe fn resolve_r_halflife_draws(
                     return Err("nrep does not match supplied draws columns".to_string());
                 }
             }
-            Ok(RHalfLifeDraws::Supplied {
+            Ok(OwnedHalfLifeDraws::Supplied {
                 emat: col_major_to_row_major(d_m.data, q, d_m.ncols)?,
                 b: d_m.ncols,
             })
@@ -795,7 +741,7 @@ unsafe fn run_spur_test_r_impl(
         n_y,
         x_in: x_rm.as_deref(),
         k_x,
-        draws: r_draws.as_core(),
+        draws: r_draws.as_borrowed(),
         q: q_usize,
         nthreads: nthreads_usize,
     };
@@ -947,7 +893,7 @@ unsafe fn parse_r_hl_common(
         Metric,
         Vec<f64>,
         usize,
-        RHalfLifeDraws,
+        OwnedHalfLifeDraws,
         f64,
         Option<usize>,
     ),
@@ -1010,7 +956,7 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife(
             d,
             metric,
             y: &y_vec,
-            draws: r_draws.as_core(),
+            draws: r_draws.as_borrowed(),
             q: q_usize,
             level,
             nthreads: nthreads_usize,
@@ -1046,7 +992,7 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife_point(
                 d,
                 metric,
                 y: &y_vec,
-                draws: r_draws.as_core(),
+                draws: r_draws.as_borrowed(),
                 q: q_usize,
                 h0_norm: h0_val,
                 level,
@@ -1229,7 +1175,7 @@ pub unsafe extern "C" fn wrap__rust_run_spur_pipeline(
             y: y_slice,
             x_in: &x_rm,
             k_x,
-            draws: r_draws.as_core(),
+            draws: r_draws.as_borrowed(),
             q: q_usize,
             transform_vars: &tr_rm,
             n_transform_vars: n_tr,

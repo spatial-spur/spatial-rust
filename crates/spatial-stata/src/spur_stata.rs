@@ -5,11 +5,12 @@ use crate::stata_spi::{
     save_scalar_or_missing, write_f64_bin_file, write_matrix_with_infinity, write_var_matrix,
 };
 use crate::{format_core_error, parse_bool_flag, parse_nthreads, parse_seed, parse_usize};
+use spatial_core::rng::{OwnedHalfLifeDraws, OwnedSpurDraws};
 use spatial_core::{
     run_spur_halflife, run_spur_halflife_point_in_units, run_spur_i0, run_spur_i0_resid,
     run_spur_i1, run_spur_i1_resid, run_spur_pipeline, run_spur_transform_detailed, DistanceUnits,
-    HalfLifeDraws, Metric, SpurDraws, SpurHalfLifePointRequest, SpurHalfLifeRequest,
-    SpurPipelineRequest, SpurRequest, SpurTransformKind, SpurTransformRequest,
+    Metric, SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurPipelineRequest, SpurRequest,
+    SpurTransformKind, SpurTransformRequest,
 };
 use std::collections::HashMap;
 
@@ -69,52 +70,6 @@ fn read_emat_checked(path: &str, q: usize, nrep: usize) -> Result<Vec<f64>, Stri
     read_f64_bin_file(path, expected, "emat")
 }
 
-enum StataSpurDraws {
-    Seeded {
-        seed: u32,
-        b_inf: usize,
-        b_tune: usize,
-    },
-    Combined {
-        emat: Vec<f64>,
-        nrep: usize,
-    },
-    Separate {
-        inf: Vec<f64>,
-        b_inf: usize,
-        tune: Vec<f64>,
-        b_tune: usize,
-    },
-}
-
-impl StataSpurDraws {
-    fn as_core(&self) -> SpurDraws<'_> {
-        match self {
-            Self::Seeded {
-                seed,
-                b_inf,
-                b_tune,
-            } => SpurDraws::Seeded {
-                seed: *seed,
-                b_inf: *b_inf,
-                b_tune: *b_tune,
-            },
-            Self::Combined { emat, nrep } => SpurDraws::SuppliedCombined { emat, nrep: *nrep },
-            Self::Separate {
-                inf,
-                b_inf,
-                tune,
-                b_tune,
-            } => SpurDraws::SuppliedSeparate {
-                emat_inf: inf,
-                b_inf: *b_inf,
-                emat_tune: tune,
-                b_tune: *b_tune,
-            },
-        }
-    }
-}
-
 fn resolve_stata_spur_draws(
     q: usize,
     nrep: usize,
@@ -122,7 +77,7 @@ fn resolve_stata_spur_draws(
     seed_str: &str,
     emat_path: &str,
     tune_path: &str,
-) -> Result<StataSpurDraws, String> {
+) -> Result<OwnedSpurDraws, String> {
     let b_tune = if nrep_tune_raw == -1 {
         100_000
     } else if nrep_tune_raw >= 19 {
@@ -137,37 +92,23 @@ fn resolve_stata_spur_draws(
             return Err("tunefile() requires drawfile() for supplied draws".to_string());
         }
         let seed = parse_seed(seed_str)?;
-        Ok(StataSpurDraws::Seeded {
+        Ok(OwnedSpurDraws::Seeded {
             seed,
             b_inf: nrep,
             b_tune,
         })
     } else if tune_path == "_" {
         let emat = read_emat_checked(emat_path, q.checked_mul(2).ok_or("q overflow")?, nrep)?;
-        Ok(StataSpurDraws::Combined { emat, nrep })
+        Ok(OwnedSpurDraws::SuppliedCombined { emat, nrep })
     } else {
         let inf = read_emat_checked(emat_path, q, nrep)?;
         let tune = read_emat_checked(tune_path, q, b_tune)?;
-        Ok(StataSpurDraws::Separate {
-            inf,
+        Ok(OwnedSpurDraws::SuppliedSeparate {
+            emat_inf: inf,
             b_inf: nrep,
-            tune,
+            emat_tune: tune,
             b_tune,
         })
-    }
-}
-
-enum StataHlDraws {
-    Seeded { seed: u32, b: usize },
-    Supplied { emat: Vec<f64>, b: usize },
-}
-
-impl StataHlDraws {
-    fn as_core(&self) -> HalfLifeDraws<'_> {
-        match self {
-            Self::Seeded { seed, b } => HalfLifeDraws::Seeded { seed: *seed, b: *b },
-            Self::Supplied { emat, b } => HalfLifeDraws::Supplied { emat, b: *b },
-        }
     }
 }
 
@@ -176,14 +117,14 @@ fn resolve_stata_hl_draws(
     nrep: usize,
     seed_str: &str,
     emat_path: &str,
-) -> Result<StataHlDraws, String> {
+) -> Result<OwnedHalfLifeDraws, String> {
     if emat_path == "_" {
-        Ok(StataHlDraws::Seeded {
+        Ok(OwnedHalfLifeDraws::Seeded {
             seed: parse_seed(seed_str)?,
             b: nrep,
         })
     } else {
-        Ok(StataHlDraws::Supplied {
+        Ok(OwnedHalfLifeDraws::Supplied {
             emat: read_emat_checked(emat_path, q, nrep)?,
             b: nrep,
         })
@@ -499,7 +440,7 @@ pub(crate) fn handle_spur_test(args: &[&str], flavor: SpurTestFlavor) -> Result<
         n_y: 1,
         x_in: x_in_buf.as_deref(),
         k_x,
-        draws: draws.as_core(),
+        draws: draws.as_borrowed(),
         q,
         nthreads,
     };
@@ -540,7 +481,7 @@ struct HlCommon {
     nthreads: Option<usize>,
     coords: Vec<f64>,
     y: Vec<f64>,
-    draws: StataHlDraws,
+    draws: OwnedHalfLifeDraws,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -625,7 +566,7 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
         d: hl.d,
         metric: hl.metric,
         y: &hl.y,
-        draws: hl.draws.as_core(),
+        draws: hl.draws.as_borrowed(),
         q: hl.q,
         level: hl.level_pct / 100.0,
         nthreads: hl.nthreads,
@@ -751,7 +692,7 @@ pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
             d: hl.d,
             metric: hl.metric,
             y: &hl.y,
-            draws: hl.draws.as_core(),
+            draws: hl.draws.as_borrowed(),
             q: hl.q,
             h0_norm: h0_val,
             level: hl.level_pct / 100.0,
@@ -968,7 +909,7 @@ pub(crate) fn handle_spur_pipeline(args: &[&str]) -> Result<(), String> {
         y: &y,
         x_in: &x_in,
         k_x,
-        draws: draws.as_core(),
+        draws: draws.as_borrowed(),
         q,
         transform_vars: &y_and_x,
         n_transform_vars: n_vars_tr,
