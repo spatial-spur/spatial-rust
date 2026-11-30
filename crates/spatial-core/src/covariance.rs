@@ -1,6 +1,5 @@
-use crate::threads::use_parallel;
+use crate::threads::{collect_mapped, use_parallel};
 use crate::{checked_len, linalg, CoreError};
-use rayon::prelude::*;
 
 const TILE: usize = 256;
 
@@ -193,25 +192,16 @@ pub(crate) fn project_kernels(
         grid.evaluate(&tiles, kernels, &mut result);
     } else {
         let stride = tiles.len().div_ceil(max_shards);
-        let shards: Vec<Vec<f64>> = if !use_parallel() {
-            tiles
-                .chunks(stride)
-                .map(|chunk| {
-                    let mut shard = vec![0.0_f64; size];
-                    grid.evaluate(chunk, kernels, &mut shard);
-                    shard
-                })
-                .collect()
-        } else {
-            tiles
-                .par_chunks(stride)
-                .map(|chunk| {
-                    let mut shard = vec![0.0_f64; size];
-                    grid.evaluate(chunk, kernels, &mut shard);
-                    shard
-                })
-                .collect()
-        };
+        let shards: Vec<_> = collect_mapped(0..tiles.len().div_ceil(stride), use_parallel(), |i| {
+            let start = i * stride;
+            let mut shard = vec![0.0_f64; size];
+            grid.evaluate(
+                &tiles[start..(start + stride).min(tiles.len())],
+                kernels,
+                &mut shard,
+            );
+            shard
+        });
         for shard in shards {
             for (total, value) in result.iter_mut().zip(shard) {
                 *total += value;

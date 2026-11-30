@@ -1,7 +1,7 @@
 //! Geographic and Euclidean distances and 0.6.0 unit-diameter geometry.
 
 use crate::contract::{DistanceUnits, RateUnits};
-use crate::threads::use_parallel;
+use crate::threads::{collect_mapped, use_parallel};
 use crate::{checked_len, CoreError, EARTH_RADIUS_M};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -391,16 +391,11 @@ impl<'a> UnitDiameterGeometry<'a> {
             };
             (Some(cache), bounds)
         } else {
-            let bounds: Vec<(f64, f64)> = if use_parallel() && n >= 64 {
-                (1..n)
-                    .into_par_iter()
-                    .map(|i| scan_row(i, None))
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                (1..n)
-                    .map(|i| scan_row(i, None))
-                    .collect::<Result<Vec<_>, _>>()?
-            };
+            let bounds = collect_mapped::<_, _, _, Result<Vec<_>, _>>(
+                1..n,
+                use_parallel() && n >= 64,
+                |i| scan_row(i, None),
+            )?;
             (None, bounds)
         };
         let (diameter, min_pos_phys) = row_bounds

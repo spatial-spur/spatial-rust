@@ -1,6 +1,7 @@
 //! Controlled Rayon thread-pool dispatch for host language adapters.
 
 use crate::CoreError;
+use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -72,6 +73,22 @@ pub(crate) fn use_parallel() -> bool {
     let pid = std::process::id();
     let _ = POOL_OWNER_PID.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire);
     POOL_OWNER_PID.load(Ordering::Acquire) == pid
+}
+
+/// Collect a mapped sequence in input order using the caller's parallel threshold.
+pub(crate) fn collect_mapped<I, F, T, C>(input: I, parallel: bool, map: F) -> C
+where
+    I: IntoIterator + IntoParallelIterator<Item = <I as IntoIterator>::Item>,
+    I::Iter: IndexedParallelIterator,
+    F: Fn(<I as IntoIterator>::Item) -> T + Send + Sync,
+    T: Send,
+    C: FromIterator<T> + FromParallelIterator<T>,
+{
+    if parallel {
+        input.into_par_iter().map(map).collect()
+    } else {
+        input.into_iter().map(map).collect()
+    }
 }
 
 /// Returns `true` when this process is a forked child of a parent process that

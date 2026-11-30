@@ -9,7 +9,7 @@ use crate::distance::{Locations, Metric, UnitDiameterGeometry};
 use crate::linalg::{self, TailKind};
 use crate::mesh::DecayMesh;
 use crate::nystrom::{generate_landmarks, landmark_basis_prepared};
-use crate::threads::{run_with_threads, use_parallel};
+use crate::threads::{collect_mapped, run_with_threads, use_parallel};
 use crate::{checked_len, CoreError};
 use rayon::prelude::*;
 
@@ -103,11 +103,7 @@ fn map_indices<T: Send>(
     len: usize,
     f: impl Fn(usize) -> Result<T, CoreError> + Send + Sync,
 ) -> Result<Vec<T>, CoreError> {
-    if !use_parallel() || len <= 1 {
-        (0..len).map(f).collect()
-    } else {
-        (0..len).into_par_iter().map(f).collect()
-    }
+    collect_mapped(0..len, use_parallel() && len > 1, f)
 }
 
 /// Exact two-step recurrence for `cv * Gamma((q+1)/2) / (sqrt(q) * Gamma(q/2))`,

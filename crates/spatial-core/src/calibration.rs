@@ -2,7 +2,7 @@
 //! and separate positive-pair residuals.
 
 use crate::distance::UnitDiameterGeometry;
-use crate::threads::{check_native_process, use_parallel};
+use crate::threads::{check_native_process, collect_mapped, use_parallel};
 use crate::{linalg, CoreError};
 use rayon::prelude::*;
 
@@ -472,11 +472,7 @@ pub(crate) fn calibrate_geometry(
                 }
                 (mass, slope)
             };
-            let sums = if use_parallel() && n >= 64 {
-                (1..n).into_par_iter().map(eval_row).collect()
-            } else {
-                (1..n).map(eval_row).collect()
-            };
+            let sums: Vec<_> = collect_mapped(1..n, use_parallel() && n >= 64, eval_row);
             reduce_pair_sums(sums, total_pairs, target_avc, floor, near_one)
         },
     )?;
@@ -517,11 +513,7 @@ pub(crate) fn avg_correlation_geometry(geom: &UnitDiameterGeometry<'_>, c_norm: 
             })
             .sum()
     };
-    let row_sums: Vec<f64> = if use_parallel() && n >= 64 {
-        (1..n).into_par_iter().map(eval_row).collect()
-    } else {
-        (1..n).map(eval_row).collect()
-    };
+    let row_sums: Vec<f64> = collect_mapped(1..n, use_parallel() && n >= 64, eval_row);
     let mass: f64 = row_sums.into_iter().sum();
     mass / total_pairs
 }
@@ -535,11 +527,11 @@ pub(crate) fn avg_correlation_grid_geometry(
     }
     if let Some(cache) = geom.pair_cache() {
         let average = |&rate| avg_correlation(rate, cache);
-        return Ok(if use_parallel() && rates.len() >= 4 {
-            rates.par_iter().map(average).collect()
-        } else {
-            rates.iter().map(average).collect()
-        });
+        return Ok(collect_mapped(
+            rates,
+            use_parallel() && rates.len() >= 4,
+            average,
+        ));
     }
 
     // Stream lower-triangular tiles across the whole rate grid. The fixed row

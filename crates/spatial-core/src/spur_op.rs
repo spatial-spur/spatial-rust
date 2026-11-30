@@ -11,9 +11,8 @@ use crate::mesh::DecayMesh;
 use crate::rng::{
     draw_standard_normal_matrix, validate_and_normalize_draws, RngStream, MIN_TUNING_DRAWS,
 };
-use crate::threads::{run_with_threads, use_parallel};
+use crate::threads::{collect_mapped, run_with_threads, use_parallel};
 use crate::{checked_len, linalg, CoreError};
-use rayon::prelude::*;
 
 pub mod halflife;
 pub mod transform;
@@ -1255,17 +1254,8 @@ fn run_spur_i0_from_basis(
             let mut lr_ho = eval_sim_lr_ratio(&null_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
             Ok(summarize_sim_lr(&lr, &mut lr_ho, draws.b_inf))
         };
-        let grid_results: Vec<_> = if !use_parallel() {
-            om_grid
-                .iter()
-                .map(eval_grid_point)
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            om_grid
-                .par_iter()
-                .map(eval_grid_point)
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let grid_results: Vec<_> =
+            collect_mapped::<_, _, _, Result<_, _>>(&om_grid, use_parallel(), eval_grid_point)?;
 
         let mut cvalue_mat = vec![0.0_f64; m_pts * 3];
         let mut pvalue_mat = vec![0.0_f64; m_pts * n_y];
