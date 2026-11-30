@@ -336,17 +336,14 @@ def align_frame(
             raise ValueError(
                 "Shared PyFixest rows are not unique; supply row_id=... to match observations"
             )
-        counts = supplied_keys.value_counts()
-        matched_counts = counts.reindex(stored_keys, fill_value=0)
-        if (matched_counts != 1).any():
+        unique_positions = np.flatnonzero(~supplied_keys.duplicated(keep=False))
+        positions = supplied_keys.take(unique_positions).get_indexer(stored_keys)
+        if (positions < 0).any():
             raise ValueError(
                 "Shared PyFixest rows do not uniquely match fitted observations; "
                 "supply row_id=..."
             )
-        matched_mask = supplied_keys.isin(stored_keys)
-        matched_positions = np.flatnonzero(matched_mask)
-        unique_supplied = supplied_keys[matched_mask]
-        positions = matched_positions[unique_supplied.get_indexer(stored_keys)]
+        positions = unique_positions[positions]
         labels = data.index.take(positions)
         if not labels.is_unique:
             raise ValueError("Supply unique data index labels or row_id for the fitted rows")
