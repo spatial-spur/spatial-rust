@@ -65,24 +65,21 @@ pub fn avg_correlation(c: f64, distances: &[f64]) -> f64 {
     if distances.is_empty() {
         return f64::NAN;
     }
+    let sum_chunk = |scratch: &mut Vec<f64>, chunk: &[f64]| {
+        scratch.resize(chunk.len(), 0.0);
+        linalg::exp_scaled(chunk, -c, scratch);
+        scratch.iter().sum::<f64>()
+    };
     let chunk_sums: Vec<f64> = if use_parallel() && distances.len() >= 4 * CHUNK_SIZE {
         distances
             .par_chunks(CHUNK_SIZE)
-            .map_init(Vec::new, |scratch, chunk| {
-                scratch.resize(chunk.len(), 0.0);
-                linalg::exp_scaled(chunk, -c, scratch);
-                scratch.iter().sum::<f64>()
-            })
+            .map_init(Vec::new, sum_chunk)
             .collect()
     } else {
         let mut scratch = Vec::with_capacity(distances.len().min(CHUNK_SIZE));
         distances
             .chunks(CHUNK_SIZE)
-            .map(|chunk| {
-                scratch.resize(chunk.len(), 0.0);
-                linalg::exp_scaled(chunk, -c, &mut scratch);
-                scratch.iter().sum::<f64>()
-            })
+            .map(|chunk| sum_chunk(&mut scratch, chunk))
             .collect()
     };
     chunk_sums.into_iter().sum::<f64>() / distances.len() as f64
@@ -153,7 +150,6 @@ fn eval_residual_and_slope_from_slice(
     floor: f64,
     near_one: bool,
 ) -> (f64, f64) {
-    let total_pairs = distances.len() as f64;
     let chunk_pairs: Vec<(f64, f64)> = if use_parallel() && distances.len() >= 4 * CHUNK_SIZE {
         distances
             .par_chunks(CHUNK_SIZE)
@@ -171,7 +167,23 @@ fn eval_residual_and_slope_from_slice(
             .map(|chunk| eval_positive_pair_chunk(chunk, c, near_one, &mut pos, &mut exp))
             .collect()
     };
-    let (pos_mass, pos_slope) = chunk_pairs
+    reduce_pair_sums(
+        chunk_pairs,
+        distances.len() as f64,
+        target_avc,
+        floor,
+        near_one,
+    )
+}
+
+fn reduce_pair_sums(
+    parts: Vec<(f64, f64)>,
+    total_pairs: f64,
+    target_avc: f64,
+    floor: f64,
+    near_one: bool,
+) -> (f64, f64) {
+    let (pos_mass, pos_slope) = parts
         .into_iter()
         .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
     let residual = if near_one {
@@ -255,7 +267,7 @@ pub(crate) fn solve_decay_analytic(
         )));
     }
 
-    let (mut f_lo, mut d_lo) = evaluate(lo, near_one);
+    let (f_lo, d_lo) = evaluate(lo, near_one);
     if !f_lo.is_finite() {
         return Err(CoreError::calibration(
             "non-finite calibration residual at lower analytic bound",
@@ -271,7 +283,7 @@ pub(crate) fn solve_decay_analytic(
         ));
     }
 
-    let (mut f_hi, _) = evaluate(hi, near_one);
+    let (f_hi, _) = evaluate(hi, near_one);
     if !f_hi.is_finite() {
         return Err(CoreError::calibration(
             "non-finite calibration residual at upper analytic bound",
@@ -293,20 +305,21 @@ pub(crate) fn solve_decay_analytic(
         )));
     }
 
-    let mut c = if d_lo < 0.0 && d_lo.is_finite() {
-        let newton = lo - f_lo / d_lo;
-        if newton > lo && newton < hi && newton.is_finite() {
-            newton
-        } else if hi / lo > 4.0 {
+    let newton = |c, residual, slope: f64, lo, hi| {
+        if slope < 0.0 && slope.is_finite() {
+            let candidate: f64 = c - residual / slope;
+            (candidate > lo && candidate < hi && candidate.is_finite()).then_some(candidate)
+        } else {
+            None
+        }
+    };
+    let mut c = newton(lo, f_lo, d_lo, lo, hi).unwrap_or_else(|| {
+        if hi / lo > 4.0 {
             (lo * hi).sqrt()
         } else {
             0.5 * (lo + hi)
         }
-    } else if hi / lo > 4.0 {
-        (lo * hi).sqrt()
-    } else {
-        0.5 * (lo + hi)
-    };
+    });
 
     for iter in 1..=MAX_CALIBRATION_ITERS {
         let (f, slope) = evaluate(c, near_one);
@@ -326,16 +339,8 @@ pub(crate) fn solve_decay_analytic(
         }
         if f > 0.0 {
             lo = c;
-            f_lo = f;
-            d_lo = slope;
         } else {
             hi = c;
-            f_hi = f;
-        }
-        if f_lo < 0.0 || f_hi > 0.0 {
-            return Err(CoreError::calibration(
-                "decay calibration lost sign bracket during iteration",
-            ));
         }
         let width_tol = 1e-12 * c.max(f64::MIN_POSITIVE);
         if (hi - lo) <= width_tol {
@@ -361,16 +366,7 @@ pub(crate) fn solve_decay_analytic(
             lo + 0.5 * (hi - lo)
         };
 
-        let next = if slope < 0.0 && slope.is_finite() {
-            let cand = c - f / slope;
-            if cand > lo && cand < hi && cand.is_finite() {
-                cand
-            } else {
-                midpoint
-            }
-        } else {
-            midpoint
-        };
+        let next = newton(c, f, slope, lo, hi).unwrap_or(midpoint);
 
         if next == c || next <= lo || next >= hi {
             if midpoint == c || midpoint <= lo || midpoint >= hi {
@@ -384,7 +380,6 @@ pub(crate) fn solve_decay_analytic(
         }
     }
 
-    let _ = d_lo;
     Err(CoreError::calibration("spatial decay calibration did not converge within 128 iterations")
         .with_message(format!(
             "Decay calibration for target avc={target_avc} exceeded {MAX_CALIBRATION_ITERS} iterations with bracket [{lo:.6e}, {hi:.6e}]."
@@ -443,65 +438,48 @@ pub(crate) fn calibrate_geometry(
     #[cfg(test)]
     CALIBRATE_GEOMETRY_CALLS.with(|c| c.set(c.get() + 1));
     let floor = geom.colocation_fraction;
-    let distinct = Some(geom.distinct_locations());
-    let (c_norm, residual, bracket, iterations, criterion) = if let Some(cache) = geom.pair_cache()
-    {
-        solve_decay_analytic(
-            target_avc,
-            floor,
-            geom.d_min_norm,
-            1.0,
-            distinct,
-            |rate, near_one| {
-                eval_residual_and_slope_from_slice(cache, rate, target_avc, floor, near_one)
-            },
-        )?
-    } else {
-        let n = geom.n();
-        let total_pairs = (n as f64) * ((n - 1) as f64) * 0.5;
-        solve_decay_analytic(
-            target_avc,
-            floor,
-            geom.d_min_norm,
-            1.0,
-            distinct,
-            |rate, near_one| {
-                let eval_row = |i: usize| {
-                    let mut mass = 0.0_f64;
-                    let mut slope = 0.0_f64;
-                    for j in 0..i {
-                        let d = geom.dist_norm(i, j);
-                        if d > 0.0 {
-                            if near_one {
-                                let m1 = (-rate * d).exp_m1();
-                                mass += m1;
-                                slope += d * (1.0 + m1);
-                            } else {
-                                let e = (-rate * d).exp();
-                                mass += e;
-                                slope += d * e;
-                            }
+    let n = geom.n();
+    let total_pairs = (n as f64) * ((n - 1) as f64) * 0.5;
+    let cache = geom.pair_cache();
+    let (c_norm, residual, bracket, iterations, criterion) = solve_decay_analytic(
+        target_avc,
+        floor,
+        geom.d_min_norm,
+        1.0,
+        Some(geom.distinct_locations()),
+        |rate, near_one| {
+            if let Some(cache) = cache {
+                return eval_residual_and_slope_from_slice(
+                    cache, rate, target_avc, floor, near_one,
+                );
+            }
+            let eval_row = |i: usize| {
+                let mut mass = 0.0_f64;
+                let mut slope = 0.0_f64;
+                for j in 0..i {
+                    let d = geom.dist_norm(i, j);
+                    if d > 0.0 {
+                        if near_one {
+                            let m1 = (-rate * d).exp_m1();
+                            mass += m1;
+                            slope += d * (1.0 + m1);
+                        } else {
+                            let e = (-rate * d).exp();
+                            mass += e;
+                            slope += d * e;
                         }
                     }
-                    (mass, slope)
-                };
-                let sums: Vec<(f64, f64)> = if use_parallel() && n >= 64 {
-                    (1..n).into_par_iter().map(eval_row).collect()
-                } else {
-                    (1..n).map(eval_row).collect()
-                };
-                let (pos_mass, pos_slope) = sums
-                    .into_iter()
-                    .fold((0.0_f64, 0.0_f64), |a, b| (a.0 + b.0, a.1 + b.1));
-                let residual = if near_one {
-                    (1.0 - target_avc) + pos_mass / total_pairs
-                } else {
-                    pos_mass / total_pairs - (target_avc - floor)
-                };
-                (residual, -pos_slope / total_pairs)
-            },
-        )?
-    };
+                }
+                (mass, slope)
+            };
+            let sums = if use_parallel() && n >= 64 {
+                (1..n).into_par_iter().map(eval_row).collect()
+            } else {
+                (1..n).map(eval_row).collect()
+            };
+            reduce_pair_sums(sums, total_pairs, target_avc, floor, near_one)
+        },
+    )?;
     let c_phys = geom.rate_to_physical(c_norm);
     if !c_phys.is_finite() {
         return Err(CoreError::numerical_accuracy(
@@ -625,6 +603,8 @@ pub(crate) fn avg_correlation_grid_geometry(
 mod tests {
     use super::*;
     use crate::{ErrorKind, Metric};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
 
     #[test]
     fn decay_solver_is_scale_invariant_across_twenty_four_orders_of_magnitude() {
@@ -684,6 +664,56 @@ mod tests {
         let cal = calibrate_geometry(&geom, 0.03).unwrap();
         assert!((cal.c_phys * geom.diameter - cal.c_norm).abs() < 1e-15);
         assert!(cal.diagnostics.residual.abs() <= 1e-12);
+    }
+
+    #[test]
+    fn randomized_decay_calibration_matches_direct_pair_average() {
+        for seed in 0..13 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            // Exercise the cached parallel path once as well as streamed row evaluation.
+            let n = if seed < 12 {
+                rng.gen_range(64..80)
+            } else {
+                rng.gen_range(520..530)
+            };
+            let scale = 2.0_f64.powi(rng.gen_range(-200..200));
+            let coords: Vec<_> = (0..n)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        0.0
+                    } else {
+                        scale * rng.gen_range(0.1..3.0)
+                    }
+                })
+                .collect();
+            for cache_pairs in [false, true] {
+                let geom = UnitDiameterGeometry::new(&coords, n, 1, Metric::Euclidean, cache_pairs)
+                    .unwrap();
+                assert_eq!(geom.pair_cache().is_some(), cache_pairs);
+                for target in [geom.colocation_fraction + 1e-8, 0.35, 0.99999] {
+                    let run = |threads| {
+                        crate::threads::run_with_threads(Some(threads), || {
+                            calibrate_geometry(&geom, target)
+                        })
+                        .unwrap()
+                        .unwrap()
+                    };
+                    let cal = run(1);
+                    assert_eq!(cal, run(4), "seed {seed}, cached={cache_pairs}");
+                    let total = (n * (n - 1) / 2) as f64;
+                    let average = (1..n)
+                        .flat_map(|i| (0..i).map(move |j| (i, j)))
+                        .map(|(i, j)| (-cal.c_phys * (coords[i] - coords[j]).abs()).exp())
+                        .sum::<f64>()
+                        / total;
+                    assert!(
+                        (average - target).abs() < 2e-12,
+                        "seed {seed}, target {target}"
+                    );
+                    assert!((cal.diagnostics.achieved_avc - average).abs() < 2e-12);
+                }
+            }
+        }
     }
 
     #[test]
