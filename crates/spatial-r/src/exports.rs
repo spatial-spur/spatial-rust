@@ -17,7 +17,7 @@ use crate::r_ffi::{
     has_unwound, make_bool_vec, make_error_obj, make_int_matrix_col_major_from_row_major,
     make_int_vec, make_named_list, make_real_matrix_col_major_from_row_major, make_real_vec,
     make_scalar_bool, make_scalar_int, make_scalar_real, make_scalar_str, make_str_vec,
-    make_unnamed_list, r_nil, ProtectGuard, SEXP,
+    make_unnamed_list, r_nil, ProtectGuard, RealMatrixView, SEXP,
 };
 use crate::{col_major_to_row_major, parse_r_index_slice, parse_r_nthreads, ScpcError};
 
@@ -572,6 +572,33 @@ unsafe fn build_r_spur_hl_point_list(out: SpurHalfLifePointOutput) -> Result<SEX
     b.finish()
 }
 
+fn seeded_r_draw_settings(seed: Option<u32>, nrep: Option<i32>) -> Result<(u32, usize), String> {
+    let seed = seed.ok_or_else(|| {
+        "seed = NULL is unsupported in 0.6.0; supply an integer seed in [0, 2^32 - 1] or explicit draws".to_string()
+    })?;
+    let nrep = match nrep {
+        None => 100_000,
+        Some(nr) if nr >= 1 => nr as usize,
+        Some(_) => return Err("nrep must be a positive integer".to_string()),
+    };
+    Ok((seed, nrep))
+}
+
+fn check_r_inference_draws(
+    draws: &RealMatrixView<'_>,
+    q: usize,
+    nrep: Option<i32>,
+    row_error: &str,
+) -> Result<(), String> {
+    if draws.nrows != q {
+        return Err(row_error.to_string());
+    }
+    if nrep.is_some_and(|nr| nr <= 0 || nr as usize != draws.ncols) {
+        return Err("nrep does not match supplied draws columns".to_string());
+    }
+    Ok(())
+}
+
 unsafe fn resolve_r_spur_draws(
     q: usize,
     nrep: Option<i32>,
@@ -586,34 +613,20 @@ unsafe fn resolve_r_spur_draws(
         (None, Some(_)) => Err("Supply both inference and tuning draws".to_string()),
         (Some(_), None) => Err("Diagnostics require a separate tuning draw block".to_string()),
         (None, None) => {
-            let s = seed.ok_or_else(|| {
-                "seed = NULL is unsupported in 0.6.0; supply an integer seed in [0, 2^32 - 1] or explicit draws".to_string()
-            })?;
-            let b_inf = match nrep {
-                None => 100_000,
-                Some(nr) if nr >= 1 => nr as usize,
-                Some(_) => return Err("nrep must be a positive integer".to_string()),
-            };
+            let (seed, b_inf) = seeded_r_draw_settings(seed, nrep)?;
             let b_tune = match nrep_tune {
                 None => 100_000,
                 Some(nt) if nt >= 19 => nt as usize,
                 Some(_) => return Err("nrep_tune must be an integer >= 19".to_string()),
             };
             Ok(OwnedSpurDraws::Seeded {
-                seed: s,
+                seed,
                 b_inf,
                 b_tune,
             })
         }
         (Some(d_m), Some(t_m)) => {
-            if d_m.nrows != q {
-                return Err("Inference draws must have q rows".to_string());
-            }
-            if let Some(nr) = nrep {
-                if nr <= 0 || nr as usize != d_m.ncols {
-                    return Err("nrep does not match supplied draws columns".to_string());
-                }
-            }
+            check_r_inference_draws(&d_m, q, nrep, "Inference draws must have q rows")?;
             if t_m.nrows != q {
                 return Err("Tuning draws must have q rows".to_string());
             }
@@ -642,25 +655,11 @@ unsafe fn resolve_r_halflife_draws(
 ) -> Result<OwnedHalfLifeDraws, String> {
     match as_opt_f64_matrix(draws, "draws")? {
         None => {
-            let s = seed.ok_or_else(|| {
-                "seed = NULL is unsupported in 0.6.0; supply an integer seed in [0, 2^32 - 1] or explicit draws".to_string()
-            })?;
-            let b = match nrep {
-                None => 100_000,
-                Some(nr) if nr >= 1 => nr as usize,
-                Some(_) => return Err("nrep must be a positive integer".to_string()),
-            };
-            Ok(OwnedHalfLifeDraws::Seeded { seed: s, b })
+            let (seed, b) = seeded_r_draw_settings(seed, nrep)?;
+            Ok(OwnedHalfLifeDraws::Seeded { seed, b })
         }
         Some(d_m) => {
-            if d_m.nrows != q {
-                return Err("Half-life draws must have q rows".to_string());
-            }
-            if let Some(nr) = nrep {
-                if nr <= 0 || nr as usize != d_m.ncols {
-                    return Err("nrep does not match supplied draws columns".to_string());
-                }
-            }
+            check_r_inference_draws(&d_m, q, nrep, "Half-life draws must have q rows")?;
             Ok(OwnedHalfLifeDraws::Supplied {
                 emat: col_major_to_row_major(d_m.data, q, d_m.ncols)?,
                 b: d_m.ncols,
@@ -800,13 +799,14 @@ pub unsafe extern "C" fn wrap__rust_build_info() -> SEXP {
 }
 
 macro_rules! wrap_r_spur_test {
-    ($fn_name:ident, no_x, $is_i0:expr) => {
+    ($fn_name:ident, $is_i0:expr $(, $x_in:ident)?) => {
         #[no_mangle]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $fn_name(
             coords: SEXP,
             latlong: SEXP,
             y: SEXP,
+            $($x_in: SEXP,)?
             q: SEXP,
             nrep: SEXP,
             nrep_tune: SEXP,
@@ -820,41 +820,7 @@ macro_rules! wrap_r_spur_test {
                     coords,
                     latlong,
                     y,
-                    None,
-                    q,
-                    nrep,
-                    nrep_tune,
-                    seed,
-                    draws,
-                    tuning_draws,
-                    nthreads,
-                    $is_i0,
-                )
-            })
-        }
-    };
-    ($fn_name:ident, with_x, $is_i0:expr) => {
-        #[no_mangle]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe extern "C" fn $fn_name(
-            coords: SEXP,
-            latlong: SEXP,
-            y: SEXP,
-            x_in: SEXP,
-            q: SEXP,
-            nrep: SEXP,
-            nrep_tune: SEXP,
-            seed: SEXP,
-            draws: SEXP,
-            tuning_draws: SEXP,
-            nthreads: SEXP,
-        ) -> SEXP {
-            wrap_call(|| {
-                run_spur_test_r_impl(
-                    coords,
-                    latlong,
-                    y,
-                    Some(x_in),
+                    None$(.or(Some($x_in)))?,
                     q,
                     nrep,
                     nrep_tune,
@@ -869,10 +835,10 @@ macro_rules! wrap_r_spur_test {
     };
 }
 
-wrap_r_spur_test!(wrap__rust_run_spur_i0, no_x, true);
-wrap_r_spur_test!(wrap__rust_run_spur_i1, no_x, false);
-wrap_r_spur_test!(wrap__rust_run_spur_i0_resid, with_x, true);
-wrap_r_spur_test!(wrap__rust_run_spur_i1_resid, with_x, false);
+wrap_r_spur_test!(wrap__rust_run_spur_i0, true);
+wrap_r_spur_test!(wrap__rust_run_spur_i1, false);
+wrap_r_spur_test!(wrap__rust_run_spur_i0_resid, true, x_in);
+wrap_r_spur_test!(wrap__rust_run_spur_i1_resid, false, x_in);
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 unsafe fn parse_r_hl_common(
