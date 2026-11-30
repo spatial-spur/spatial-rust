@@ -85,11 +85,15 @@ impl RListBuilder {
             err: None,
         }
     }
-    unsafe fn push(&mut self, key: &'static str, sexp: SEXP) -> SEXP {
+    unsafe fn push_with(
+        &mut self,
+        key: &'static str,
+        make: impl FnOnce() -> Result<SEXP, String>,
+    ) -> SEXP {
         if self.err.is_some() || has_unwound() {
             return r_nil();
         }
-        match self.guard.protect(sexp) {
+        match make().and_then(|sexp| self.guard.protect(sexp)) {
             Ok(p) => {
                 self.items.push((key, p));
                 p
@@ -100,39 +104,17 @@ impl RListBuilder {
             }
         }
     }
+    unsafe fn push(&mut self, key: &'static str, sexp: SEXP) -> SEXP {
+        self.push_with(key, || Ok(sexp))
+    }
     unsafe fn real(&mut self, key: &'static str, v: f64) -> SEXP {
-        if self.err.is_some() || has_unwound() {
-            return r_nil();
-        }
-        match make_scalar_real(v) {
-            Ok(s) => self.push(key, s),
-            Err(e) => {
-                self.err = Some(e);
-                r_nil()
-            }
-        }
+        self.push_with(key, || make_scalar_real(v))
     }
     unsafe fn bool(&mut self, key: &'static str, v: bool) {
-        if self.err.is_some() || has_unwound() {
-            return;
-        }
-        match make_scalar_bool(v) {
-            Ok(s) => {
-                self.push(key, s);
-            }
-            Err(e) => self.err = Some(e),
-        }
+        self.push_with(key, || make_scalar_bool(v));
     }
     unsafe fn int(&mut self, key: &'static str, v: i32) {
-        if self.err.is_some() || has_unwound() {
-            return;
-        }
-        match make_scalar_int(v) {
-            Ok(s) => {
-                self.push(key, s);
-            }
-            Err(e) => self.err = Some(e),
-        }
+        self.push_with(key, || make_scalar_int(v));
     }
     unsafe fn usize(&mut self, key: &'static str, v: usize) -> Result<(), String> {
         self.int(key, usize_to_i32(v, key)?);
