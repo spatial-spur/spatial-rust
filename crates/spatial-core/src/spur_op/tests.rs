@@ -1,7 +1,7 @@
 use super::halflife::{
     add_halflife_likelihood_terms, half_life_covariances_from_h, half_life_mixture_checked,
     half_life_search_grid_060, half_power, halflife_cancellation_bound, halflife_tile_size,
-    log_sum_exp, quadratic_form_from_sym_factor, MAX_HALFLIFE_TILE_BYTES,
+    quadratic_form_from_sym_factor, MAX_HALFLIFE_TILE_BYTES,
 };
 use super::*;
 use crate::contract::accept_halflife_level;
@@ -214,7 +214,7 @@ fn halflife_worker_scratch_and_likelihood_terms_are_stable() {
     let draws = [1.0, 2.0, 1.0, 3.0];
     let form = quadratic_form_from_sym_factor(&lower, &draws, 2, 0);
     assert!((form / 1e-14 - 1.0).abs() < 4.0 * f64::EPSILON);
-    let log_total = log_sum_exp(&[1000.0, 1000.0]);
+    let log_total = linalg::log_sum_exp([1000.0, 1000.0].into_iter());
     assert!((log_total - 1000.0 - 2.0_f64.ln()).abs() < 1e-13);
     assert!(halflife_cancellation_bound(&[1e308, 1e308], 1).is_finite());
 }
@@ -1122,7 +1122,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
     assert!(sums[0].is_nan());
     let dominant_log = 140.0_f64 * 10.0_f64.ln() - 30.0 * (1e11_f64).ln();
     let secondary_log = 0.0_f64 - 30.0 * (1e7_f64).ln();
-    let true_log_sum = log_sum_exp(&[dominant_log, secondary_log]);
+    let true_log_sum = linalg::log_sum_exp([dominant_log, secondary_log].into_iter());
     assert!(true_log_sum > -200.0 * 10.0_f64.ln());
     assert!(true_log_sum - secondary_log > 40.0);
 

@@ -528,7 +528,7 @@ fn exact_diagonal_support(omega: &[f64], n: usize, width: usize) -> Option<Scale
     (explained == omega[0]).then(|| ScaledVariances::new(radius_squared, 1.0))
 }
 
-fn log_sum_exp(iter: impl Iterator<Item = f64> + Clone) -> f64 {
+pub(crate) fn log_sum_exp(iter: impl Iterator<Item = f64> + Clone) -> f64 {
     let max_val = iter.clone().fold(f64::NEG_INFINITY, f64::max);
     if !max_val.is_finite() {
         return max_val;

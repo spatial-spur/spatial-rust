@@ -365,13 +365,7 @@ fn halflife_log_draw_sum(
         };
         log_ha[j] = log_weights[j] + ha.log_inv_sqrt_det - 0.5 * q * form.ln();
     }
-    Ok(log_sum_exp(log_ha) - log_null_density)
-}
-
-pub(super) fn log_sum_exp(terms: &[f64]) -> f64 {
-    let max = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let scaled_sum = terms.iter().map(|&term| (term - max).exp()).sum::<f64>();
-    max + scaled_sum.ln()
+    Ok(linalg::log_sum_exp(log_ha.iter().copied()) - log_null_density)
 }
 
 fn half_life_quadrature_preflight(
@@ -686,7 +680,7 @@ pub struct PreparedHalfLife<'a> {
     weights: Vec<f64>,
     log_weights: Vec<f64>,
     ha_factors: Vec<SpectralFactor>,
-    ha_x_log: Vec<f64>,
+    log_alt_observed: f64,
     w_ha: Vec<f64>,
     cancellation_scale: Vec<f64>,
     max_tile: usize,
@@ -964,7 +958,7 @@ impl<'a> PreparedHalfLife<'a> {
             weights,
             log_weights,
             ha_factors,
-            ha_x_log,
+            log_alt_observed: linalg::log_sum_exp(ha_x_log.iter().copied()),
             w_ha,
             cancellation_scale,
             max_tile,
@@ -1007,7 +1001,7 @@ impl<'a> PreparedHalfLife<'a> {
             ));
         }
         let log_ho_obs = ho.log_inv_sqrt_det - 0.5 * q_f * qnorm_obs.ln();
-        let log_obs_sum = log_sum_exp(&self.ha_x_log) - log_ho_obs;
+        let log_obs_sum = self.log_alt_observed - log_ho_obs;
         let obs_sum = log_obs_sum.exp();
 
         for ((dst, &weight), ha) in det_ratios
