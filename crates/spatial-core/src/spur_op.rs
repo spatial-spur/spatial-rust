@@ -718,15 +718,14 @@ fn select_leading_subspace(
         }
     }
     let more_positive = next.is_some_and(|v| v > pos_thresh);
-    let meta = BasisMetadata {
-        kind: BasisKind::Exact,
-        q_requested: q,
-        q_effective: q,
-        positive_rank_lower_bound: observed_rank + usize::from(more_positive),
-        total_positive_rank: (!more_positive).then_some(observed_rank),
-        all_positive_directions_used: Some(!more_positive && q == observed_rank),
-        retained_tie_count: basis::retained_tie_count(&blocks.ends, q),
-    };
+    let meta = basis::rank_metadata(
+        BasisKind::Exact,
+        q,
+        q,
+        observed_rank,
+        more_positive,
+        &blocks.ends,
+    );
     Ok((r, meta, blocks.tied))
 }
 

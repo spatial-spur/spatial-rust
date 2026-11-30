@@ -33,12 +33,11 @@ fn v09_partial_landmarks_with_near_tied_local_spectra() {
     let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, false).unwrap();
     let mesh = DecayMesh::build(&geom, 0.2, false).unwrap();
     let c0_norm = mesh.summary.c0_norm.unwrap();
-    let c0_phys = mesh.summary.c0_phys.unwrap();
     let subsets: Vec<Vec<_>> = vec![(0..m).collect(), (m..n).collect()];
     // Both subsets omit half the sites, including when the shortcut is allowed.
-    let actual = landmark_basis_prepared(&geom, &subsets, c0_norm, c0_phys, q, true).unwrap();
-    assert_eq!(actual.candidates, vec![2]);
-    assert_eq!(actual.metadata.retained_tie_count, 1);
+    let (weights, blocks) = landmark_basis_prepared(&geom, &subsets, c0_norm, q, true).unwrap();
+    assert_eq!(blocks.ends, vec![2]);
+    assert_eq!(crate::basis::retained_tie_count(&blocks.ends, q), 1);
 
     let mut weighted_pool = vec![0.0; n * n];
     let mut block_mean_pool = vec![0.0; n * n];
@@ -122,16 +121,11 @@ fn v09_partial_landmarks_with_near_tied_local_spectra() {
                 .map(|(a, b)| a - b),
         )
     };
-    let error = diff(&actual.weights, &weighted);
+    let error = diff(&weights, &weighted);
     let mean_difference = diff(&weighted, &block_mean);
     let width = q + 1;
-    let omegas = project_mesh_omegas(
-        &geom,
-        &[&actual.weights, &block_mean],
-        width,
-        &mesh.rates_norm,
-    )
-    .unwrap();
+    let omegas =
+        project_mesh_omegas(&geom, &[&weights, &block_mean], width, &mesh.rates_norm).unwrap();
     let expected_length = |om: &[f64]| {
         let selected = select_final_q(om, width, &[q], 1e-7).unwrap().unwrap();
         selected.solution.cv * (std::f64::consts::PI / 8.0).sqrt()

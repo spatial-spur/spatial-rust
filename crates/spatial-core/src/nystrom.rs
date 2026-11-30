@@ -91,13 +91,32 @@ pub fn landmark_basis(
     let cal = crate::calibration::calibrate_geometry(&geom, request.avc)?;
     let l = request.landmarks.min(n);
     let subsets = generate_landmarks(n, l, request.samples, request.seed)?;
-    landmark_basis_prepared(
-        &geom,
-        &subsets,
-        cal.c_norm,
-        cal.c_phys,
-        request.components,
-        true,
+    let (weights, blocks) =
+        landmark_basis_prepared(&geom, &subsets, cal.c_norm, request.components, true)?;
+    let metadata = landmark_metadata(request.components, l == n, &blocks);
+    Ok(LandmarkBasis {
+        weights,
+        c0_norm: cal.c_norm,
+        c0_phys: cal.c_phys,
+        candidates: blocks.ends,
+        tied: blocks.tied,
+        cutoff_tied: blocks.cutoff_tied,
+        more_positive: blocks.more_positive,
+        metadata,
+    })
+}
+
+fn landmark_metadata(q: usize, full_sample: bool, blocks: &PositiveBlocks) -> BasisMetadata {
+    let rank = blocks.retained_rank();
+    // A full sample exposes the exact prefix width. An unfinished pooled leading
+    // block establishes at least one positive direction, but has no complete block yet.
+    basis::rank_metadata(
+        BasisKind::Nystrom,
+        q,
+        if full_sample { q } else { rank },
+        rank,
+        blocks.more_positive || (!full_sample && rank == 0 && blocks.cutoff_tied),
+        &blocks.ends,
     )
 }
 
@@ -107,10 +126,9 @@ pub(crate) fn landmark_basis_prepared(
     geom: &UnitDiameterGeometry<'_>,
     subsets: &[Vec<usize>],
     c0_norm: f64,
-    c0_phys: f64,
     q: usize,
     allow_exact_shortcut: bool,
-) -> Result<LandmarkBasis, CoreError> {
+) -> Result<(Vec<f64>, PositiveBlocks), CoreError> {
     let n = geom.n();
     if subsets.is_empty() || q == 0 {
         return Err(CoreError::invalid_input(
@@ -130,19 +148,7 @@ pub(crate) fn landmark_basis_prepared(
     // Complete-sample shortcut when ell == m (single subset containing all sites).
     if allow_exact_shortcut && m == n {
         let dmat = geom.dense_norm_matrix()?;
-        let exact = basis::scpc_basis(&dmat, n, c0_norm, q)?;
-        let mut metadata = exact.metadata(q, q);
-        metadata.kind = BasisKind::Nystrom;
-        return Ok(LandmarkBasis {
-            weights: exact.weights,
-            c0_norm,
-            c0_phys,
-            candidates: exact.candidates,
-            tied: exact.tied,
-            cutoff_tied: exact.cutoff_tied,
-            more_positive: exact.more_positive,
-            metadata,
-        });
+        return Ok(basis::scpc_basis(&dmat, n, c0_norm, q)?.into_prefix());
     }
 
     let extend_one = |idx: usize| {
@@ -207,18 +213,7 @@ pub(crate) fn landmark_basis_prepared(
         offset += width;
     }
 
-    let (weights, blocks, meta) =
-        combine_landmarks(&wall, n, q, total_columns, any_local_more_positive)?;
-    Ok(LandmarkBasis {
-        weights,
-        c0_norm,
-        c0_phys,
-        candidates: blocks.ends,
-        tied: blocks.tied,
-        cutoff_tied: blocks.cutoff_tied,
-        more_positive: blocks.more_positive,
-        metadata: meta,
-    })
+    combine_landmarks(&wall, n, q, total_columns, any_local_more_positive)
 }
 
 /// Scale local orthonormal eigenvectors `U_r` by `A_r^{-1/2} = diag(lambda_r^{-1/2})`,
@@ -315,20 +310,20 @@ fn project_landmarks(
     Ok(projected)
 }
 
-pub(crate) fn combine_landmarks(
+fn combine_landmarks(
     wall: &[f64],
     n: usize,
     q: usize,
     columns: usize,
     any_local_more_positive: bool,
-) -> Result<(Vec<f64>, PositiveBlocks, BasisMetadata), CoreError> {
+) -> Result<(Vec<f64>, PositiveBlocks), CoreError> {
     let mut gram = crate::zeroed(&[columns, columns], "landmark Gram matrix")?;
     linalg::multiply(wall, wall, &mut gram, columns, n, columns, true);
     let retained = q.min(columns);
     // Pooled operator H_pool = E E^T has operator size m_op = n!
     let eigen = basis::symmetric_eigenpairs_with_op_size(&gram, columns, retained, n)?;
     let mut blocks = positive_blocks(&eigen.values, eigen.next_value, n);
-    let rank = blocks.ends.last().copied().unwrap_or(0);
+    let rank = blocks.retained_rank();
     let mut weights = crate::zeroed(&[n, q + 1], "landmark weights")?;
     let col0 = (n as f64).sqrt().recip();
     for row in weights.chunks_exact_mut(q + 1) {
@@ -336,16 +331,7 @@ pub(crate) fn combine_landmarks(
     }
     if rank == 0 {
         if blocks.cutoff_tied {
-            let meta = BasisMetadata {
-                kind: BasisKind::Nystrom,
-                q_requested: q,
-                q_effective: 0,
-                positive_rank_lower_bound: 1,
-                total_positive_rank: None,
-                all_positive_directions_used: Some(false),
-                retained_tie_count: 0,
-            };
-            return Ok((weights, blocks, meta));
+            return Ok((weights, blocks));
         }
         let lmax = eigen.values.first().copied().unwrap_or(0.0);
         let tau = basis::tau_floor(n);
@@ -403,54 +389,22 @@ pub(crate) fn combine_landmarks(
         ortho_cols[kept] = col;
         kept += 1;
     }
-    let final_rank = if kept < rank {
+    if kept < rank {
         blocks.ends.retain(|&end| end <= kept);
         blocks.cutoff_tied = blocks.ends.is_empty();
         blocks.more_positive = false;
-        blocks.ends.last().copied().unwrap_or(0)
-    } else {
-        if rank == q && any_local_more_positive {
-            blocks.more_positive = true;
-        }
-        rank
-    };
-    if final_rank == 0 && blocks.cutoff_tied {
-        let meta = BasisMetadata {
-            kind: BasisKind::Nystrom,
-            q_requested: q,
-            q_effective: 0,
-            positive_rank_lower_bound: 1,
-            total_positive_rank: None,
-            all_positive_directions_used: Some(false),
-            retained_tie_count: 0,
-        };
-        return Ok((weights, blocks, meta));
+    } else if rank == q && any_local_more_positive {
+        blocks.more_positive = true;
     }
-    for (i, row) in weights.chunks_exact_mut(q + 1).enumerate() {
-        for (c, col) in ortho_cols[..final_rank].iter().enumerate() {
-            row[1 + c] = col[i];
+    let final_rank = blocks.retained_rank();
+    if final_rank > 0 {
+        for (i, row) in weights.chunks_exact_mut(q + 1).enumerate() {
+            for (c, col) in ortho_cols[..final_rank].iter().enumerate() {
+                row[1 + c] = col[i];
+            }
         }
     }
-
-    let max_pos = blocks.ends.last().copied().unwrap_or(0);
-    let meta = BasisMetadata {
-        kind: BasisKind::Nystrom,
-        q_requested: q,
-        q_effective: final_rank,
-        positive_rank_lower_bound: if blocks.more_positive {
-            max_pos + 1
-        } else {
-            max_pos
-        },
-        total_positive_rank: if blocks.more_positive {
-            None
-        } else {
-            Some(max_pos)
-        },
-        all_positive_directions_used: Some(!blocks.more_positive && final_rank == max_pos),
-        retained_tie_count: basis::retained_tie_count(&blocks.ends, final_rank),
-    };
-    Ok((weights, blocks, meta))
+    Ok((weights, blocks))
 }
 
 #[cfg(test)]
@@ -479,7 +433,7 @@ mod tests {
     #[test]
     fn pooled_landmarks_recover_left_singular_directions() {
         let wall = [1., 0., -1., 0., 0., 3., 0., -3., 0., 0.];
-        let (out, blocks, _) = combine_landmarks(&wall, 5, 2, 2, false).unwrap();
+        let (out, blocks) = combine_landmarks(&wall, 5, 2, 2, false).unwrap();
         assert_eq!(blocks.ends, [1, 2]);
         let large = [0., 0., 1. / 2.0_f64.sqrt(), -1. / 2.0_f64.sqrt(), 0.];
         let small = [1. / 2.0_f64.sqrt(), -1. / 2.0_f64.sqrt(), 0., 0., 0.];
@@ -508,14 +462,12 @@ mod tests {
             UnitDiameterGeometry::new(&coords, n, 2, Metric::GreatCircleLonLat, true).unwrap();
         let cal = crate::calibration::calibrate_geometry(&geom, 0.1).unwrap();
         let subsets = generate_landmarks(n, n, 1, 7).unwrap();
-        let lb =
-            landmark_basis_prepared(&geom, &subsets, cal.c_norm, cal.c_phys, 3, false).unwrap();
+        let (weights, _) = landmark_basis_prepared(&geom, &subsets, cal.c_norm, 3, false).unwrap();
         let dm = geom.dense_norm_matrix().unwrap();
-        let exact = basis::scpc_basis(&dm, n, lb.c0_norm, 3).unwrap();
+        let exact = basis::scpc_basis(&dm, n, cal.c_norm, 3).unwrap();
         let mut p_approx = vec![0.0; n * n];
         let mut p_exact = vec![0.0; n * n];
-        let a_sub: Vec<f64> = lb
-            .weights
+        let a_sub: Vec<f64> = weights
             .as_chunks::<4>()
             .0
             .iter()
@@ -552,7 +504,7 @@ mod tests {
         coords.extend_from_slice(&[1.0, 0.0]);
         let geom = UnitDiameterGeometry::new(&coords, 9, 2, Metric::Euclidean, true).unwrap();
         let subset_zero_rank = vec![vec![0, 1, 2, 3], vec![0, 1, 2, 8]];
-        let err = landmark_basis_prepared(&geom, &subset_zero_rank, 1.0, 1.0, 1, false)
+        let err = landmark_basis_prepared(&geom, &subset_zero_rank, 1.0, 1, false)
             .err()
             .expect("all-colocated landmark sample must fail without skipping");
         assert!(
@@ -642,16 +594,41 @@ mod tests {
             wall[i * 2 + 1] = sign1 * s;
         }
         // Request q=1 when next eigenvalue ties at 1.0 -> zero complete block, cutoff_tied=true, Ok(...) returned.
-        let (_, blocks, meta) = combine_landmarks(&wall, n, 1, 2, true).unwrap();
+        let (_, blocks) = combine_landmarks(&wall, n, 1, 2, true).unwrap();
         assert!(blocks.ends.is_empty());
         assert!(blocks.cutoff_tied);
-        assert_eq!(meta.q_effective, 0);
+        assert_eq!(landmark_metadata(1, false, &blocks).q_effective, 0);
 
         // Expanding to q=2 retains the complete tied block.
-        let (_, blocks2, meta2) = combine_landmarks(&wall, n, 2, 2, false).unwrap();
+        let (_, blocks2) = combine_landmarks(&wall, n, 2, 2, false).unwrap();
         assert_eq!(blocks2.ends, vec![2]);
         assert!(!blocks2.cutoff_tied);
-        assert_eq!(meta2.q_effective, 2);
+        assert_eq!(landmark_metadata(2, false, &blocks2).q_effective, 2);
+    }
+
+    #[test]
+    fn full_sample_landmarks_report_exact_prefix_width_when_cutoff_is_tied() {
+        let coords = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let basis = landmark_basis(
+            &coords,
+            3,
+            3,
+            Metric::Euclidean,
+            &LandmarkRequest {
+                avc: 0.1,
+                components: 1,
+                landmarks: 3,
+                samples: 1,
+                seed: 7,
+            },
+        )
+        .unwrap();
+        assert!(basis.cutoff_tied);
+        assert!(basis.candidates.is_empty());
+        assert_eq!(basis.metadata.kind, BasisKind::Nystrom);
+        assert_eq!(basis.metadata.q_effective, 1);
+        assert_eq!(basis.metadata.positive_rank_lower_bound, 1);
+        assert_eq!(basis.metadata.total_positive_rank, None);
     }
 
     #[test]

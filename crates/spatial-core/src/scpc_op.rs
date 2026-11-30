@@ -1,8 +1,9 @@
 //! 0.6.0 exact and Nyström SCPC inference pipeline.
 
-use crate::basis::scpc_basis;
+use crate::basis::{rank_metadata, scpc_basis};
 use crate::contract::{
-    AdvisoryFlags, BasisMetadata, CalibrationStatus, DecayMeshSummary, DistanceUnits, RateUnits,
+    AdvisoryFlags, BasisKind, BasisMetadata, CalibrationStatus, DecayMeshSummary, DistanceUnits,
+    RateUnits,
 };
 use crate::covariance;
 use crate::distance::{Locations, Metric, UnitDiameterGeometry};
@@ -918,40 +919,18 @@ pub(crate) fn run_scpc_prepared(
             let geom = UnitDiameterGeometry::new(common.coords, n, common.d, common.metric, exact)?;
             let mesh = DecayMesh::build(&geom, common.avc, false)?;
             let c0_norm = mesh.summary.c0_norm.expect("calibrated normalized c0");
-            let c0_phys = mesh.summary.c0_phys.expect("calibrated physical c0");
             let distmat = exact.then(|| geom.dense_norm_matrix()).transpose()?;
 
             let mut qmax = q_limit.min(INITIAL_PREFIX_LIMIT);
-            let (weights, candidates, mut basis_metadata, selected) = loop {
-                qmax = qmax.min(q_limit);
-                let (weights, candidates, cutoff_tied, more_positive, meta) =
-                    match (distmat.as_deref(), subsets_opt.as_deref()) {
-                        (Some(dm), None) => {
-                            let b = scpc_basis(dm, n, c0_norm, qmax)?;
-                            let meta = b.metadata(qmax, qmax);
-                            (
-                                b.weights,
-                                b.candidates,
-                                b.cutoff_tied,
-                                b.more_positive,
-                                meta,
-                            )
-                        }
-                        (None, Some(subsets)) => {
-                            let lb = landmark_basis_prepared(
-                                &geom, subsets, c0_norm, c0_phys, qmax, true,
-                            )?;
-                            (
-                                lb.weights,
-                                lb.candidates,
-                                lb.cutoff_tied,
-                                lb.more_positive,
-                                lb.metadata,
-                            )
-                        }
-                        _ => unreachable!(),
-                    };
-                if cutoff_tied {
+            let (weights, blocks, selected) = loop {
+                let (weights, blocks) = match (distmat.as_deref(), subsets_opt.as_deref()) {
+                    (Some(dm), None) => scpc_basis(dm, n, c0_norm, qmax)?.into_prefix(),
+                    (None, Some(subsets)) => {
+                        landmark_basis_prepared(&geom, subsets, c0_norm, qmax, true)?
+                    }
+                    _ => unreachable!(),
+                };
+                if blocks.cutoff_tied {
                     if qmax < q_limit {
                         qmax = q_limit.min(qmax * 2);
                         continue;
@@ -969,7 +948,7 @@ pub(crate) fn run_scpc_prepared(
                 let oms = project_mesh_omegas(&geom, &[&weights], full_width, &mesh.rates_norm)?
                     .remove(0);
                 let Some(selected) =
-                    select_final_q(&oms, full_width, &candidates, common.cv_tolerance)?
+                    select_final_q(&oms, full_width, &blocks.ends, common.cv_tolerance)?
                 else {
                     let tau = crate::basis::tau_floor(n);
                     return Err(CoreError::degenerate(
@@ -979,22 +958,28 @@ pub(crate) fn run_scpc_prepared(
                         "SCPC has no complete positive spatial block (tau_floor={tau:.3e})."
                     )));
                 };
-                let max_cand = *candidates.last().unwrap();
-                if selected.q == max_cand && more_positive && qmax < q_limit {
+                if selected.q == blocks.retained_rank() && blocks.more_positive && qmax < q_limit {
                     qmax = q_limit.min(qmax * 2);
                     continue;
                 }
-                break (weights, candidates, meta, selected);
+                break (weights, blocks, selected);
             };
             drop(distmat);
 
             let q = selected.q;
-            basis_metadata.q_effective = q;
-            basis_metadata.retained_tie_count = crate::basis::retained_tie_count(&candidates, q);
-            basis_metadata.all_positive_directions_used = basis_metadata
-                .total_positive_rank
-                .map(|rank| q == rank)
-                .or(basis_metadata.all_positive_directions_used);
+            let kind = if exact {
+                BasisKind::Exact
+            } else {
+                BasisKind::Nystrom
+            };
+            let basis_metadata = rank_metadata(
+                kind,
+                qmax,
+                q,
+                blocks.retained_rank(),
+                blocks.more_positive,
+                &blocks.ends,
+            );
             let full_width = qmax + 1;
             let wfin = trim_basis_columns(&weights, n, full_width, q + 1)?;
             Ok(ScpcPhaseOne {

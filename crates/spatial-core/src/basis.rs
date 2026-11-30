@@ -43,22 +43,35 @@ pub struct ScpcBasis {
 }
 
 impl ScpcBasis {
-    pub(crate) fn metadata(&self, q_requested: usize, q_effective: usize) -> BasisMetadata {
-        let max_pos = self.candidates.last().copied().unwrap_or(0);
-        let (lb, total, all_used) = if self.more_positive {
-            (max_pos + 1, None, Some(false))
-        } else {
-            (max_pos, Some(max_pos), Some(q_effective == max_pos))
-        };
-        BasisMetadata {
-            kind: BasisKind::Exact,
-            q_requested,
-            q_effective,
-            positive_rank_lower_bound: lb,
-            total_positive_rank: total,
-            all_positive_directions_used: all_used,
-            retained_tie_count: retained_tie_count(&self.candidates, q_effective),
-        }
+    pub(crate) fn into_prefix(self) -> (Vec<f64>, PositiveBlocks) {
+        (
+            self.weights,
+            PositiveBlocks {
+                ends: self.candidates,
+                tied: self.tied,
+                cutoff_tied: self.cutoff_tied,
+                more_positive: self.more_positive,
+            },
+        )
+    }
+}
+
+pub(crate) fn rank_metadata(
+    kind: BasisKind,
+    q_requested: usize,
+    q_effective: usize,
+    observed_rank: usize,
+    more_positive: bool,
+    block_ends: &[usize],
+) -> BasisMetadata {
+    BasisMetadata {
+        kind,
+        q_requested,
+        q_effective,
+        positive_rank_lower_bound: observed_rank + usize::from(more_positive),
+        total_positive_rank: (!more_positive).then_some(observed_rank),
+        all_positive_directions_used: Some(!more_positive && q_effective == observed_rank),
+        retained_tie_count: retained_tie_count(block_ends, q_effective),
     }
 }
 
@@ -265,6 +278,12 @@ pub(crate) struct PositiveBlocks {
     pub tied: bool,
     pub cutoff_tied: bool,
     pub more_positive: bool,
+}
+
+impl PositiveBlocks {
+    pub(crate) fn retained_rank(&self) -> usize {
+        self.ends.last().copied().unwrap_or(0)
+    }
 }
 
 /// Partition leading eigenvalues under `spec/0.6.0/numerics.md#21-rank-and-eigenvalue-blocks`:
