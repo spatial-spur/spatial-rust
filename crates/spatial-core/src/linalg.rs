@@ -1,5 +1,12 @@
 use crate::CoreError;
 
+pub(crate) fn norm_in_scaled_units(values: impl Iterator<Item = f64>, scale: f64) -> f64 {
+    values
+        .map(|value| (value / scale).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
 pub(crate) fn column_means(values: &[f64], n: usize, width: usize) -> Vec<f64> {
     let mut means = vec![0.0; width];
     for row in values.chunks_exact(width) {

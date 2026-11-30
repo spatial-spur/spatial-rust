@@ -293,11 +293,7 @@ impl HalfLifeScratch {
 
 pub(super) fn halflife_cancellation_bound(matrix: &[f64], p_pairs: usize) -> f64 {
     let scale = matrix.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let scaled_frobenius = matrix
-        .iter()
-        .map(|v| (v / scale).powi(2))
-        .sum::<f64>()
-        .sqrt();
+    let scaled_frobenius = linalg::norm_in_scaled_units(matrix.iter().copied(), scale);
     scale * (8.0e5 * f64::EPSILON * (p_pairs as f64) * scaled_frobenius)
 }
 

@@ -741,20 +741,15 @@ fn project_scaled_y_cols(
     let mut p_mat = vec![0.0_f64; q * n_y];
     linalg::multiply(basis_r, y_scaled, &mut p_mat, q, n, n_y, true);
     for j in 0..n_y {
-        let p_max = (0..q)
-            .map(|r| p_mat[r * n_y + j].abs())
-            .fold(0.0_f64, f64::max);
+        let values = (0..q).map(|r| p_mat[r * n_y + j]);
+        let p_max = values.clone().map(f64::abs).fold(0.0_f64, f64::max);
         if !p_max.is_finite() || p_max == 0.0 {
             return Err(
                 CoreError::degenerate("projected SPUR response column has zero norm")
                     .with_message(format!("projected SPUR response column {j} has zero norm")),
             );
         }
-        let p_norm = p_max
-            * (0..q)
-                .map(|r| (p_mat[r * n_y + j] / p_max).powi(2))
-                .sum::<f64>()
-                .sqrt();
+        let p_norm = p_max * linalg::norm_in_scaled_units(values, p_max);
         if !p_norm.is_finite() || p_norm <= 1e-12 * y_norms[j] {
             return Err(CoreError::degenerate(
                 "projected SPUR response column is indistinguishable from zero",
@@ -815,12 +810,7 @@ fn center_scaled_y_column(
     if !max_abs.is_finite() || max_abs == 0.0 {
         return Err(zero_variation());
     }
-    let norm = max_abs
-        * col
-            .iter()
-            .map(|v| (v / max_abs).powi(2))
-            .sum::<f64>()
-            .sqrt();
+    let norm = max_abs * linalg::norm_in_scaled_units(col.iter().copied(), max_abs);
     if !norm.is_finite() || norm <= 0.0 {
         return Err(zero_variation());
     }
@@ -861,12 +851,7 @@ fn prepare_y_projections(
             if !max.is_finite() || max == 0.0 {
                 return Err(zero_residual());
             }
-            let residual_norm = max
-                * residual
-                    .iter()
-                    .map(|v| (v / max).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
+            let residual_norm = max * linalg::norm_in_scaled_units(residual.iter().copied(), max);
             if !residual_norm.is_finite() || residual_norm <= 1e-12 * col_norm {
                 return Err(zero_residual());
             }

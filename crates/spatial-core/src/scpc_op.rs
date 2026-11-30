@@ -190,11 +190,7 @@ fn scaled_norm(values: impl Iterator<Item = f64> + Clone) -> f64 {
     if scale == 0.0 || !scale.is_finite() {
         return scale;
     }
-    scale
-        * values
-            .map(|value| (value / scale).powi(2))
-            .sum::<f64>()
-            .sqrt()
+    scale * linalg::norm_in_scaled_units(values, scale)
 }
 
 /// SCPC probabilities are homogeneous in all columns of a coefficient's W.
