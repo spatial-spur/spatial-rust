@@ -10,7 +10,7 @@ use crate::distance::{Locations, Metric, UnitDiameterGeometry};
 use crate::linalg::{self, TailKind};
 use crate::mesh::DecayMesh;
 use crate::nystrom::{generate_landmarks, landmark_basis_prepared};
-use crate::preparation::ScpcGeometry;
+use crate::preparation::{ScpcGeometry, ScpcInference::Unconditional, ScpcOptions};
 use crate::threads::{collect_mapped, run_with_threads, use_parallel};
 use crate::{checked_len, CoreError};
 use rayon::prelude::*;
@@ -33,9 +33,6 @@ pub(crate) struct ScpcRequest<'a> {
     pub(crate) n: usize,
     pub(crate) d: usize,
     pub(crate) metric: Metric,
-    pub(crate) avc: f64,
-    pub(crate) uncond: bool,
-    pub(crate) cvs: bool,
     pub(crate) coef: &'a [f64],
     pub(crate) wj: &'a [f64],
     pub(crate) cluster_id: Option<&'a [usize]>,
@@ -44,9 +41,7 @@ pub(crate) struct ScpcRequest<'a> {
     pub(crate) xjs: Option<&'a [f64]>,
     pub(crate) projection: Option<ProjectionFactors<'a>>,
     pub(crate) raw_ols: Option<(&'a [f64], usize, &'a [f64])>,
-    pub(crate) cv_tolerance: f64,
-    pub(crate) nthreads: Option<usize>,
-    pub(crate) mode: ScpcGeometry,
+    pub(crate) options: ScpcOptions,
 }
 
 /// Output of exact and approximate SCPC inference.
@@ -230,9 +225,14 @@ fn build_conditional_basis(
         n,
         d: 1,
         metric: Metric::Euclidean,
-        avc: 0.03,
-        uncond: false,
-        cvs: false,
+        options: ScpcOptions {
+            avc: 0.03,
+            inference: crate::preparation::ScpcInference::ConditionalOls,
+            cvs: false,
+            cv_tolerance: 0.001,
+            nthreads: None,
+            geometry: ScpcGeometry::Exact,
+        },
         coef: &xjs[..k_use],
         wj: &[],
         cluster_id,
@@ -241,9 +241,6 @@ fn build_conditional_basis(
         xjs: Some(xjs),
         projection,
         raw_ols: None,
-        cv_tolerance: 0.001,
-        nthreads: None,
-        mode: ScpcGeometry::Exact,
     };
     conditional_basis(wfin, q, &common, xj, xjs, col_j, None)
 }
@@ -516,7 +513,7 @@ fn check_colocation_group_degeneracy(
 }
 
 fn validate_prepared_request(req: &ScpcRequest<'_>) -> Result<(), CoreError> {
-    let (avc, cv_tolerance) = (req.avc, req.cv_tolerance);
+    let (avc, cv_tolerance) = (req.options.avc, req.options.cv_tolerance);
     if !avc.is_finite() || avc <= 0.0 || avc >= 1.0 {
         return Err(CoreError::calibration(
             "avc must lie strictly in (0, 1) and exceed the co-location fraction",
@@ -530,7 +527,7 @@ fn validate_prepared_request(req: &ScpcRequest<'_>) -> Result<(), CoreError> {
     let m_obs = req.cluster_id.map_or(req.n, <[usize]>::len);
     // Stored within-transformed designs bypass the fixed-effect check in fitted preparation.
     if let Some(fe) = req.fe_id {
-        if req.uncond {
+        if req.options.inference == Unconditional {
             return Err(CoreError::invalid_input(
                 "unconditional SCPC does not accept absorbed fe_id",
             ));
@@ -558,7 +555,10 @@ fn validate_prepared_request(req: &ScpcRequest<'_>) -> Result<(), CoreError> {
             ));
         }
     }
-    if let Some((u, v, rank)) = req.projection.filter(|_| !req.uncond) {
+    if let Some((u, v, rank)) = req
+        .projection
+        .filter(|_| req.options.inference != Unconditional)
+    {
         let expected = checked_len(&[m_obs, rank])?;
         if u.len() != expected || v.len() != expected {
             return Err(CoreError::invalid_input(
@@ -657,7 +657,7 @@ fn finalize_scpc_output(
         basis_metadata,
     } = phase1;
     drop(geom);
-    let (coef, cvs, cv_tolerance) = (common.coef, common.cvs, common.cv_tolerance);
+    let (coef, cvs, cv_tolerance) = (common.coef, common.options.cvs, common.options.cv_tolerance);
     let k_use = coef.len();
     let q = selected.q;
     let cv_loc_sol = selected.solution;
@@ -811,12 +811,13 @@ fn finish_scpc_pipeline(
     let q = phase1.selected.q;
     let width = q + 1;
     // Host fixed-effect callbacks execute strictly on the initiating thread without requiring Sync.
-    let precomputed_wx = (!common.uncond && residualize.is_some())
+    let conditional = common.options.inference != Unconditional;
+    let precomputed_wx = (conditional && residualize.is_some())
         .then(|| project_conditional_weights(&phase1.geom, &phase1.wfin, q, common, residualize))
         .transpose()?;
 
-    run_with_threads(common.nthreads, || {
-        let wx_list = if common.uncond {
+    run_with_threads(common.options.nthreads, || {
+        let wx_list = if !conditional {
             None
         } else if precomputed_wx.is_some() {
             precomputed_wx
@@ -851,7 +852,7 @@ pub(crate) fn run_scpc_prepared(
     // and finiteness of the influence and direction arrays before this call.
     validate_prepared_request(&common)?;
     let n = common.n;
-    let (exact, q_limit, subsets_opt) = match common.mode {
+    let (exact, q_limit, subsets_opt) = match common.options.geometry {
         ScpcGeometry::Exact => (true, n - 1, None),
         ScpcGeometry::Nystrom {
             seed,
@@ -869,10 +870,10 @@ pub(crate) fn run_scpc_prepared(
     };
 
     let phase1 = run_with_threads(
-        common.nthreads,
+        common.options.nthreads,
         || -> Result<ScpcPhaseOne<'_>, CoreError> {
             let geom = UnitDiameterGeometry::new(common.coords, n, common.d, common.metric, exact)?;
-            let mesh = DecayMesh::build(&geom, common.avc, false)?;
+            let mesh = DecayMesh::build(&geom, common.options.avc, false)?;
             let c0_norm = mesh.summary.c0_norm.expect("calibrated normalized c0");
             let distmat = exact.then(|| geom.dense_norm_matrix()).transpose()?;
 
@@ -903,7 +904,7 @@ pub(crate) fn run_scpc_prepared(
                 let oms = project_mesh_omegas(&geom, &[&weights], full_width, &mesh.rates_norm)?
                     .remove(0);
                 let Some(selected) =
-                    select_final_q(&oms, full_width, &blocks.ends, common.cv_tolerance)?
+                    select_final_q(&oms, full_width, &blocks.ends, common.options.cv_tolerance)?
                 else {
                     let tau = crate::basis::tau_floor(n);
                     return Err(CoreError::degenerate(

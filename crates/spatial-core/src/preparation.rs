@@ -753,7 +753,6 @@ pub fn run_fitted_scpc(
 ) -> Result<ScpcOutput, CoreError> {
     let n = prep.n_sites;
     let k = prep.coefficients.len();
-    let uncond = options.inference == ScpcInference::Unconditional;
     crate::threads::validate_nthreads(options.nthreads)?;
     if d == 0 || coords.len() != checked_len(&[n, d])? {
         return Err(CoreError::invalid_input(
@@ -807,9 +806,6 @@ pub fn run_fitted_scpc(
         n,
         d,
         metric,
-        avc: options.avc,
-        uncond,
-        cvs: options.cvs,
         coef: prep.coefficients,
         wj: &inputs.wj,
         cluster_id: prep.cluster_ids,
@@ -821,9 +817,7 @@ pub fn run_fitted_scpc(
             .as_deref()
             .map(|u| (u, inputs.proj_v.as_deref().unwrap_or(u), inputs.proj_rank)),
         raw_ols,
-        cv_tolerance: options.cv_tolerance,
-        nthreads: options.nthreads,
-        mode: options.geometry,
+        options,
     };
     if options.geometry == ScpcGeometry::Exact {
         return run_scpc_prepared(request, residualize).map(add_rank_advisory);
