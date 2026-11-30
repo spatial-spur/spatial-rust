@@ -735,13 +735,8 @@ fn finalize_scpc_output(
         }
     }
 
-    let mut advisory_flags = AdvisoryFlags::empty().with(AdvisoryFlags::FINITE_MESH_CALIBRATION);
-    if basis_metadata.q_effective >= 40 {
-        advisory_flags.insert(AdvisoryFlags::LARGE_Q);
-    }
-    if basis_metadata.all_positive_directions_used == Some(true) {
-        advisory_flags.insert(AdvisoryFlags::ALL_POSITIVE_DIRECTIONS);
-    }
+    let mut advisory_flags =
+        AdvisoryFlags::for_basis(&basis_metadata).with(AdvisoryFlags::FINITE_MESH_CALIBRATION);
     if basis_metadata.kind == BasisKind::Nystrom {
         advisory_flags.insert(AdvisoryFlags::NYSTROM_APPROXIMATION);
     }

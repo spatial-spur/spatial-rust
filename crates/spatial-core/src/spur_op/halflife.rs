@@ -554,20 +554,6 @@ fn validate_halflife_level(level: f64) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn base_halflife_advisories(meta: &BasisMetadata, extra_flag: Option<u32>) -> AdvisoryFlags {
-    let mut advisories = AdvisoryFlags::empty();
-    if meta.q_effective >= 40 {
-        advisories.insert(AdvisoryFlags::LARGE_Q);
-    }
-    if meta.all_positive_directions_used == Some(true) {
-        advisories.insert(AdvisoryFlags::ALL_POSITIVE_DIRECTIONS);
-    }
-    if let Some(flag) = extra_flag {
-        advisories.insert(flag);
-    }
-    advisories
-}
-
 fn t_to_h(t: f64) -> f64 {
     if t >= 1.0 {
         f64::INFINITY
@@ -616,7 +602,6 @@ fn bypass_halflife_output(
     geom: &UnitDiameterGeometry<'_>,
     panels: usize,
     basis_metadata: BasisMetadata,
-    tied: bool,
     draw_provenance: DrawProvenance,
     bypass_reason: BypassReason,
 ) -> SpurHalfLifeOutput {
@@ -644,7 +629,7 @@ fn bypass_halflife_output(
     };
     SpurHalfLifeOutput {
         max_dist: diameter,
-        tied,
+        tied: basis_metadata.retained_tie_count > 0,
         all_directions: basis_metadata.all_positive_directions_used.unwrap_or(false),
         status,
         level,
@@ -658,7 +643,7 @@ fn bypass_halflife_output(
         component_details: vec![make_component(0.0, 1.0, true, true, diameter)],
         trace: Vec::new(),
         brackets: Vec::new(),
-        advisory_flags: base_halflife_advisories(&basis_metadata, advisory),
+        advisory_flags: AdvisoryFlags::for_basis(&basis_metadata).with(advisory.unwrap_or(0)),
     }
 }
 
@@ -667,7 +652,6 @@ fn bypass_halflife_output(
 pub struct PreparedHalfLife<'a> {
     geom: UnitDiameterGeometry<'a>,
     basis_metadata: BasisMetadata,
-    tied: bool,
     mr: Vec<f64>,
     p_vec: Vec<f64>,
     draws: PreparedDrawsHL,
@@ -718,7 +702,6 @@ struct ValidatedHalfLife<'a> {
     geom: UnitDiameterGeometry<'a>,
     basis_r: Vec<f64>,
     basis_metadata: BasisMetadata,
-    tied: bool,
     p_vec: Vec<f64>,
     validated_draws: ValidatedDrawsHL,
 }
@@ -774,13 +757,12 @@ fn validate_halflife_eligibility<'a>(
     let geom = UnitDiameterGeometry::for_spur(coords, n, d, metric)?;
     half_life_quadrature_preflight(geom.d_min_norm, geom.diameter)?;
     let sigdm_bm = geom.sigma_lbm_dm()?;
-    let (basis_r, basis_metadata, tied) = select_leading_basis(&sigdm_bm, &geom, q)?;
+    let (basis_r, basis_metadata) = select_leading_basis(&sigdm_bm, &geom, q)?;
     let p_vec = prepare_y_projections(y, n, 1, &basis_r, q, None)?;
     Ok(ValidatedHalfLife {
         geom,
         basis_r,
         basis_metadata,
-        tied,
         p_vec,
         validated_draws,
     })
@@ -837,7 +819,6 @@ impl<'a> PreparedHalfLife<'a> {
             geom,
             basis_r: mut mr,
             basis_metadata,
-            tied,
             p_vec,
             validated_draws,
         } = validated;
@@ -945,7 +926,6 @@ impl<'a> PreparedHalfLife<'a> {
         Ok(Self {
             geom,
             basis_metadata,
-            tied,
             mr,
             p_vec,
             draws,
@@ -1271,7 +1251,8 @@ impl<'a> PreparedHalfLife<'a> {
             basis_metadata: self.basis_metadata,
             draw_provenance: self.draws.provenance,
             bypass_reason,
-            advisory_flags: base_halflife_advisories(&self.basis_metadata, extra_flag),
+            advisory_flags: AdvisoryFlags::for_basis(&self.basis_metadata)
+                .with(extra_flag.unwrap_or(0)),
         })
     }
 
@@ -1295,15 +1276,12 @@ impl<'a> PreparedHalfLife<'a> {
                 &self.geom,
                 self.panels,
                 self.basis_metadata,
-                self.tied,
                 self.draws.provenance,
                 reason,
             ));
         }
-        let mut advisories = base_halflife_advisories(
-            &self.basis_metadata,
-            Some(AdvisoryFlags::HEURISTIC_CONFIDENCE_SET),
-        );
+        let mut advisories = AdvisoryFlags::for_basis(&self.basis_metadata)
+            .with(AdvisoryFlags::HEURISTIC_CONFIDENCE_SET);
 
         let (t_init, h_init) = half_life_search_grid_060(self.geom.d_min_norm)?;
         self.ensure_cached(&h_init)?;
@@ -1459,7 +1437,7 @@ impl<'a> PreparedHalfLife<'a> {
         trace.sort_unstable_by(|a, b| a.t.total_cmp(&b.t));
         Ok(SpurHalfLifeOutput {
             max_dist: diameter,
-            tied: self.tied,
+            tied: self.basis_metadata.retained_tie_count > 0,
             all_directions: self
                 .basis_metadata
                 .all_positive_directions_used
@@ -1498,7 +1476,6 @@ pub fn run_spur_halflife(req: &SpurHalfLifeRequest<'_>) -> Result<SpurHalfLifeOu
                 &v.geom,
                 0,
                 v.basis_metadata,
-                v.tied,
                 draw_provenance,
                 BypassReason::UnattainableRankLevel,
             ));

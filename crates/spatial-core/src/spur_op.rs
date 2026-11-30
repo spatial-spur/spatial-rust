@@ -604,7 +604,6 @@ type TuningEvaluationList = Vec<(f64, f64)>;
 struct SpurBasis {
     basis_r: Vec<f64>,
     meta: BasisMetadata,
-    tied: bool,
     mr: Vec<f64>,
     om_bm: Vec<f64>,
 }
@@ -675,7 +674,7 @@ fn select_leading_basis(
     sigdm: &[f64],
     geom: &UnitDiameterGeometry<'_>,
     q: usize,
-) -> Result<(Vec<f64>, BasisMetadata, bool), CoreError> {
+) -> Result<(Vec<f64>, BasisMetadata), CoreError> {
     let n = geom.n();
     let eigen = basis::symmetric_eigenpairs_with_op_size(sigdm, n, q, n)?;
     select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)
@@ -687,7 +686,7 @@ fn select_leading_subspace(
     next: Option<f64>,
     geom: &UnitDiameterGeometry<'_>,
     q: usize,
-) -> Result<(Vec<f64>, BasisMetadata, bool), CoreError> {
+) -> Result<(Vec<f64>, BasisMetadata), CoreError> {
     let n = geom.n();
     let lead = values[0];
     let pos_thresh = positive_eigen_threshold(lead, n);
@@ -726,7 +725,7 @@ fn select_leading_subspace(
         more_positive,
         &blocks.ends,
     );
-    Ok((r, meta, blocks.tied))
+    Ok((r, meta))
 }
 
 fn project_scaled_y_cols(
@@ -1022,17 +1021,6 @@ fn resolve_draws(draws: SpurDraws<'_>, n: usize, q: usize) -> Result<PreparedDra
     })
 }
 
-fn base_advisories(meta: &BasisMetadata) -> AdvisoryFlags {
-    let mut flags = AdvisoryFlags::empty();
-    if meta.q_effective >= 40 {
-        flags.insert(AdvisoryFlags::LARGE_Q);
-    }
-    if meta.all_positive_directions_used == Some(true) {
-        flags.insert(AdvisoryFlags::ALL_POSITIVE_DIRECTIONS);
-    }
-    flags
-}
-
 fn prepare_i0_cal(
     geom: &UnitDiameterGeometry<'_>,
 ) -> Result<(DecayMesh, f64, f64, bool), CoreError> {
@@ -1070,7 +1058,7 @@ fn run_spur_i0_from_basis(
     let q = meta.q_effective;
     let n_y = p_mat.len() / q;
     let (c_star_norm, c_star_phys, ref_is_inf) = (*c_star_norm, *c_star_phys, *ref_is_inf);
-    let mut advisories = base_advisories(&meta);
+    let mut advisories = AdvisoryFlags::for_basis(&meta);
     let om_star = geom.projected_omega_from_mr(c_star_norm, &basis.mr, q)?;
     let ho_f = factor_omega_spectral(&om_star, q)?;
     let bm_f = factor_omega_spectral(&basis.om_bm, q)?;
@@ -1208,7 +1196,7 @@ fn run_spur_i0_from_basis(
         pvalue_mat,
         cvalue_mat,
         rho_grid: mesh.achieved_avc.clone(),
-        tied: basis.tied,
+        tied: meta.retained_tie_count > 0,
         mesh_rates_norm: mesh.rates_norm.clone(),
         mesh_rates_phys: mesh.rates_phys.clone(),
         mesh_is_exact_limit: mesh_is_exact,
@@ -1242,7 +1230,7 @@ fn run_spur_i1_from_basis(
     let meta = basis.meta;
     let q = meta.q_effective;
     let n_y = p_mat.len() / q;
-    let mut advisories = base_advisories(&meta);
+    let mut advisories = AdvisoryFlags::for_basis(&meta);
     let ho_f = factor_omega_spectral(&basis.om_bm, q)?;
 
     // Contrast-scaled decay anchor: c_ref = n / (2 * tr(Omega_B)) (`spur.md` §3).
@@ -1344,7 +1332,7 @@ fn run_spur_i1_from_basis(
         ha_param: w_a,
         best_tuning_power,
         all_directions: meta.all_positive_directions_used.unwrap_or(false),
-        tied: basis.tied,
+        tied: meta.retained_tie_count > 0,
         exceedance_count,
         reject_10: rej.0,
         reject_05: rej.1,
@@ -1371,7 +1359,7 @@ fn run_spur_i1_from_basis(
 
 fn prepare_lbm_basis(
     geom: &UnitDiameterGeometry<'_>,
-    (basis_r, meta, tied): (Vec<f64>, BasisMetadata, bool),
+    (basis_r, meta): (Vec<f64>, BasisMetadata),
 ) -> Result<SpurBasis, CoreError> {
     let q = meta.q_effective;
     let mut mr = basis_r.clone();
@@ -1382,7 +1370,6 @@ fn prepare_lbm_basis(
     Ok(SpurBasis {
         basis_r,
         meta,
-        tied,
         mr,
         om_bm,
     })
@@ -1424,7 +1411,7 @@ fn prepare_resid_basis(
     let n = geom.n();
     let k_x = qx.len() / n;
     let sigdm_bm = geom.residual_sigma_bm(qx, k_x)?;
-    let (basis_r, meta, tied) = select_leading_basis(&sigdm_bm, geom, q)?;
+    let (basis_r, meta) = select_leading_basis(&sigdm_bm, geom, q)?;
     let mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
     let mut sig_r = vec![0.0_f64; n * q];
     linalg::multiply(&sigdm_bm, &basis_r, &mut sig_r, n, n, q, false);
@@ -1434,7 +1421,6 @@ fn prepare_resid_basis(
     Ok(SpurBasis {
         basis_r,
         meta,
-        tied,
         mr,
         om_bm,
     })

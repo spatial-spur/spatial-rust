@@ -191,6 +191,17 @@ impl AdvisoryFlags {
     pub const NYSTROM_APPROXIMATION: u32 = 1 << 9;
     pub const NEAR_FITTED_RANK_CUTOFF: u32 = 1 << 10;
 
+    pub(crate) fn for_basis(meta: &BasisMetadata) -> Self {
+        let mut flags = Self::empty();
+        if meta.q_effective >= 40 {
+            flags.insert(Self::LARGE_Q);
+        }
+        if meta.all_positive_directions_used == Some(true) {
+            flags.insert(Self::ALL_POSITIVE_DIRECTIONS);
+        }
+        flags
+    }
+
     pub const fn empty() -> Self {
         Self(0)
     }

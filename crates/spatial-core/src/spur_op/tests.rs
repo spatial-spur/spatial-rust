@@ -43,8 +43,7 @@ fn brownian_basis_counts_multiple_retained_tied_blocks() {
         })
         .collect();
     let geom = UnitDiameterGeometry::for_spur(&coords, n, 2, Metric::Euclidean).unwrap();
-    let (_, meta, tied) = select_leading_basis(&geom.sigma_lbm_dm().unwrap(), &geom, 4).unwrap();
-    assert!(tied);
+    let (_, meta) = select_leading_basis(&geom.sigma_lbm_dm().unwrap(), &geom, 4).unwrap();
     assert_eq!(meta.retained_tie_count, 2);
 }
 
@@ -183,8 +182,8 @@ fn spur_basis_subspace_retains_orthonormal_leading_eigendirection() {
         let b = 1.0 + offset;
         let covariance = [a * a, a * b, a * b, b * b];
         let geom = UnitDiameterGeometry::for_spur(&[0.0, 1.0], 2, 1, Metric::Euclidean).unwrap();
-        let (basis, _info, tied) = select_leading_basis(&covariance, &geom, 1).unwrap();
-        assert!(!tied);
+        let (basis, info) = select_leading_basis(&covariance, &geom, 1).unwrap();
+        assert_eq!(info.retained_tie_count, 0);
         assert!(basis[0] * basis[1] < 0.0);
         assert!(((basis[0] * basis[0] + basis[1] * basis[1]) - 1.0).abs() < 1e-14);
     }
@@ -300,7 +299,7 @@ fn resolved_eigenvalue_gap_survives_projection_to_a_small_scale() {
     let geom = UnitDiameterGeometry::for_spur(&coords, 12, 1, Metric::Euclidean).unwrap();
     let design = prepare_resid_design(&design, 12, 2, 2).unwrap();
     let basis = prepare_resid_basis(&geom, &design, 2).unwrap();
-    assert!(!basis.tied);
+    assert_eq!(basis.meta.retained_tie_count, 0);
 }
 
 #[test]
@@ -1002,7 +1001,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         // Reference log-sum-exp evaluation without the packed fast path.
         let g = UnitDiameterGeometry::for_spur(coords_hl, n_hl, 2, Metric::Euclidean).unwrap();
         let sigdm_bm = g.sigma_lbm_dm().unwrap();
-        let (basis_r, _, _) = select_leading_basis(&sigdm_bm, &g, q_hl).unwrap();
+        let (basis_r, _) = select_leading_basis(&sigdm_bm, &g, q_hl).unwrap();
         let mut mr = basis_r.clone();
         center_columns(&mut mr, n_hl, q_hl);
         let p_vec = prepare_y_projections(&y_hl, n_hl, 1, &basis_r, q_hl, None).unwrap();
@@ -1801,8 +1800,8 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
 
     let ga = UnitDiameterGeometry::for_spur(&coords_a, n, 2, Metric::Euclidean).unwrap();
     let gb = UnitDiameterGeometry::for_spur(&coords_b, n, 2, Metric::Euclidean).unwrap();
-    let (ra, _, _) = select_leading_basis(&ga.sigma_lbm_dm().unwrap(), &ga, q).unwrap();
-    let (rb, _, _) = select_leading_basis(&gb.sigma_lbm_dm().unwrap(), &gb, q).unwrap();
+    let (ra, _) = select_leading_basis(&ga.sigma_lbm_dm().unwrap(), &ga, q).unwrap();
+    let (rb, _) = select_leading_basis(&gb.sigma_lbm_dm().unwrap(), &gb, q).unwrap();
     let mut o_mat = vec![0.0_f64; q * q];
     linalg::multiply(&ra, &rb, &mut o_mat, q, n, q, true);
     let mut o_tr = vec![0.0_f64; q * q];
@@ -2040,9 +2039,9 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
     let decomp =
         crate::basis::dense_eigenpairs(&mut geom_big.sigma_lbm_dm().unwrap(), n_big, n_big)
             .unwrap();
-    let (r_pipe, _, _) =
+    let (r_pipe, _) =
         select_leading_subspace(&decomp.values, &decomp.vectors, None, &geom_big, q_big).unwrap();
-    let (r_ind, _, _) =
+    let (r_ind, _) =
         select_leading_basis(&geom_big.sigma_lbm_dm().unwrap(), &geom_big, q_big).unwrap();
     let (mut o_mat, mut e_inf_ind, mut e_tune_ind) = (
         vec![0.0; q_big * q_big],
