@@ -247,7 +247,7 @@ fn demean(
     Ok(())
 }
 
-fn equilibrate(a: &mut [f64], cols: usize) -> Vec<f64> {
+pub(crate) fn equilibrate(a: &mut [f64], cols: usize) -> Vec<f64> {
     let mut scales = vec![0.0_f64; cols];
     for row in a.chunks_exact(cols) {
         for (s, x) in scales.iter_mut().zip(row) {

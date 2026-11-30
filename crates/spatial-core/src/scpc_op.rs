@@ -639,20 +639,8 @@ fn trim_basis_columns(
 // SCPC weights are homogeneous within each coefficient. Work in bounded units
 // before projections and restore the score column's units only on its SE.
 fn normalized_columns(values: &[f64], width: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut scales = vec![0.0_f64; width];
-    for row in values.chunks_exact(width) {
-        for (scale, &value) in scales.iter_mut().zip(row) {
-            *scale = scale.max(value.abs());
-        }
-    }
     let mut normalized = values.to_vec();
-    for row in normalized.chunks_exact_mut(width) {
-        for (value, &scale) in row.iter_mut().zip(&scales) {
-            if scale > 0.0 {
-                *value /= scale;
-            }
-        }
-    }
+    let scales = crate::preparation::equilibrate(&mut normalized, width);
     (normalized, scales)
 }
 
