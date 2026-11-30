@@ -141,16 +141,8 @@ pub unsafe fn as_f64_matrix<'a>(sexp: SEXP, name: &str) -> Result<RealMatrixView
         return Err(format!("`{name}` length does not match matrix dimensions"));
     }
     let ptr = guard_call(|j| sp_r_real_ro(sexp, j))?;
-    let data = if expected == 0 {
-        &[]
-    } else {
-        if ptr.is_null() {
-            return Err(format!("`{name}` data pointer is null"));
-        }
-        slice::from_raw_parts(ptr, expected)
-    };
     Ok(RealMatrixView {
-        data,
+        data: data_slice(ptr, expected, name)?,
         nrows: nrows_usize,
         ncols: ncols_usize,
     })
@@ -167,45 +159,52 @@ pub unsafe fn as_opt_f64_matrix<'a>(
     }
 }
 
-pub unsafe fn as_f64_slice<'a>(sexp: SEXP, name: &str) -> Result<&'a [f64], String> {
-    if TYPEOF(sexp) != REALSXP as c_int {
-        return Err(format!("`{name}` must be a double-precision vector"));
+unsafe fn data_slice<'a, T>(ptr: *const T, len: usize, name: &str) -> Result<&'a [T], String> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(format!("`{name}` data pointer is null"));
+    }
+    Ok(slice::from_raw_parts(ptr, len))
+}
+
+unsafe fn numeric_slice<'a, T>(
+    sexp: SEXP,
+    name: &str,
+    kind: SEXPTYPE,
+    description: &str,
+    read: unsafe extern "C" fn(SEXP, *mut c_int) -> *const T,
+) -> Result<&'a [T], String> {
+    if TYPEOF(sexp) != kind as c_int {
+        return Err(format!("`{name}` must be {description}"));
     }
     let len = guard_call(|j| sp_r_xlength(sexp, j))?;
     if len < 0 {
         return Err(format!("`{name}` has negative length"));
     }
-    let len_usize = len as usize;
-    if len_usize == 0 {
+    if len == 0 {
         return Ok(&[]);
     }
-    let ptr = guard_call(|j| sp_r_real_ro(sexp, j))?;
-    if ptr.is_null() {
-        return Err(format!("`{name}` data pointer is null"));
-    }
-    Ok(slice::from_raw_parts(ptr, len_usize))
+    data_slice(guard_call(|j| read(sexp, j))?, len as usize, name)
+}
+
+pub unsafe fn as_f64_slice<'a>(sexp: SEXP, name: &str) -> Result<&'a [f64], String> {
+    numeric_slice(
+        sexp,
+        name,
+        REALSXP,
+        "a double-precision vector",
+        sp_r_real_ro,
+    )
 }
 
 pub unsafe fn as_opt_i32_slice<'a>(sexp: SEXP, name: &str) -> Result<Option<&'a [i32]>, String> {
     if is_null(sexp) {
-        return Ok(None);
+        Ok(None)
+    } else {
+        numeric_slice(sexp, name, INTSXP, "an integer vector", sp_r_integer_ro).map(Some)
     }
-    if TYPEOF(sexp) != INTSXP as c_int {
-        return Err(format!("`{name}` must be an integer vector"));
-    }
-    let len = guard_call(|j| sp_r_xlength(sexp, j))?;
-    if len < 0 {
-        return Err(format!("`{name}` has negative length"));
-    }
-    let len_usize = len as usize;
-    if len_usize == 0 {
-        return Ok(Some(&[]));
-    }
-    let ptr = guard_call(|j| sp_r_integer_ro(sexp, j))?;
-    if ptr.is_null() {
-        return Err(format!("`{name}` data pointer is null"));
-    }
-    Ok(Some(slice::from_raw_parts(ptr, len_usize)))
 }
 
 pub unsafe fn as_bool(sexp: SEXP, name: &str) -> Result<bool, String> {
@@ -359,49 +358,48 @@ pub unsafe fn make_scalar_bool(v: bool) -> Result<SEXP, String> {
     guard_call(|j| sp_r_scalar_lgl(c_int::from(v), j))
 }
 
-pub unsafe fn make_real_vec(values: &[f64]) -> Result<SEXP, String> {
-    let len = R_xlen_t::try_from(values.len())
-        .map_err(|_| "vector length exceeds R limit".to_string())?;
+unsafe fn make_numeric_vec<T>(
+    size: usize,
+    kind: SEXPTYPE,
+    write: unsafe extern "C" fn(SEXP, *mut c_int) -> *mut T,
+    fill: impl FnOnce(&mut [T]),
+) -> Result<SEXP, String> {
+    let len = R_xlen_t::try_from(size).map_err(|_| "vector length exceeds R limit".to_string())?;
     let mut guard = ProtectGuard::new();
-    let vec = guard.protect(guard_call(|j| sp_r_alloc_vector(REALSXP, len, j))?)?;
-    if !values.is_empty() {
-        let ptr = guard_call(|j| sp_r_real(vec, j))?;
-        slice::from_raw_parts_mut(ptr, values.len()).copy_from_slice(values);
+    let vec = guard.protect(guard_call(|j| sp_r_alloc_vector(kind, len, j))?)?;
+    if size > 0 {
+        let ptr = guard_call(|j| write(vec, j))?;
+        fill(slice::from_raw_parts_mut(ptr, size));
     }
     Ok(vec)
+}
+
+pub unsafe fn make_real_vec(values: &[f64]) -> Result<SEXP, String> {
+    make_numeric_vec(values.len(), REALSXP, sp_r_real, |dst| {
+        dst.copy_from_slice(values)
+    })
 }
 
 pub unsafe fn make_int_vec(values: &[i32]) -> Result<SEXP, String> {
-    let len = R_xlen_t::try_from(values.len())
-        .map_err(|_| "vector length exceeds R limit".to_string())?;
-    let mut guard = ProtectGuard::new();
-    let vec = guard.protect(guard_call(|j| sp_r_alloc_vector(INTSXP, len, j))?)?;
-    if !values.is_empty() {
-        let ptr = guard_call(|j| sp_r_integer(vec, j))?;
-        slice::from_raw_parts_mut(ptr, values.len()).copy_from_slice(values);
-    }
-    Ok(vec)
+    make_numeric_vec(values.len(), INTSXP, sp_r_integer, |dst| {
+        dst.copy_from_slice(values)
+    })
 }
 
 pub unsafe fn make_bool_vec(values: &[bool]) -> Result<SEXP, String> {
-    let len = R_xlen_t::try_from(values.len())
-        .map_err(|_| "vector length exceeds R limit".to_string())?;
-    let mut guard = ProtectGuard::new();
-    let vec = guard.protect(guard_call(|j| sp_r_alloc_vector(LGLSXP, len, j))?)?;
-    if !values.is_empty() {
-        let ptr = guard_call(|j| sp_r_logical(vec, j))?;
-        let dst = slice::from_raw_parts_mut(ptr, values.len());
+    make_numeric_vec(values.len(), LGLSXP, sp_r_logical, |dst| {
         for (slot, &val) in dst.iter_mut().zip(values) {
             *slot = c_int::from(val);
         }
-    }
-    Ok(vec)
+    })
 }
 
-pub unsafe fn make_int_matrix_col_major_from_row_major(
-    row_major: &[i32],
+unsafe fn make_numeric_matrix<T: Copy>(
+    row_major: &[T],
     nrows: usize,
     ncols: usize,
+    kind: SEXPTYPE,
+    write: unsafe extern "C" fn(SEXP, *mut c_int) -> *mut T,
 ) -> Result<SEXP, String> {
     let expected = nrows
         .checked_mul(ncols)
@@ -419,9 +417,9 @@ pub unsafe fn make_int_matrix_col_major_from_row_major(
     let nc = c_int::try_from(ncols)
         .map_err(|_| "matrix column count exceeds 32-bit R integer".to_string())?;
     let mut guard = ProtectGuard::new();
-    let mat = guard.protect(guard_call(|j| sp_r_alloc_matrix(INTSXP, nr, nc, j))?)?;
+    let mat = guard.protect(guard_call(|j| sp_r_alloc_matrix(kind, nr, nc, j))?)?;
     if expected > 0 {
-        let ptr = guard_call(|j| sp_r_integer(mat, j))?;
+        let ptr = guard_call(|j| write(mat, j))?;
         let dst = slice::from_raw_parts_mut(ptr, expected);
         for col in 0..ncols {
             let dst_col = &mut dst[col * nrows..(col + 1) * nrows];
@@ -431,6 +429,22 @@ pub unsafe fn make_int_matrix_col_major_from_row_major(
         }
     }
     Ok(mat)
+}
+
+pub unsafe fn make_int_matrix_col_major_from_row_major(
+    row_major: &[i32],
+    nrows: usize,
+    ncols: usize,
+) -> Result<SEXP, String> {
+    make_numeric_matrix(row_major, nrows, ncols, INTSXP, sp_r_integer)
+}
+
+pub unsafe fn make_real_matrix_col_major_from_row_major(
+    row_major: &[f64],
+    nrows: usize,
+    ncols: usize,
+) -> Result<SEXP, String> {
+    make_numeric_matrix(row_major, nrows, ncols, REALSXP, sp_r_real)
 }
 
 pub unsafe fn make_unnamed_list(items: &[SEXP]) -> Result<SEXP, String> {
@@ -442,41 +456,6 @@ pub unsafe fn make_unnamed_list(items: &[SEXP]) -> Result<SEXP, String> {
         SET_VECTOR_ELT(list, idx as R_xlen_t, val);
     }
     Ok(list)
-}
-
-pub unsafe fn make_real_matrix_col_major_from_row_major(
-    row_major: &[f64],
-    nrows: usize,
-    ncols: usize,
-) -> Result<SEXP, String> {
-    let expected = nrows
-        .checked_mul(ncols)
-        .ok_or_else(|| "matrix dimensions overflow usize".to_string())?;
-    if row_major.len() != expected {
-        return Err(format!(
-            "row-major buffer length {} does not match {} x {}",
-            row_major.len(),
-            nrows,
-            ncols
-        ));
-    }
-    let nr = c_int::try_from(nrows)
-        .map_err(|_| "matrix row count exceeds 32-bit R integer".to_string())?;
-    let nc = c_int::try_from(ncols)
-        .map_err(|_| "matrix column count exceeds 32-bit R integer".to_string())?;
-    let mut guard = ProtectGuard::new();
-    let mat = guard.protect(guard_call(|j| sp_r_alloc_matrix(REALSXP, nr, nc, j))?)?;
-    if expected > 0 {
-        let ptr = guard_call(|j| sp_r_real(mat, j))?;
-        let dst = slice::from_raw_parts_mut(ptr, expected);
-        for col in 0..ncols {
-            let dst_col = &mut dst[col * nrows..(col + 1) * nrows];
-            for row in 0..nrows {
-                dst_col[row] = row_major[row * ncols + col];
-            }
-        }
-    }
-    Ok(mat)
 }
 
 pub unsafe fn make_str_vec(items: &[&str]) -> Result<SEXP, String> {
