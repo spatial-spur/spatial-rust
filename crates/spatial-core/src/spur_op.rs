@@ -883,27 +883,44 @@ struct PreparedDraws {
     provenance: DrawProvenance,
 }
 
-fn add_tuning_advisories(
-    advisories: &mut AdvisoryFlags,
-    tune_power: f64,
-    tune_status: TuningStatus,
-) {
-    if tune_power < TUNING_LOW_POWER_WARN {
-        advisories.insert(AdvisoryFlags::LOW_TUNING_POWER);
-    }
-    if tune_status != TuningStatus::TargetAttained {
-        advisories.insert(AdvisoryFlags::REFERENCE_POWER_UNATTAINED);
+fn inference_summary(counts: Option<&[usize]>, n_y: usize, b: usize) -> (Vec<f64>, [Vec<bool>; 3]) {
+    if let Some(counts) = counts {
+        (
+            pvalues_from_counts(counts, b),
+            [10, 20, 100].map(|den| {
+                counts
+                    .iter()
+                    .map(|&count| reject_mc_exact(count, b, 1, den))
+                    .collect()
+            }),
+        )
+    } else {
+        (vec![1.0; n_y], std::array::from_fn(|_| vec![false; n_y]))
     }
 }
 
-fn rejection_flags(counts: &[usize], b_inf: usize) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
-    let r = |den| {
-        counts
-            .iter()
-            .map(|&cnt| reject_mc_exact(cnt, b_inf, 1, den))
-            .collect()
-    };
-    (r(10), r(20), r(100))
+fn tuning_outcome(
+    advisories: &mut AdvisoryFlags,
+    informative: bool,
+    power: f64,
+    tuning: TuningStatus,
+    calibration: CalibrationStatus,
+) -> (Option<f64>, TuningStatus, CalibrationStatus) {
+    if !informative {
+        advisories.insert(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE);
+        return (
+            None,
+            TuningStatus::UninformativeWithinProfile,
+            CalibrationStatus::UninformativeWithinProfile,
+        );
+    }
+    if power < TUNING_LOW_POWER_WARN {
+        advisories.insert(AdvisoryFlags::LOW_TUNING_POWER);
+    }
+    if tuning != TuningStatus::TargetAttained {
+        advisories.insert(AdvisoryFlags::REFERENCE_POWER_UNATTAINED);
+    }
+    (Some(power), tuning, calibration)
 }
 
 fn summarize_sim_lr(lr: &[f64], lr_ho: &mut [f64]) -> (Vec<f64>, Vec<usize>) {
@@ -1060,19 +1077,7 @@ fn run_spur_i0_from_basis(
             (lr, w_a, tune_power, tune_status, tune_evals, ha_opt)
         };
 
-    let (
-        pvalue,
-        cvalue,
-        best_tuning_power,
-        pvalue_mat,
-        cvalue_mat,
-        mesh_exceedances,
-        max_exceedance_count,
-        rej,
-        worst_mesh_index,
-        calibration_status,
-        tuning_status,
-    ) = if let Some(ha_f) = ha_f_opt {
+    let (cvalue, cvalue_mat, worst_mesh_index, counts) = if let Some(ha_f) = ha_f_opt {
         advisories.insert(
             if mesh.summary.calibration_status == CalibrationStatus::ExactLimitOnly {
                 AdvisoryFlags::EXACT_LIMIT_ONLY
@@ -1080,7 +1085,6 @@ fn run_spur_i0_from_basis(
                 AdvisoryFlags::FINITE_MESH_CALIBRATION
             },
         );
-        add_tuning_advisories(&mut advisories, tune_power, tune_status);
 
         // Build nuisance covariances across finite mesh + K(infinity).
         let om_grid = geom.projected_omega_grid(&mesh.rates_norm, &basis.mr, q)?;
@@ -1116,36 +1120,34 @@ fn run_spur_i0_from_basis(
             cvalue_mat.extend(cvs);
             mesh_exceedances.extend(counts);
         }
-        let rej = rejection_flags(&max_exceedance_count, draws.b_inf);
         (
-            pvalues_from_counts(&max_exceedance_count, draws.b_inf),
             cvalue,
-            Some(tune_power),
-            pvalues_from_counts(&mesh_exceedances, draws.b_inf),
             cvalue_mat,
-            Some(mesh_exceedances),
-            Some(max_exceedance_count),
-            rej,
             worst_mesh_index,
-            mesh.summary.calibration_status,
-            tune_status,
+            Some((mesh_exceedances, max_exceedance_count)),
         )
     } else {
-        advisories.insert(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE);
         (
-            vec![1.0; n_y],
             vec![f64::INFINITY; 3],
-            None,
-            vec![1.0; m_pts * n_y],
             vec![f64::INFINITY; m_pts * 3],
-            None,
-            None,
-            (vec![false; n_y], vec![false; n_y], vec![false; n_y]),
             vec![0; n_y],
-            CalibrationStatus::UninformativeWithinProfile,
-            TuningStatus::UninformativeWithinProfile,
+            None,
         )
     };
+    let (mesh_exceedances, max_exceedance_count) = counts.unzip();
+    let pvalue_mat = mesh_exceedances.as_ref().map_or_else(
+        || vec![1.0; m_pts * n_y],
+        |counts| pvalues_from_counts(counts, draws.b_inf),
+    );
+    let (pvalue, [reject_10, reject_05, reject_01]) =
+        inference_summary(max_exceedance_count.as_deref(), n_y, draws.b_inf);
+    let (best_tuning_power, tuning_status, calibration_status) = tuning_outcome(
+        &mut advisories,
+        max_exceedance_count.is_some(),
+        tune_power,
+        tune_status,
+        mesh.summary.calibration_status,
+    );
 
     Ok(SpurI0Output {
         lr,
@@ -1163,9 +1165,9 @@ fn run_spur_i0_from_basis(
         mesh_is_exact_limit: mesh_is_exact,
         mesh_exceedances,
         max_exceedance_count,
-        reject_10: rej.0,
-        reject_05: rej.1,
-        reject_01: rej.2,
+        reject_10,
+        reject_05,
+        reject_01,
         worst_mesh_index,
         alternative_strength: w_a,
         reference_c_star_norm: c_star_norm,
@@ -1248,40 +1250,23 @@ fn run_spur_i1_from_basis(
     let lr = eval_observed_lr(&ho_f, &ha_f, p_mat, q, n_y)?;
 
     // Check uninformative equivalence for the finally selected pair (`spur.md` §7).
-    let (
-        pvalue,
-        cvalue,
-        best_tuning_power,
-        exceedance_count,
-        rej,
-        calibration_status,
-        tuning_status,
-    ) = if shape_frob_distance(&ho_f.shape, &ha_f.shape) <= SHAPE_FROB_TOL {
-        advisories.insert(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE);
-        (
-            vec![1.0; n_y],
-            vec![f64::INFINITY; 3],
-            None,
-            None,
-            (vec![false; n_y], vec![false; n_y], vec![false; n_y]),
-            CalibrationStatus::UninformativeWithinProfile,
-            TuningStatus::UninformativeWithinProfile,
-        )
-    } else {
-        add_tuning_advisories(&mut advisories, tune_power, tune_status);
-        let mut lr_ho = eval_sim_lr_ratio(&ho_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
-        let (cvalue, exceedance_count) = summarize_sim_lr(&lr, &mut lr_ho);
-        let rej = rejection_flags(&exceedance_count, draws.b_inf);
-        (
-            pvalues_from_counts(&exceedance_count, draws.b_inf),
-            cvalue,
-            Some(tune_power),
-            Some(exceedance_count),
-            rej,
-            CalibrationStatus::PointNull,
-            tune_status,
-        )
-    };
+    let (cvalue, exceedance_count) =
+        if shape_frob_distance(&ho_f.shape, &ha_f.shape) <= SHAPE_FROB_TOL {
+            (vec![f64::INFINITY; 3], None)
+        } else {
+            let mut lr_ho = eval_sim_lr_ratio(&ho_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
+            let (cvalue, counts) = summarize_sim_lr(&lr, &mut lr_ho);
+            (cvalue, Some(counts))
+        };
+    let (pvalue, [reject_10, reject_05, reject_01]) =
+        inference_summary(exceedance_count.as_deref(), n_y, draws.b_inf);
+    let (best_tuning_power, tuning_status, calibration_status) = tuning_outcome(
+        &mut advisories,
+        exceedance_count.is_some(),
+        tune_power,
+        tune_status,
+        CalibrationStatus::PointNull,
+    );
 
     Ok(SpurI1Output {
         lr,
@@ -1292,9 +1277,9 @@ fn run_spur_i1_from_basis(
         all_directions: meta.all_positive_directions_used.unwrap_or(false),
         tied: meta.retained_tie_count > 0,
         exceedance_count,
-        reject_10: rej.0,
-        reject_05: rej.1,
-        reject_01: rej.2,
+        reject_10,
+        reject_05,
+        reject_01,
         alternative_strength: w_a,
         c_ref_norm,
         c_ref_phys,
