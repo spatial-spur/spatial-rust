@@ -108,39 +108,19 @@ fn resolve_stata_hl_draws(
     }
 }
 
-/// Prepend an intercept column of `1.0` when `include_intercept` is true, matching Stata `[1, X_raw]`.
-fn build_x_in(
-    x_raw: &[f64],
-    n: usize,
-    k_x_raw: usize,
-    include_intercept: bool,
-) -> Result<(Vec<f64>, usize), String> {
-    let k_x = k_x_raw + usize::from(include_intercept);
-    if k_x == 0 {
-        return Err("residual SPUR test requires at least one regressor or intercept".to_string());
+fn prepend_intercept(x: &[f64], n: usize, width: usize) -> Result<Vec<f64>, String> {
+    if width == 0 {
+        return Ok(vec![1.0; n]);
     }
-    let expected_raw = n
-        .checked_mul(k_x_raw)
-        .ok_or_else(|| "x_raw size overflow".to_string())?;
-    if x_raw.len() != expected_raw {
-        return Err(format!(
-            "x_raw length {} does not match {n}x{k_x_raw}",
-            x_raw.len()
-        ));
-    }
-    let out_len = n
-        .checked_mul(k_x)
+    let len = n
+        .checked_mul(width + 1)
         .ok_or_else(|| "X_in size overflow".to_string())?;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..n {
-        if include_intercept {
-            out.push(1.0);
-        }
-        if k_x_raw > 0 {
-            out.extend_from_slice(&x_raw[i * k_x_raw..(i + 1) * k_x_raw]);
-        }
+    let mut out = Vec::with_capacity(len);
+    for row in x.chunks_exact(width) {
+        out.push(1.0);
+        out.extend_from_slice(row);
     }
-    Ok((out, k_x))
+    Ok(out)
 }
 
 /// Map arbitrary finite cluster values (including gapped group IDs from `egen = group()` with `if`)
@@ -337,11 +317,6 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
 
     let metric = parse_spur_metric(d, latlong)?;
 
-    let read_sample = |expected_vars| {
-        let obs = check_plugin_vars(expected_vars, ctx)?;
-        let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
-        Ok::<_, String>((obs, coords))
-    };
     let load_draws =
         || resolve_stata_spur_draws(q, nrep, nrep_tune_raw, args[7], args[9], args[10]);
 
@@ -374,27 +349,26 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
         require_non_empty(value, name, ctx)?;
     }
 
+    let n_vars_tr = k_x_raw.checked_add(1).ok_or_else(|| {
+        let count = if pipeline { "regressor" } else { "varlist" };
+        format!("{ctx} {count} count overflow")
+    })?;
+    let expected_vars = n_vars_tr
+        .checked_mul(if pipeline { 2 } else { 1 })
+        .and_then(|v| d.checked_add(v))
+        .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
+    let obs = check_plugin_vars(expected_vars, ctx)?;
+    let n = obs.len();
+    let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
+    let k_x = k_x_raw + usize::from(include_intercept);
+
     if pipeline {
-        let n_vars_tr = 1usize
-            .checked_add(k_x_raw)
-            .ok_or_else(|| format!("{ctx} regressor count overflow"))?;
-        let expected_vars = n_vars_tr
-            .checked_mul(2)
-            .and_then(|v| d.checked_add(v))
-            .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
-        let (obs, coords) = read_sample(expected_vars)?;
-        let n = obs.len();
         let y_and_x = read_var_matrix(&obs, 1 + d, n_vars_tr, "spur variables (depvar indepvars)")?;
         let draws = load_draws()?;
 
-        let k_x = k_x_raw
-            .checked_add(usize::from(include_intercept))
-            .ok_or_else(|| format!("{ctx} regressor count overflow"))?;
-        let x_len = n
-            .checked_mul(k_x)
-            .ok_or_else(|| format!("{ctx} regressor matrix dimensions overflow"))?;
         let mut y = Vec::with_capacity(n);
-        let mut x_in = Vec::with_capacity(x_len);
+        // read_var_matrix checked n * n_vars_tr, with k_x <= n_vars_tr.
+        let mut x_in = Vec::with_capacity(n * k_x);
         for row in y_and_x.chunks_exact(n_vars_tr) {
             y.push(row[0]);
             if include_intercept {
@@ -456,23 +430,16 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
             "transformed spur variables",
         )
     } else {
-        let expected_vars = d
-            .checked_add(1)
-            .and_then(|v| v.checked_add(k_x_raw))
-            .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
-        let (obs, coords) = read_sample(expected_vars)?;
-        let n = obs.len();
         let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
-        let (x_in_buf, k_x) = if residual {
-            let x_raw = if k_x_raw > 0 {
-                read_var_matrix(&obs, 2 + d, k_x_raw, "regressors (X)")?
+        let x_in_buf = if residual {
+            let x_raw = read_var_matrix(&obs, 2 + d, k_x_raw, "regressors (X)")?;
+            Some(if include_intercept {
+                prepend_intercept(&x_raw, n, k_x_raw)?
             } else {
-                Vec::new()
-            };
-            let (buf, kx) = build_x_in(&x_raw, n, k_x_raw, include_intercept)?;
-            (Some(buf), kx)
+                x_raw
+            })
         } else {
-            (None, 0)
+            None
         };
         let draws = load_draws()?;
 
@@ -1038,19 +1005,11 @@ mod tests {
     }
 
     #[test]
-    fn build_x_in_and_cluster_normalization_match_stata_conventions() {
+    fn intercept_and_cluster_normalization_match_stata_conventions() {
         let x_raw = [2.0, 3.0, 4.0, 5.0];
-        let (x_with_int, k1) = build_x_in(&x_raw, 2, 2, true).unwrap();
-        assert_eq!(k1, 3);
+        let x_with_int = prepend_intercept(&x_raw, 2, 2).unwrap();
         assert_eq!(x_with_int, vec![1.0, 2.0, 3.0, 1.0, 4.0, 5.0]);
-
-        let (x_only_int, k0) = build_x_in(&[], 3, 0, true).unwrap();
-        assert_eq!(k0, 1);
-        assert_eq!(x_only_int, vec![1.0, 1.0, 1.0]);
-
-        let (x_no_int, k2) = build_x_in(&x_raw, 2, 2, false).unwrap();
-        assert_eq!(k2, 2);
-        assert_eq!(x_no_int, vec![2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(prepend_intercept(&[], 3, 0).unwrap(), vec![1.0; 3]);
 
         // Gapped / negative cluster labels map densely while preserving equality groups.
         let cl = normalize_cluster_ids(&[10.0, -5.0, 10.0, 0.0, -0.0, -5.0]).unwrap();
