@@ -282,126 +282,113 @@ pub(crate) fn thin_svd(
             "SCPC model SVD dimensions do not match",
         ));
     }
-    thin_svd_backend(a, rows, cols, want_right)
-}
-
-#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-fn thin_svd_backend(
-    a: &[f64],
-    rows: usize,
-    cols: usize,
-    want_right: bool,
-) -> Result<ThinSvd, CoreError> {
-    use lapack_sys::dgesvd_;
-
-    // LAPACK sees the row-major matrix as A'. Its column-major VT and U are
-    // already the required row-major U and V' of A, respectively.
-    let m = i32::try_from(cols)
-        .map_err(|_| CoreError::invalid_input("matrix column count exceeds LAPACK i32 range"))?;
-    let n = i32::try_from(rows)
-        .map_err(|_| CoreError::invalid_input("matrix row count exceeds LAPACK i32 range"))?;
+    #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
+    let (m, n, mut data) = {
+        let m = i32::try_from(cols).map_err(|_| {
+            CoreError::invalid_input("matrix column count exceeds LAPACK i32 range")
+        })?;
+        let n = i32::try_from(rows)
+            .map_err(|_| CoreError::invalid_input("matrix row count exceeds LAPACK i32 range"))?;
+        let mut data = crate::zeroed(&[a.len()], "SVD input buffer")?;
+        data.copy_from_slice(a);
+        (m, n, data)
+    };
     let rank = rows.min(cols);
-    let rank_i32 = i32::try_from(rank)
-        .map_err(|_| CoreError::invalid_input("matrix rank exceeds LAPACK i32 range"))?;
-    let mut data = crate::zeroed(&[a.len()], "SVD input buffer")?;
-    data.copy_from_slice(a);
-    let mut s = crate::zeroed(&[rank], "SVD singular values")?;
-    let mut u = crate::zeroed(&[rows, rank], "SVD left singular vectors")?;
-    let mut vt = if want_right {
-        crate::zeroed(&[cols, rank], "SVD right singular vectors")?
-    } else {
-        vec![0.0; 1]
+    let mut output = ThinSvd {
+        s: crate::zeroed(&[rank], "SVD singular values")?,
+        u: crate::zeroed(&[rows, rank], "SVD left singular vectors")?,
+        vt: crate::zeroed(
+            &[cols, if want_right { rank } else { 0 }],
+            "SVD right singular vectors",
+        )?,
     };
-    let job = if want_right { c"S" } else { c"N" };
-    let ldu = if want_right { m } else { 1 };
-    let mut decompose = |work: &mut [f64], lwork: i32| -> Result<(), CoreError> {
-        let mut info = 0;
-        // All input and output buffers cover the dimensions above. A one-word
-        // work buffer is the LAPACK workspace query when lwork is -1.
-        unsafe {
-            dgesvd_(
-                job.as_ptr(),
-                c"S".as_ptr(),
-                &m,
-                &n,
-                data.as_mut_ptr(),
-                &m,
-                s.as_mut_ptr(),
-                vt.as_mut_ptr(),
-                &ldu,
-                u.as_mut_ptr(),
-                &rank_i32,
-                work.as_mut_ptr(),
-                &lwork,
-                &mut info,
-            );
+    #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
+    {
+        use lapack_sys::dgesvd_;
+        // LAPACK sees the row-major matrix as A'. Its column-major VT and U are
+        // already the required row-major U and V' of A, respectively.
+        let rank = m.min(n);
+        let mut dummy = 0.0;
+        let vt = if want_right {
+            output.vt.as_mut_ptr()
+        } else {
+            &mut dummy
+        };
+        let job = if want_right { c"S" } else { c"N" };
+        let ldu = if want_right { m } else { 1 };
+        let mut decompose = |work: &mut [f64], lwork: i32| -> Result<(), CoreError> {
+            let mut info = 0;
+            // All input and output buffers cover the dimensions above. A one-word
+            // work buffer is the LAPACK workspace query when lwork is -1.
+            unsafe {
+                dgesvd_(
+                    job.as_ptr(),
+                    c"S".as_ptr(),
+                    &m,
+                    &n,
+                    data.as_mut_ptr(),
+                    &m,
+                    output.s.as_mut_ptr(),
+                    vt,
+                    &ldu,
+                    output.u.as_mut_ptr(),
+                    &rank,
+                    work.as_mut_ptr(),
+                    &lwork,
+                    &mut info,
+                );
+            }
+            if info != 0 {
+                return Err(CoreError::internal("SCPC model SVD failed to converge"));
+            }
+            Ok(())
+        };
+        let mut query = [0.0];
+        decompose(&mut query, -1)?;
+        if !query[0].is_finite() || !(1.0..=i32::MAX as f64).contains(&query[0]) {
+            return Err(CoreError::invalid_input(
+                "SCPC model SVD workspace is too large",
+            ));
         }
-        if info != 0 {
-            return Err(CoreError::internal("SCPC model SVD failed to converge"));
-        }
-        Ok(())
-    };
-    let mut query = [0.0];
-    decompose(&mut query, -1)?;
-    if !query[0].is_finite() || !(1.0..=i32::MAX as f64).contains(&query[0]) {
-        return Err(CoreError::invalid_input(
-            "SCPC model SVD workspace is too large",
-        ));
+        let lwork = query[0].ceil() as i32;
+        let mut work = crate::zeroed(&[lwork as usize], "SVD workspace")?;
+        decompose(&mut work, lwork)?;
     }
-    let lwork_usize = query[0].ceil() as usize;
-    let lwork = i32::try_from(lwork_usize)
-        .map_err(|_| CoreError::invalid_input("SCPC model SVD workspace is too large"))?;
-    let mut work = crate::zeroed(&[lwork_usize], "SVD workspace")?;
-    decompose(&mut work, lwork)?;
-    if !want_right {
-        vt.clear();
+    #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
+    {
+        use faer::linalg::svd::{svd, svd_scratch, ComputeSvdVectors};
+        let right = if want_right {
+            ComputeSvdVectors::Thin
+        } else {
+            ComputeSvdVectors::No
+        };
+        let par = linalg::faer_par();
+        let req = svd_scratch::<f64>(
+            rows,
+            cols,
+            ComputeSvdVectors::Thin,
+            right,
+            par,
+            faer::prelude::default(),
+        );
+        let mut mem = faer::dyn_stack::MemBuffer::new(req);
+        svd(
+            faer::MatRef::from_row_major_slice(a, rows, cols),
+            faer::diag::DiagMut::from_slice_mut(&mut output.s),
+            Some(faer::MatMut::from_row_major_slice_mut(
+                &mut output.u,
+                rows,
+                rank,
+            )),
+            want_right
+                .then(|| faer::MatMut::from_column_major_slice_mut(&mut output.vt, cols, rank)),
+            par,
+            faer::dyn_stack::MemStack::new(&mut mem),
+            faer::prelude::default(),
+        )
+        .map_err(|_| CoreError::internal("SCPC model SVD failed to converge"))?;
     }
-    Ok(ThinSvd { u, s, vt })
-}
-
-#[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
-fn thin_svd_backend(
-    a: &[f64],
-    rows: usize,
-    cols: usize,
-    want_right: bool,
-) -> Result<ThinSvd, CoreError> {
-    use faer::linalg::svd::{svd, svd_scratch, ComputeSvdVectors};
-    let rank = rows.min(cols);
-    let mut u = crate::zeroed(&[rows, rank], "SVD left singular vectors")?;
-    let mut vt = if want_right {
-        crate::zeroed(&[cols, rank], "SVD right singular vectors")?
-    } else {
-        Vec::new()
-    };
-    let mut diag = faer::diag::Diag::<f64>::zeros(rank);
-    let right = if want_right {
-        ComputeSvdVectors::Thin
-    } else {
-        ComputeSvdVectors::No
-    };
-    let par = linalg::faer_par();
-    let req = svd_scratch::<f64>(
-        rows,
-        cols,
-        ComputeSvdVectors::Thin,
-        right,
-        par,
-        faer::prelude::default(),
-    );
-    let mut mem = faer::dyn_stack::MemBuffer::new(req);
-    svd(
-        faer::MatRef::from_row_major_slice(a, rows, cols),
-        diag.as_mut(),
-        Some(faer::MatMut::from_row_major_slice_mut(&mut u, rows, rank)),
-        want_right.then(|| faer::MatMut::from_column_major_slice_mut(&mut vt, cols, rank)),
-        par,
-        faer::dyn_stack::MemStack::new(&mut mem),
-        faer::prelude::default(),
-    )
-    .map_err(|_| CoreError::internal("SCPC model SVD failed to converge"))?;
-    let s = (0..rank).map(|i| diag.column_vector()[i]).collect();
-    Ok(ThinSvd { u, s, vt })
+    Ok(output)
 }
 
 fn product(
