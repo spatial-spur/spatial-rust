@@ -42,7 +42,7 @@ fn brownian_basis_counts_multiple_retained_tied_blocks() {
             [theta.cos(), theta.sin()]
         })
         .collect();
-    let geom = SpurGeometry::from_coords(&coords, n, 2, Metric::Euclidean).unwrap();
+    let geom = UnitDiameterGeometry::for_spur(&coords, n, 2, Metric::Euclidean).unwrap();
     let (_, meta, tied) = select_leading_basis(&geom.sigma_lbm_dm().unwrap(), &geom, 4).unwrap();
     assert!(tied);
     assert_eq!(meta.retained_tie_count, 2);
@@ -182,7 +182,7 @@ fn spur_basis_subspace_retains_orthonormal_leading_eigendirection() {
         let a = -1.0;
         let b = 1.0 + offset;
         let covariance = [a * a, a * b, a * b, b * b];
-        let geom = SpurGeometry::from_coords(&[0.0, 1.0], 2, 1, Metric::Euclidean).unwrap();
+        let geom = UnitDiameterGeometry::for_spur(&[0.0, 1.0], 2, 1, Metric::Euclidean).unwrap();
         let (basis, _info, tied) = select_leading_basis(&covariance, &geom, 1).unwrap();
         assert!(!tied);
         assert!(basis[0] * basis[1] < 0.0);
@@ -255,22 +255,20 @@ fn make_deterministic_emat(q: usize, nrep: usize) -> Vec<f64> {
 #[test]
 fn spur_decay_brackets_large_roots_and_checks_the_colocation_floor() {
     let coords: Vec<f64> = (0..10).map(|i| i as f64 * 1e-8).chain([1.0]).collect();
-    let geom = SpurGeometry::from_coords(&coords, coords.len(), 1, Metric::Euclidean).unwrap();
+    let geom = UnitDiameterGeometry::for_spur(&coords, coords.len(), 1, Metric::Euclidean).unwrap();
     let targets = [0.03, 0.001, 0.0001];
     for &target in &targets {
-        let cal = crate::calibration::calibrate_geometry(&geom.inner, target).unwrap();
+        let cal = crate::calibration::calibrate_geometry(&geom, target).unwrap();
         let root = cal.c_norm;
         assert!(root > 10_240.0);
-        assert!(
-            (crate::calibration::avg_correlation_geometry(&geom.inner, root) - target).abs()
-                < 1e-12
-        );
+        assert!((crate::calibration::avg_correlation_geometry(&geom, root) - target).abs() < 1e-12);
     }
-    let colocated = SpurGeometry::from_coords(&[0.0, 0.0, 1.0], 3, 1, Metric::Euclidean).unwrap();
-    let err = crate::calibration::calibrate_geometry(&colocated.inner, 1.0 / 3.0).unwrap_err();
+    let colocated =
+        UnitDiameterGeometry::for_spur(&[0.0, 0.0, 1.0], 3, 1, Metric::Euclidean).unwrap();
+    let err = crate::calibration::calibrate_geometry(&colocated, 1.0 / 3.0).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::CalibrationFailed);
-    assert!(crate::calibration::calibrate_geometry(&colocated.inner, 0.5).is_ok());
-    assert!(crate::calibration::calibrate_geometry(&colocated.inner, 0.1).is_err());
+    assert!(crate::calibration::calibrate_geometry(&colocated, 0.5).is_ok());
+    assert!(crate::calibration::calibrate_geometry(&colocated, 0.1).is_err());
 }
 
 #[test]
@@ -280,7 +278,7 @@ fn residual_brownian_basis_preserves_orientation_at_paired_maxima() {
     let design: Vec<f64> = coords.iter().flat_map(|&s| [1.0, s - 0.5]).collect();
     let q = 15;
     let design = prepare_resid_design(&design, coords.len(), 2, q).unwrap();
-    let geom = SpurGeometry::from_coords(&coords, coords.len(), 1, Metric::Euclidean).unwrap();
+    let geom = UnitDiameterGeometry::for_spur(&coords, coords.len(), 1, Metric::Euclidean).unwrap();
     let basis = prepare_resid_basis(&geom, &design, q).unwrap();
 
     // The second direction has opposite signs at its mirrored maxima.
@@ -299,7 +297,7 @@ fn resolved_eigenvalue_gap_survives_projection_to_a_small_scale() {
     let design: Vec<_> = (0..12)
         .flat_map(|i| if i < 6 { [1.0, 0.0] } else { [0.0, 1.0] })
         .collect();
-    let geom = SpurGeometry::from_coords(&coords, 12, 1, Metric::Euclidean).unwrap();
+    let geom = UnitDiameterGeometry::for_spur(&coords, 12, 1, Metric::Euclidean).unwrap();
     let design = prepare_resid_design(&design, 12, 2, 2).unwrap();
     let basis = prepare_resid_basis(&geom, &design, 2).unwrap();
     assert!(!basis.tied);
@@ -313,11 +311,11 @@ fn spur_cbar_and_diagnostics_are_deterministic_and_thread_invariant() {
     let nrep = 1000usize;
     let emat = make_deterministic_emat(2 * q, nrep);
 
-    let geom = SpurGeometry::from_coords(&coords, n, 2, Metric::Euclidean).unwrap();
-    let c099 = crate::calibration::calibrate_geometry(&geom.inner, 0.999).unwrap();
-    let c099_repeat = crate::calibration::calibrate_geometry(&geom.inner, 0.999).unwrap();
+    let geom = UnitDiameterGeometry::for_spur(&coords, n, 2, Metric::Euclidean).unwrap();
+    let c099 = crate::calibration::calibrate_geometry(&geom, 0.999).unwrap();
+    let c099_repeat = crate::calibration::calibrate_geometry(&geom, 0.999).unwrap();
     assert_eq!(c099.c_norm.to_bits(), c099_repeat.c_norm.to_bits());
-    let mean_rho = crate::calibration::avg_correlation_geometry(&geom.inner, c099.c_norm);
+    let mean_rho = crate::calibration::avg_correlation_geometry(&geom, c099.c_norm);
     assert!((mean_rho - 0.999).abs() < 1e-12, "mean_rho={mean_rho}");
 
     // Pipeline vs individual tests match to machine precision and are thread invariant.
@@ -514,8 +512,8 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
     let lbm = run_spur_transform(&req).unwrap();
 
     // Reference H = V diag(lambda^-1/2) V' for the centered covariance -P D P / 2.
-    let geometry = SpurGeometry::from_coords(&coords_col, 5, 2, Metric::Euclidean).unwrap();
-    let mut sigma: Vec<f64> = geometry.inner.dense_brownian().unwrap();
+    let geometry = UnitDiameterGeometry::for_spur(&coords_col, 5, 2, Metric::Euclidean).unwrap();
+    let mut sigma: Vec<f64> = geometry.dense_brownian().unwrap();
     double_demean(&mut sigma, 5);
     let pairs = basis::dense_eigenpairs(&mut sigma, 5, 5).unwrap();
     let mut h = [0.0; 25];
@@ -901,7 +899,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
 fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
     // 1. projected_omega_grid parity for n < 256 and n > 256 (serial & parallel)
     let (_, _, coords_200) = load_bench_200_spur();
-    let geom_200 = SpurGeometry::from_coords(&coords_200, 200, 2, Metric::Euclidean).unwrap();
+    let geom_200 = UnitDiameterGeometry::for_spur(&coords_200, 200, 2, Metric::Euclidean).unwrap();
     let lbm_200 = prepare_lbm_basis(
         &geom_200,
         select_leading_basis(&geom_200.sigma_lbm_dm().unwrap(), &geom_200, 8).unwrap(),
@@ -937,7 +935,8 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
             [(f * 0.37).sin() + 0.05 * f, (f * 0.83).cos()]
         })
         .collect();
-    let geom_big = SpurGeometry::from_coords(&coords_big, n_big, 2, Metric::Euclidean).unwrap();
+    let geom_big =
+        UnitDiameterGeometry::for_spur(&coords_big, n_big, 2, Metric::Euclidean).unwrap();
     let lbm_big = prepare_lbm_basis(
         &geom_big,
         select_leading_basis(&geom_big.sigma_lbm_dm().unwrap(), &geom_big, 6).unwrap(),
@@ -993,20 +992,19 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         .unwrap();
 
         // Reference log-sum-exp evaluation without the packed fast path.
-        let g = SpurGeometry::from_coords(coords_hl, n_hl, 2, Metric::Euclidean).unwrap();
+        let g = UnitDiameterGeometry::for_spur(coords_hl, n_hl, 2, Metric::Euclidean).unwrap();
         let sigdm_bm = g.sigma_lbm_dm().unwrap();
         let (basis_r, _, _) = select_leading_basis(&sigdm_bm, &g, q_hl).unwrap();
         let mut mr = basis_r.clone();
         center_columns(&mut mr, n_hl, q_hl);
         let p_vec = prepare_y_projections(&y_hl, n_hl, 1, &basis_r, q_hl, None).unwrap();
-        let (_, compact_h) = half_life_search_grid_060(g.inner.d_min_norm).unwrap();
+        let (_, compact_h) = half_life_search_grid_060(g.d_min_norm).unwrap();
         let ho_f: Vec<_> = half_life_covariances_from_h(&g, &mr, q_hl, &compact_h)
             .unwrap()
             .iter()
             .map(|omega| factor_omega_spectral(omega, q_hl).unwrap())
             .collect();
-        let (half_lives, masses, _) =
-            half_life_mixture_checked(g.inner.d_min_norm, g.inner.diameter).unwrap();
+        let (half_lives, masses, _) = half_life_mixture_checked(g.d_min_norm, g.diameter).unwrap();
         let ha_f: Vec<_> = half_life_covariances_from_h(&g, &mr, q_hl, &half_lives)
             .unwrap()
             .iter()
@@ -1276,7 +1274,7 @@ fn half_life_mixture_has_exact_mean_and_weights() {
 #[test]
 fn half_life_mixture_resolves_the_close_pair_contrast() {
     let sites = [0.0, 1e-8, 0.3, 0.6, 1.0];
-    let geom = SpurGeometry::from_coords(&sites, 5, 1, Metric::Euclidean).unwrap();
+    let geom = UnitDiameterGeometry::for_spur(&sites, 5, 1, Metric::Euclidean).unwrap();
     // The four Helmert contrasts form an orthonormal basis of the centered space.
     let mut basis = [0.0; 5 * 4];
     for j in 0..4 {
@@ -1289,7 +1287,7 @@ fn half_life_mixture_resolves_the_close_pair_contrast() {
     }
     let observed = [2.0_f64.sqrt(), 0.0, 0.0, 0.0];
     let (half_lives, weights, _) =
-        half_life_mixture_checked(geom.inner.d_min_norm, geom.inner.diameter).unwrap();
+        half_life_mixture_checked(geom.d_min_norm, geom.diameter).unwrap();
     let mixture: f64 = half_life_covariances_from_h(&geom, &basis, 4, &half_lives)
         .unwrap()
         .iter()
@@ -1452,13 +1450,13 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
 #[test]
 fn halflife_060_uniform_log_grid_and_bisection_work() {
     let (_, _, coords) = load_bench_200_spur();
-    let geom = SpurGeometry::from_coords(&coords, 200, 2, Metric::Euclidean).unwrap();
-    let (t_grid, h_grid) = half_life_search_grid_060(geom.inner.d_min_norm).unwrap();
+    let geom = UnitDiameterGeometry::for_spur(&coords, 200, 2, Metric::Euclidean).unwrap();
+    let (t_grid, h_grid) = half_life_search_grid_060(geom.d_min_norm).unwrap();
     assert!(!h_grid.is_empty() && h_grid.len() <= 667);
     assert_eq!(t_grid.len(), h_grid.len());
     assert!(h_grid.windows(2).all(|w| w[0] < w[1]));
     assert_eq!(h_grid[0], 0.0);
-    assert!(h_grid[1] >= geom.inner.d_min_norm / 32.0 * (1.0 - 1e-12));
+    assert!(h_grid[1] >= geom.d_min_norm / 32.0 * (1.0 - 1e-12));
     assert_eq!(h_grid.last(), Some(&f64::INFINITY));
 }
 
@@ -1791,8 +1789,8 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
     // exercising genuine non-trivial 2D orthogonal rotation O = R_A^T R_B across tuning, I(1), I(0), and half-life!
     let q = 3usize;
 
-    let ga = SpurGeometry::from_coords(&coords_a, n, 2, Metric::Euclidean).unwrap();
-    let gb = SpurGeometry::from_coords(&coords_b, n, 2, Metric::Euclidean).unwrap();
+    let ga = UnitDiameterGeometry::for_spur(&coords_a, n, 2, Metric::Euclidean).unwrap();
+    let gb = UnitDiameterGeometry::for_spur(&coords_b, n, 2, Metric::Euclidean).unwrap();
     let (ra, _, _) = select_leading_basis(&ga.sigma_lbm_dm().unwrap(), &ga, q).unwrap();
     let (rb, _, _) = select_leading_basis(&gb.sigma_lbm_dm().unwrap(), &gb, q).unwrap();
     let mut o_mat = vec![0.0_f64; q * q];
@@ -2027,7 +2025,8 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
     let e_tune =
         crate::rng::draw_standard_normal_matrix(q_big, b_tune, 77, crate::RngStream::SpurTuning)
             .unwrap();
-    let geom_big = SpurGeometry::from_coords(&coords_big, n_big, 2, Metric::Euclidean).unwrap();
+    let geom_big =
+        UnitDiameterGeometry::for_spur(&coords_big, n_big, 2, Metric::Euclidean).unwrap();
     let decomp =
         crate::basis::dense_eigenpairs(&mut geom_big.sigma_lbm_dm().unwrap(), n_big, n_big)
             .unwrap();

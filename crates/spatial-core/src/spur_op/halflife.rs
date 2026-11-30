@@ -2,8 +2,8 @@
 
 use super::{
     center_columns, factor_omega_spectral, prepare_y_projections, select_leading_basis,
-    shape_frob_distance, squared_column_norms, SpectralFactor, SpurGeometry, SHAPE_FROB_TOL,
-    TILE_COLS,
+    shape_frob_distance, squared_column_norms, SpectralFactor, UnitDiameterGeometry,
+    SHAPE_FROB_TOL, TILE_COLS,
 };
 use crate::contract::{
     accept_halflife_level, halflife_level_unattainable, AdvisoryFlags, BasisMetadata, BypassReason,
@@ -514,12 +514,12 @@ fn kernel_for_half_life_norm(h_norm: f64, d_min_norm: f64) -> Option<Kernel> {
 }
 
 pub(super) fn half_life_covariances_from_h(
-    geom: &SpurGeometry<'_>,
+    geom: &UnitDiameterGeometry<'_>,
     mr: &[f64],
     q: usize,
     half_lives_norm: &[f64],
 ) -> Result<Vec<Vec<f64>>, CoreError> {
-    let d_min_norm = geom.inner.d_min_norm;
+    let d_min_norm = geom.d_min_norm;
     let mut finite_kernels = Vec::new();
     for &h in half_lives_norm {
         if let Some(k) = kernel_for_half_life_norm(h, d_min_norm) {
@@ -635,7 +635,7 @@ fn make_component(
 
 fn bypass_halflife_output(
     level: f64,
-    geom: &SpurGeometry<'_>,
+    geom: &UnitDiameterGeometry<'_>,
     panels: usize,
     basis_metadata: BasisMetadata,
     tied: bool,
@@ -651,7 +651,7 @@ fn bypass_halflife_output(
         BypassReason::UnattainableRankLevel => (HalfLifeStatus::UnattainableRankLevel, None, None),
         BypassReason::None => unreachable!("bypassed half-life evaluation requires a reason"),
     };
-    let diameter = geom.inner.diameter;
+    let diameter = geom.diameter;
     let bypass = HalfLifeEndpointState {
         evaluated: false,
         bypass_reason,
@@ -670,7 +670,7 @@ fn bypass_halflife_output(
         all_directions: basis_metadata.all_positive_directions_used.unwrap_or(false),
         status,
         level,
-        distance_units: geom.inner.metric().distance_units(),
+        distance_units: geom.metric().distance_units(),
         quadrature_panels: panels,
         quadrature_nodes: HALFLIFE_QUADRATURE_ORDER * panels,
         basis_metadata,
@@ -687,7 +687,7 @@ fn bypass_halflife_output(
 /// Reusable prepared half-life evaluator separating geometry/basis/mixture construction
 /// from point-null or grid evaluations (`spec/0.6.0/half-life-and-transforms.md` §6).
 pub struct PreparedHalfLife<'a> {
-    geom: SpurGeometry<'a>,
+    geom: UnitDiameterGeometry<'a>,
     basis_metadata: BasisMetadata,
     tied: bool,
     mr: Vec<f64>,
@@ -737,7 +737,7 @@ impl ValidatedDrawsHL {
 }
 
 struct ValidatedHalfLife<'a> {
-    geom: SpurGeometry<'a>,
+    geom: UnitDiameterGeometry<'a>,
     basis_r: Vec<f64>,
     basis_metadata: BasisMetadata,
     tied: bool,
@@ -793,8 +793,8 @@ fn validate_halflife_eligibility<'a>(
         }
     };
 
-    let geom = SpurGeometry::from_coords(coords, n, d, metric)?;
-    half_life_quadrature_preflight(geom.inner.d_min_norm, geom.inner.diameter)?;
+    let geom = UnitDiameterGeometry::for_spur(coords, n, d, metric)?;
+    half_life_quadrature_preflight(geom.d_min_norm, geom.diameter)?;
     let sigdm_bm = geom.sigma_lbm_dm()?;
     let (basis_r, basis_metadata, tied) = select_leading_basis(&sigdm_bm, &geom, q)?;
     let p_vec = prepare_y_projections(y, n, 1, &basis_r, q, None)?;
@@ -865,9 +865,9 @@ impl<'a> PreparedHalfLife<'a> {
         } = validated;
         let q = basis_metadata.q_effective;
         let draws = validated_draws.into_prepared(q)?;
-        let n = geom.n;
+        let n = geom.n();
         let (half_lives, weights, panels) =
-            half_life_mixture_checked(geom.inner.d_min_norm, geom.inner.diameter)?;
+            half_life_mixture_checked(geom.d_min_norm, geom.diameter)?;
 
         center_columns(&mut mr, n, q);
 
@@ -891,7 +891,7 @@ impl<'a> PreparedHalfLife<'a> {
         let informative = if cheap_informative {
             true
         } else {
-            let (_, h_init) = half_life_search_grid_060(geom.inner.d_min_norm)?;
+            let (_, h_init) = half_life_search_grid_060(geom.d_min_norm)?;
             let finite_init: Vec<f64> = h_init
                 .into_iter()
                 .filter(|&h| h > 0.0 && h.is_finite())
@@ -1248,7 +1248,7 @@ impl<'a> PreparedHalfLife<'a> {
             ));
         }
         validate_halflife_level(level)?;
-        let diameter = self.geom.inner.diameter;
+        let diameter = self.geom.diameter;
         let t0 = if h0_norm.is_infinite() {
             1.0
         } else {
@@ -1287,7 +1287,7 @@ impl<'a> PreparedHalfLife<'a> {
             accepted,
             level,
             diameter,
-            distance_units: self.geom.inner.metric().distance_units(),
+            distance_units: self.geom.metric().distance_units(),
             quadrature_panels: self.panels,
             quadrature_nodes: self.n_alternatives,
             basis_metadata: self.basis_metadata,
@@ -1302,8 +1302,8 @@ impl<'a> PreparedHalfLife<'a> {
         validate_halflife_level(level)?;
 
         let b = self.draws.provenance.b_inference;
-        let diameter = self.geom.inner.diameter;
-        let units = self.geom.inner.metric().distance_units();
+        let diameter = self.geom.diameter;
+        let units = self.geom.metric().distance_units();
         let bypass = if self.uninformative_within_profile {
             Some(BypassReason::UninformativeWithinProfile)
         } else if halflife_level_unattainable(b, level) {
@@ -1327,7 +1327,7 @@ impl<'a> PreparedHalfLife<'a> {
             Some(AdvisoryFlags::HEURISTIC_CONFIDENCE_SET),
         );
 
-        let (t_init, h_init) = half_life_search_grid_060(self.geom.inner.d_min_norm)?;
+        let (t_init, h_init) = half_life_search_grid_060(self.geom.d_min_norm)?;
         self.ensure_cached(&h_init)?;
 
         let mut trace_map: BTreeMap<u64, HalfLifeTraceEntry> = BTreeMap::new();
@@ -1555,7 +1555,7 @@ pub fn run_spur_halflife_point_in_units(
         let h0_norm = if h0_is_normalized || req.h0_norm == 0.0 || req.h0_norm.is_infinite() {
             req.h0_norm
         } else {
-            let scaled = req.h0_norm / prepared.geom.inner.diameter;
+            let scaled = req.h0_norm / prepared.geom.diameter;
             if !scaled.is_finite() || scaled == 0.0 {
                 return Err(CoreError::numerical_accuracy(
                     "point-null half-life h0 underflows or overflows upon diameter normalization",

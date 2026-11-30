@@ -37,39 +37,27 @@ const TUNING_POWER_TOL: f64 = 0.01;
 const TUNING_LOW_POWER_WARN: f64 = 0.45;
 const SHAPE_FROB_TOL: f64 = 1e-12;
 
-/// Unit-diameter normalized SPUR geometry wrapping `UnitDiameterGeometry`.
-pub(super) struct SpurGeometry<'a> {
-    pub inner: UnitDiameterGeometry<'a>,
-    n: usize,
-}
-
-impl<'a> SpurGeometry<'a> {
-    fn from_coords(
-        coords: &'a [f64],
-        n: usize,
-        d: usize,
-        metric: Metric,
-    ) -> Result<Self, CoreError> {
+impl<'a> UnitDiameterGeometry<'a> {
+    fn for_spur(coords: &'a [f64], n: usize, d: usize, metric: Metric) -> Result<Self, CoreError> {
         if n < 2 {
             return Err(CoreError::invalid_input(
                 "SPUR requires at least two observations",
             ));
         }
-        let inner = UnitDiameterGeometry::new(coords, n, d, metric, true)?;
-        Ok(Self { inner, n })
+        Self::new(coords, n, d, metric, true)
     }
 
     fn site_summary(&self) -> String {
         format!(
             "{} distinct locations, co-located-pair fraction {:.6}.",
-            self.inner.distinct_locations(),
-            self.inner.colocation_fraction
+            self.distinct_locations(),
+            self.colocation_fraction
         )
     }
 
     fn sigma_lbm_dm(&self) -> Result<Vec<f64>, CoreError> {
-        let mut matrix = self.inner.dense_brownian()?;
-        double_demean(&mut matrix, self.n);
+        let mut matrix = self.dense_brownian()?;
+        double_demean(&mut matrix, self.n());
         Ok(matrix)
     }
 
@@ -83,15 +71,15 @@ impl<'a> SpurGeometry<'a> {
             return Ok(Vec::new());
         }
         let grid =
-            covariance::project_kernels(self.n, &[mr], &[q], kernels, |i, j, ni, nj, tile| {
-                self.inner.fill_tile_norm(i, j, ni, nj, tile);
+            covariance::project_kernels(self.n(), &[mr], &[q], kernels, |i, j, ni, nj, tile| {
+                self.fill_tile_norm(i, j, ni, nj, tile);
             })?
             .remove(0);
         Ok(grid.chunks_exact(q * q).map(<[f64]>::to_vec).collect())
     }
 
     fn independence_limit(&self, mr: &[f64], q: usize) -> Result<Vec<f64>, CoreError> {
-        covariance::independence_limit(self.inner.locations(), mr, q)
+        covariance::independence_limit(self.locations(), mr, q)
     }
 
     fn projected_omega_from_mr(
@@ -128,8 +116,8 @@ impl<'a> SpurGeometry<'a> {
     }
 
     fn residual_sigma_bm(&self, qx: &[f64], k_x: usize) -> Result<Vec<f64>, CoreError> {
-        let n = self.n;
-        let mut sig = self.inner.dense_brownian()?;
+        let n = self.n();
+        let mut sig = self.dense_brownian()?;
         let mut qt_sig = vec![0.0_f64; k_x * n];
         linalg::multiply(qx, &sig, &mut qt_sig, k_x, n, n, true);
         let mut qt_sig_q = vec![0.0_f64; k_x * k_x];
@@ -706,10 +694,10 @@ fn bounded_strength_search(
 
 fn select_leading_basis(
     sigdm: &[f64],
-    geom: &SpurGeometry<'_>,
+    geom: &UnitDiameterGeometry<'_>,
     q: usize,
 ) -> Result<(Vec<f64>, BasisMetadata, bool), CoreError> {
-    let n = geom.n;
+    let n = geom.n();
     let eigen = basis::symmetric_eigenpairs_with_op_size(sigdm, n, q, n)?;
     select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)
 }
@@ -718,10 +706,10 @@ fn select_leading_subspace(
     values: &[f64],
     vectors: &[f64],
     next: Option<f64>,
-    geom: &SpurGeometry<'_>,
+    geom: &UnitDiameterGeometry<'_>,
     q: usize,
 ) -> Result<(Vec<f64>, BasisMetadata, bool), CoreError> {
-    let n = geom.n;
+    let n = geom.n();
     let lead = values[0];
     let pos_thresh = positive_eigen_threshold(lead, n);
     let observed_rank = values.partition_point(|&v| v > pos_thresh);
@@ -1083,8 +1071,10 @@ fn base_advisories(meta: &BasisMetadata) -> AdvisoryFlags {
     flags
 }
 
-fn prepare_i0_cal(geom: &SpurGeometry<'_>) -> Result<(DecayMesh, f64, f64, bool), CoreError> {
-    let floor = geom.inner.colocation_fraction;
+fn prepare_i0_cal(
+    geom: &UnitDiameterGeometry<'_>,
+) -> Result<(DecayMesh, f64, f64, bool), CoreError> {
+    let floor = geom.colocation_fraction;
     if floor > RHO_I0_MAX {
         return Err(
             CoreError::calibration("I(0) null is infeasible").with_message(format!(
@@ -1094,12 +1084,12 @@ fn prepare_i0_cal(geom: &SpurGeometry<'_>) -> Result<(DecayMesh, f64, f64, bool)
         );
     }
     let mesh = if floor == RHO_I0_MAX {
-        DecayMesh::exact_limit_only(&geom.inner, RHO_I0_MAX)
+        DecayMesh::exact_limit_only(geom, RHO_I0_MAX)
     } else {
-        DecayMesh::build(&geom.inner, RHO_I0_MAX, true)?
+        DecayMesh::build(geom, RHO_I0_MAX, true)?
     };
     let (c_star_norm, c_star_phys, ref_is_inf) = if floor < RHO_I0_REF {
-        let cal_star = crate::calibration::calibrate_geometry(&geom.inner, RHO_I0_REF)?;
+        let cal_star = crate::calibration::calibrate_geometry(geom, RHO_I0_REF)?;
         (cal_star.c_norm, cal_star.c_phys, false)
     } else {
         (f64::INFINITY, f64::INFINITY, true)
@@ -1108,7 +1098,7 @@ fn prepare_i0_cal(geom: &SpurGeometry<'_>) -> Result<(DecayMesh, f64, f64, bool)
 }
 
 fn run_spur_i0_from_basis(
-    geom: &SpurGeometry<'_>,
+    geom: &UnitDiameterGeometry<'_>,
     basis: &SpurBasis,
     p_mat: &[f64],
     draws: &PreparedDraws,
@@ -1286,7 +1276,7 @@ fn run_spur_i0_from_basis(
 }
 
 fn run_spur_i1_from_basis(
-    geom: &SpurGeometry<'_>,
+    geom: &UnitDiameterGeometry<'_>,
     basis: &SpurBasis,
     p_mat: &[f64],
     draws: &PreparedDraws,
@@ -1304,8 +1294,8 @@ fn run_spur_i1_from_basis(
             "SPUR Brownian covariance has non-positive trace",
         ));
     }
-    let c_ref_norm = (geom.n as f64) / (2.0 * tr_omega_b);
-    let c_ref_phys = geom.inner.rate_to_physical(c_ref_norm);
+    let c_ref_norm = (geom.n() as f64) / (2.0 * tr_omega_b);
+    let c_ref_phys = geom.rate_to_physical(c_ref_norm);
     if !c_ref_norm.is_finite() || c_ref_norm <= 0.0 || !c_ref_phys.is_finite() {
         return Err(CoreError::numerical_accuracy(
             "SPUR I(1) reference decay rate exceeded floating-point range",
@@ -1336,7 +1326,7 @@ fn run_spur_i1_from_basis(
     let c_a_phys = if alt_is_inf {
         f64::INFINITY
     } else {
-        let p = geom.inner.rate_to_physical(c_a_norm);
+        let p = geom.rate_to_physical(c_a_norm);
         if !p.is_finite() {
             return Err(CoreError::numerical_accuracy(
                 "SPUR I(1) physical decay rate c_a_phys exceeded floating-point range",
@@ -1345,12 +1335,9 @@ fn run_spur_i1_from_basis(
         p
     };
     let achieved_avc = if alt_is_inf {
-        Some(geom.inner.colocation_fraction)
+        Some(geom.colocation_fraction)
     } else {
-        Some(crate::calibration::avg_correlation_geometry(
-            &geom.inner,
-            c_a_norm,
-        ))
+        Some(crate::calibration::avg_correlation_geometry(geom, c_a_norm))
     };
 
     let ha_f = factor_omega_spectral(&om_ha, q)?;
@@ -1417,20 +1404,20 @@ fn run_spur_i1_from_basis(
         tuning_evaluations: tune_evals,
         basis_metadata: meta,
         draw_provenance: draws.provenance,
-        diameter: geom.inner.diameter,
-        distance_units: geom.inner.metric().distance_units(),
-        rate_units: geom.inner.metric().rate_units(),
+        diameter: geom.diameter,
+        distance_units: geom.metric().distance_units(),
+        rate_units: geom.metric().rate_units(),
         advisory_flags: advisories,
     })
 }
 
 fn prepare_lbm_basis(
-    geom: &SpurGeometry<'_>,
+    geom: &UnitDiameterGeometry<'_>,
     (basis_r, meta, tied): (Vec<f64>, BasisMetadata, bool),
 ) -> Result<SpurBasis, CoreError> {
     let q = meta.q_effective;
     let mut mr = basis_r.clone();
-    center_columns(&mut mr, geom.n, q);
+    center_columns(&mut mr, geom.n(), q);
     let om_bm = geom
         .projected_kernels(&[Kernel::Brownian], &mr, q)?
         .remove(0);
@@ -1472,11 +1459,11 @@ fn prepare_resid_design(
 }
 
 fn prepare_resid_basis(
-    geom: &SpurGeometry<'_>,
+    geom: &UnitDiameterGeometry<'_>,
     qx: &[f64],
     q: usize,
 ) -> Result<SpurBasis, CoreError> {
-    let n = geom.n;
+    let n = geom.n();
     let k_x = qx.len() / n;
     let sigdm_bm = geom.residual_sigma_bm(qx, k_x)?;
     let (basis_r, meta, tied) = select_leading_basis(&sigdm_bm, geom, q)?;
@@ -1498,7 +1485,12 @@ fn prepare_resid_basis(
 fn run_spur<T: Send>(
     req: &SpurRequest<'_>,
     residual: bool,
-    infer: impl FnOnce(&SpurGeometry<'_>, &SpurBasis, &[f64], &PreparedDraws) -> Result<T, CoreError>
+    infer: impl FnOnce(
+            &UnitDiameterGeometry<'_>,
+            &SpurBasis,
+            &[f64],
+            &PreparedDraws,
+        ) -> Result<T, CoreError>
         + Send,
 ) -> Result<T, CoreError> {
     let draws = resolve_draws(req.draws, req.n, req.q)?;
@@ -1515,7 +1507,7 @@ fn run_spur<T: Send>(
         let design = x
             .map(|x| prepare_resid_design(x, req.n, req.k_x, req.q))
             .transpose()?;
-        let geom = SpurGeometry::from_coords(req.coords, req.n, req.d, req.metric)?;
+        let geom = UnitDiameterGeometry::for_spur(req.coords, req.n, req.d, req.metric)?;
         let basis = match design.as_deref() {
             Some(qx) => prepare_resid_basis(&geom, qx, req.q)?,
             None => prepare_lbm_basis(
@@ -1573,7 +1565,7 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
 
     run_with_threads(req.nthreads, || {
         let design = prepare_resid_design(req.x_in, req.n, req.k_x, req.q)?;
-        let geom = SpurGeometry::from_coords(req.coords, req.n, req.d, req.metric)?;
+        let geom = UnitDiameterGeometry::for_spur(req.coords, req.n, req.d, req.metric)?;
         let mut sigdm_lbm = geom.sigma_lbm_dm()?;
         // Solve the Brownian eigensystem once for both LBM inference and LBM-GLS whitening.
         let decomposition = basis::dense_eigenpairs(&mut sigdm_lbm, req.n, req.n)?;

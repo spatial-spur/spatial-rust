@@ -110,9 +110,8 @@ fn v08_release_gate_060_vs_050_vs_oracle() {
             level,
             nthreads: None,
         };
-        let d_min = SpurGeometry::from_coords(coords, cn, 2, metric)
+        let d_min = UnitDiameterGeometry::for_spur(coords, cn, 2, metric)
             .unwrap()
-            .inner
             .d_min_norm;
         let t0 = Instant::now();
         let current = run_spur_halflife(&req).unwrap();
