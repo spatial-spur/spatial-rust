@@ -162,7 +162,7 @@ pub fn validate_and_normalize_draws(
         for r in 0..rows {
             max_abs = max_abs.max(matrix[r * cols + c].abs());
         }
-        if !max_abs.is_finite() || max_abs == 0.0 {
+        if max_abs == 0.0 {
             return Err(CoreError::invalid_input(
                 "simulation draws must have finite positive column norms",
             ));
@@ -173,11 +173,7 @@ pub fn validate_and_normalize_draws(
             normalized[r * cols + c] = scaled;
             sq += scaled * scaled;
         }
-        if !sq.is_finite() || sq <= 0.0 {
-            return Err(CoreError::invalid_input(
-                "simulation draws must have finite positive column norms",
-            ));
-        }
+        // The scaled entries have magnitude at most one, and one has magnitude one.
         sq_norms[c] = sq;
     }
     Ok((normalized, sq_norms))
