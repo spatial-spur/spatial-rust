@@ -53,6 +53,8 @@ exclude-crate-paths = [
     { name = "*", exclude = "tests" },
     { name = "*", exclude = "benches" },
     { name = "*", exclude = "examples" },
+    # lapack-sys compiles the generated bindings, so the generator's Fortran input is unused.
+    { name = "lapack-sys", exclude = "lapack" },
 ]
 EOF
 (

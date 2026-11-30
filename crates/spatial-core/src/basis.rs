@@ -6,59 +6,9 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 
 #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-#[link(name = "Accelerate", kind = "framework")]
-extern "C" {
-    fn dsyevr_(
-        job: *const u8,
-        range: *const u8,
-        triangle: *const u8,
-        n: *const i32,
-        matrix: *mut f64,
-        leading_dimension: *const i32,
-        lower_value: *const f64,
-        upper_value: *const f64,
-        lower_index: *const i32,
-        upper_index: *const i32,
-        tolerance: *const f64,
-        found: *mut i32,
-        values: *mut f64,
-        vectors: *mut f64,
-        vector_dimension: *const i32,
-        support: *mut i32,
-        work: *mut f64,
-        work_len: *const i32,
-        iwork: *mut i32,
-        iwork_len: *const i32,
-        status: *mut i32,
-    );
-    fn dsyevd_(
-        jobz: *const u8,
-        uplo: *const u8,
-        n: *const i32,
-        a: *mut f64,
-        lda: *const i32,
-        w: *mut f64,
-        work: *mut f64,
-        lwork: *const i32,
-        iwork: *mut i32,
-        liwork: *const i32,
-        info: *mut i32,
-    );
-    fn cblas_dgemv(
-        order: i32,
-        transpose: i32,
-        rows: i32,
-        cols: i32,
-        alpha: f64,
-        matrix: *const f64,
-        stride: i32,
-        x: *const f64,
-        inc_x: i32,
-        beta: f64,
-        y: *mut f64,
-        inc_y: i32,
-    );
-}
+use cblas_sys::{cblas_dgemv, CblasNoTrans, CblasRowMajor, CblasTrans};
+#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
+use lapack_sys::{dsyevd_, dsyevr_};
 
 /// Unified numerical rank/block floor per `spec/0.6.0/numerics.md#21-rank-and-eigenvalue-blocks`:
 /// `tau_floor = 64 * epsilon * m_op`, where `m_op` is the size of the spatial operator.
@@ -435,8 +385,8 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
         unsafe {
             if full {
                 dsyevd_(
-                    b"V".as_ptr(),
-                    b"L".as_ptr(),
+                    c"V".as_ptr(),
+                    c"L".as_ptr(),
                     &n_i32,
                     a.as_mut_ptr(),
                     &n_i32,
@@ -449,9 +399,9 @@ fn dense_eigenpairs_backend(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpa
                 );
             } else {
                 dsyevr_(
-                    b"V".as_ptr(),
-                    b"I".as_ptr(),
-                    b"L".as_ptr(),
+                    c"V".as_ptr(),
+                    c"I".as_ptr(),
+                    c"L".as_ptr(),
                     &n_i32,
                     a.as_mut_ptr(),
                     &n_i32,
@@ -591,8 +541,8 @@ unsafe fn accelerate_gemv(
     beta: f64,
 ) {
     cblas_dgemv(
-        101,
-        if transpose { 112 } else { 111 },
+        CblasRowMajor,
+        if transpose { CblasTrans } else { CblasNoTrans },
         rows,
         cols,
         alpha,

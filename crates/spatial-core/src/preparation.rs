@@ -292,25 +292,8 @@ fn thin_svd_backend(
     cols: usize,
     want_right: bool,
 ) -> Result<ThinSvd, CoreError> {
-    #[link(name = "Accelerate", kind = "framework")]
-    extern "C" {
-        fn dgesvd_(
-            jobu: *const u8,
-            jobvt: *const u8,
-            m: *const i32,
-            n: *const i32,
-            a: *mut f64,
-            lda: *const i32,
-            s: *mut f64,
-            u: *mut f64,
-            ldu: *const i32,
-            vt: *mut f64,
-            ldvt: *const i32,
-            work: *mut f64,
-            lwork: *const i32,
-            info: *mut i32,
-        );
-    }
+    use lapack_sys::dgesvd_;
+
     // LAPACK sees the row-major matrix as A'. Its column-major VT and U are
     // already the required row-major U and V' of A, respectively.
     let m = i32::try_from(cols)
@@ -329,7 +312,7 @@ fn thin_svd_backend(
     } else {
         vec![0.0; 1]
     };
-    let job = if want_right { b'S' } else { b'N' };
+    let job = if want_right { c"S" } else { c"N" };
     let ldu = if want_right { m } else { 1 };
     let mut decompose = |work: &mut [f64], lwork: i32| -> Result<(), CoreError> {
         let mut info = 0;
@@ -337,8 +320,8 @@ fn thin_svd_backend(
         // work buffer is the LAPACK workspace query when lwork is -1.
         unsafe {
             dgesvd_(
-                &job,
-                &b'S',
+                job.as_ptr(),
+                c"S".as_ptr(),
                 &m,
                 &n,
                 data.as_mut_ptr(),

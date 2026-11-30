@@ -54,6 +54,7 @@ bytemuck_derive 1.12.1 | Zlib OR Apache-2.0 OR MIT
   Cargo authors: Lokathor
 byteorder 1.5.0 | Unlicense OR MIT
   Cargo authors: Andrew Gallant
+cblas-sys 0.3.0 | Apache-2.0 OR MIT
 cfg-if 1.0.5 | MIT OR Apache-2.0
   Cargo authors: Alex Crichton
 crossbeam-deque 0.8.8 | MIT OR Apache-2.0
@@ -105,6 +106,7 @@ heck 0.5.0 | MIT OR Apache-2.0
 hermit-abi 0.5.3 | MIT OR Apache-2.0
 interpol 0.2.1 | MIT
   Cargo authors: Hideyuki Tanaka
+lapack-sys 0.15.0 | Apache-2.0 OR MIT
 libc 0.2.191 | MIT OR Apache-2.0
 libm 0.2.16 | MIT
   Cargo authors: Alex Crichton, Amanieu d'Antras, Jorge Aparicio, Trevor Gross

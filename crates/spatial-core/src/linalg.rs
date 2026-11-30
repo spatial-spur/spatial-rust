@@ -3,24 +3,7 @@ use crate::CoreError;
 #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
 #[link(name = "Accelerate", kind = "framework")]
 extern "C" {
-    fn cblas_dgemm(
-        order: i32,
-        trans_a: i32,
-        trans_b: i32,
-        m: i32,
-        n: i32,
-        k: i32,
-        alpha: f64,
-        a: *const f64,
-        lda: i32,
-        b: *const f64,
-        ldb: i32,
-        beta: f64,
-        c: *mut f64,
-        ldc: i32,
-    );
     fn vvexp(output: *mut f64, input: *const f64, count: *const i32);
-
 }
 
 #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
@@ -133,6 +116,8 @@ pub(crate) fn multiply(
     }
     #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
     {
+        use cblas_sys::{cblas_dgemm, CblasNoTrans, CblasRowMajor, CblasTrans};
+
         let lda = if transpose_a { m } else { k };
         if let (Ok(m_i32), Ok(n_i32), Ok(k_i32), Ok(lda_i32)) = (
             i32::try_from(m),
@@ -142,9 +127,13 @@ pub(crate) fn multiply(
         ) {
             unsafe {
                 cblas_dgemm(
-                    101,
-                    if transpose_a { 112 } else { 111 },
-                    111,
+                    CblasRowMajor,
+                    if transpose_a {
+                        CblasTrans
+                    } else {
+                        CblasNoTrans
+                    },
+                    CblasNoTrans,
                     m_i32,
                     n_i32,
                     k_i32,
