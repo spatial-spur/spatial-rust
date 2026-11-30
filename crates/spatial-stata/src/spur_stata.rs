@@ -252,7 +252,7 @@ fn check_args<'a>(
     Ok(args)
 }
 
-fn check_plugin_vars(expected: usize, ctx: &str) -> Result<Vec<i32>, String> {
+fn check_plugin_vars(expected: usize, ctx: &str, min_obs: usize) -> Result<Vec<i32>, String> {
     let actual = plugin_var_count();
     if actual != expected {
         return Err(format!(
@@ -260,7 +260,7 @@ fn check_plugin_vars(expected: usize, ctx: &str) -> Result<Vec<i32>, String> {
         ));
     }
     let obs = active_obs();
-    if obs.len() < 3 {
+    if obs.len() < min_obs {
         return Err(format!(
             "too few active observations ({}) for {ctx}",
             obs.len()
@@ -354,7 +354,7 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
         .checked_mul(if pipeline { 2 } else { 1 })
         .and_then(|v| d.checked_add(v))
         .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
-    let obs = check_plugin_vars(expected_vars, ctx)?;
+    let obs = check_plugin_vars(expected_vars, ctx, 3)?;
     let n = obs.len();
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let k_x = k_x_raw + usize::from(include_intercept);
@@ -516,7 +516,7 @@ fn parse_hl_common(
     let expected_vars = d
         .checked_add(1)
         .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
-    let obs = check_plugin_vars(expected_vars, ctx)?;
+    let obs = check_plugin_vars(expected_vars, ctx, 3)?;
     let n = obs.len();
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
@@ -707,16 +707,14 @@ pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
     }
 
     let kind = match kind_str {
-        "nn" => {
-            if has_cluster {
-                return Err("has_cluster=1 is only allowed for cluster transform".to_string());
-            }
-            SpurTransformKind::Nn
+        "nn" | "iso" | "lbmgls" if has_cluster => {
+            return Err("has_cluster=1 is only allowed for cluster transform".to_string());
         }
+        "cluster" if !has_cluster => {
+            return Err("cluster transform requires has_cluster=1".to_string());
+        }
+        "nn" => SpurTransformKind::Nn,
         "iso" => {
-            if has_cluster {
-                return Err("has_cluster=1 is only allowed for cluster transform".to_string());
-            }
             if !radius.is_finite() || radius <= 0.0 {
                 return Err(format!(
                     "iso radius must be positive and finite, got {radius}"
@@ -724,18 +722,8 @@ pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
             }
             SpurTransformKind::Iso { radius }
         }
-        "cluster" => {
-            if !has_cluster {
-                return Err("cluster transform requires has_cluster=1".to_string());
-            }
-            SpurTransformKind::Cluster
-        }
-        "lbmgls" => {
-            if has_cluster {
-                return Err("has_cluster=1 is only allowed for cluster transform".to_string());
-            }
-            SpurTransformKind::LbmGls
-        }
+        "cluster" => SpurTransformKind::Cluster,
+        "lbmgls" => SpurTransformKind::LbmGls,
         other => {
             return Err(format!(
                 "invalid transformation '{other}' (expected nn, iso, cluster, or lbmgls)"
@@ -754,14 +742,7 @@ pub(crate) fn handle_spur_transform(args: &[&str]) -> Result<(), String> {
         .and_then(|v| v.checked_add(cl_vars))
         .and_then(|v| v.checked_add(d))
         .ok_or_else(|| format!("{CTX} varlist count overflow"))?;
-    let actual_vars = plugin_var_count();
-    if actual_vars != expected_vars {
-        return Err(format!(
-            "{CTX} expected {expected_vars} variables in plugin varlist, got {actual_vars}"
-        ));
-    }
-
-    let obs = active_obs();
+    let obs = check_plugin_vars(expected_vars, CTX, 0)?;
     let n = obs.len();
 
     let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
