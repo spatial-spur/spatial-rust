@@ -396,28 +396,17 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
             summarize_i0(out.i0resid, false),
             summarize_i1(out.i1resid, false),
         ];
-        let info: Vec<f64> = summaries
-            .iter()
-            .flat_map(|s| s.info[..8].iter().copied())
-            .collect();
-        let to_storable = |v: f64| if v.is_finite() { v } else { f64::INFINITY };
-        let diag: Vec<f64> = summaries
-            .iter()
-            .flat_map(|s| {
-                [
-                    to_storable(s.lr),
-                    to_storable(s.pvalue),
-                    to_storable(s.ha_param),
-                ]
-            })
-            .collect();
-        let cvs: Vec<f64> = summaries
-            .iter()
-            .flat_map(|s| s.cvalue.iter().copied())
-            .collect();
-        write_matrix_with_infinity(args[13], 4, 8, &info)?;
-        write_matrix_with_infinity(args[11], 4, 3, &diag)?;
-        write_matrix_with_infinity(args[12], 4, 3, &cvs)?;
+        let summaries = summaries.each_ref();
+        let info = summaries.map(|s| *s.info.first_chunk::<8>().unwrap());
+        let diag = summaries.map(|s| {
+            [s.lr, s.pvalue, s.ha_param].map(|v| if v.is_finite() { v } else { f64::INFINITY })
+        });
+        let cvs = summaries.map(|s| {
+            <[f64; 3]>::try_from(s.cvalue.as_slice()).expect("SPUR returns three critical values")
+        });
+        write_matrix_with_infinity(args[13], 4, 8, info.as_flattened())?;
+        write_matrix_with_infinity(args[11], 4, 3, diag.as_flattened())?;
+        write_matrix_with_infinity(args[12], 4, 3, cvs.as_flattened())?;
         save_scalar(args[14], out.whitening_rank as f64)?;
         write_var_matrix(
             &obs,
