@@ -154,8 +154,8 @@ struct SpurTestSummary {
     info: [f64; 9],
     cal_status: &'static str,
     tune_status: &'static str,
-    mesh_rows: Vec<f64>,
-    tune_rows: Vec<f64>,
+    mesh_rows: Vec<[f64; I0_MESH_COLS]>,
+    tune_rows: Vec<(f64, f64)>,
 }
 
 macro_rules! summarize_spur {
@@ -184,9 +184,6 @@ macro_rules! summarize_spur {
             mesh_rows: $mesh_rows,
             tune_rows: if $need_tables {
                 $out.tuning_evaluations
-                    .iter()
-                    .flat_map(|&(s, p)| [s, p])
-                    .collect()
             } else {
                 Vec::new()
             },
@@ -205,7 +202,7 @@ fn summarize_i0(out: spatial_core::SpurI0Output, need_tables: bool) -> SpurTestS
             .iter()
             .zip(&out.rho_grid)
             .enumerate()
-            .flat_map(|(ir, (&count, &avc))| {
+            .map(|(ir, (&count, &avc))| {
                 [
                     out.mesh_rates_norm
                         .get(ir)
@@ -474,13 +471,8 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
         save_finite_scalar(args[12], summary.lr)?;
         save_finite_scalar(args[13], summary.pvalue)?;
         save_finite_scalar(args[14], summary.ha_param)?;
-        write_f64_bin_file(
-            args[16],
-            summary.mesh_rows.len() / I0_MESH_COLS,
-            I0_MESH_COLS,
-            &summary.mesh_rows,
-        )?;
-        write_f64_bin_file(args[17], summary.tune_rows.len() / 2, 2, &summary.tune_rows)?;
+        write_f64_bin_file(args[16], summary.mesh_rows.into_iter())?;
+        write_f64_bin_file(args[17], summary.tune_rows.into_iter().map(|(s, p)| [s, p]))?;
         save_macro("_native_cal_status", summary.cal_status)?;
         save_macro("_native_tune_status", summary.tune_status)
     }
@@ -622,10 +614,9 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
     }
     write_matrix_with_infinity(args[12], HALF_LIFE_COMPONENT_ROWS, 4, &data)?;
 
-    let trace_rows: Vec<f64> = out
-        .trace
-        .iter()
-        .flat_map(|e| {
+    write_f64_bin_file(
+        args[16],
+        out.trace.iter().map(|e| {
             [
                 e.t,
                 e.h_norm,
@@ -636,13 +627,11 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
                 f64::from(e.accepted),
                 (e.stage as u32) as f64,
             ]
-        })
-        .collect();
-    write_f64_bin_file(args[16], out.trace.len(), 8, &trace_rows)?;
-    let bracket_rows: Vec<f64> = out
-        .brackets
-        .iter()
-        .flat_map(|br| {
+        }),
+    )?;
+    write_f64_bin_file(
+        args[17],
+        out.brackets.iter().map(|br| {
             [
                 br.initial_t_lo,
                 br.initial_t_hi,
@@ -655,9 +644,8 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
                 f64::from(br.left_accepted),
                 br.bisection_steps as f64,
             ]
-        })
-        .collect();
-    write_f64_bin_file(args[17], out.brackets.len(), 10, &bracket_rows)
+        }),
+    )
 }
 
 pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
