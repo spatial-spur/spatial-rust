@@ -402,24 +402,19 @@ impl<'a> UnitDiameterGeometry<'a> {
                 "sample diameter is zero or non-finite",
             ));
         }
-        if let Some(ref mut cache) = pair_cache {
-            for val in cache.iter_mut() {
-                if *val > 0.0 {
-                    *val /= diameter;
-                    if !val.is_finite() || *val <= 0.0 {
-                        return Err(CoreError::numerical_accuracy(
-                            "distinct canonical coordinates collapsed to zero normalized distance",
-                        ));
-                    }
-                }
-            }
-        }
-
+        // Every cached distance is zero or between these two positive bounds.
         let d_min_norm = min_pos_phys / diameter;
         if !d_min_norm.is_finite() || d_min_norm <= 0.0 {
-            return Err(CoreError::numerical_accuracy(
-                "minimum positive normalized distance collapsed to zero or non-finite after diameter scaling",
-            ));
+            return Err(CoreError::numerical_accuracy(if pair_cache.is_some() {
+                "distinct canonical coordinates collapsed to zero normalized distance"
+            } else {
+                "minimum positive normalized distance collapsed to zero or non-finite after diameter scaling"
+            }));
+        }
+        if let Some(ref mut cache) = pair_cache {
+            for val in cache {
+                *val /= diameter;
+            }
         }
 
         let colocation_fraction = locations.pair_fraction();
