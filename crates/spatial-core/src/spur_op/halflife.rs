@@ -1136,30 +1136,27 @@ impl<'a> PreparedHalfLife<'a> {
 
     fn ensure_cached(&mut self, hs: impl IntoIterator<Item = f64>) -> Result<(), CoreError> {
         let mut missing = Vec::new();
+        let mut to_project = Vec::new();
         for h in hs {
-            let bits = canonical_h_bits(h);
-            if !self.point_cache.contains_key(&bits)
-                && !missing.iter().any(|&x| canonical_h_bits(x) == bits)
+            let key = canonical_h_bits(h);
+            if self.point_cache.contains_key(&key) || missing.iter().any(|&(other, _)| other == key)
             {
-                missing.push(h);
+                continue;
             }
+            let index = (!self.pending_factors.contains_key(&key)).then(|| {
+                let i = to_project.len();
+                to_project.push(h);
+                i
+            });
+            missing.push((key, index));
         }
         if missing.is_empty() {
             return Ok(());
         }
 
         let q = self.basis_metadata.q_effective;
-        let to_project: Vec<_> = missing
-            .iter()
-            .copied()
-            .filter(|&h| !self.pending_factors.contains_key(&canonical_h_bits(h)))
-            .collect();
         let projected = half_life_covariances_from_h(&self.geom, &self.mr, q, &to_project)?;
-        let covariances: BTreeMap<_, _> = to_project
-            .into_iter()
-            .map(canonical_h_bits)
-            .zip(projected.chunks_exact(q * q))
-            .collect();
+        let width = q * q;
         let make_scratch = || {
             HalfLifeScratch::new(
                 q,
@@ -1168,13 +1165,12 @@ impl<'a> PreparedHalfLife<'a> {
                 self.packed.then_some(q * (q + 1) / 2),
             )
         };
-        let eval_one = |scratch: &mut HalfLifeScratch, h: &f64| {
-            let key = canonical_h_bits(*h);
-            if let Some(factor) = self.pending_factors.get(&key) {
-                self.eval_null_factor(scratch, factor)
-            } else {
-                let factor = factor_omega_spectral(covariances[&key], q)?;
+        let eval_one = |scratch: &mut HalfLifeScratch, &(key, index): &(u64, Option<usize>)| {
+            if let Some(i) = index {
+                let factor = factor_omega_spectral(&projected[i * width..(i + 1) * width], q)?;
                 self.eval_null_factor(scratch, &factor)
+            } else {
+                self.eval_null_factor(scratch, &self.pending_factors[&key])
             }
         };
         let counts: Result<Vec<_>, _> = if !use_parallel() {
@@ -1187,8 +1183,7 @@ impl<'a> PreparedHalfLife<'a> {
                 .map_init(make_scratch, eval_one)
                 .collect()
         };
-        for (h, count) in missing.iter().zip(counts?) {
-            let key = canonical_h_bits(*h);
+        for (&(key, _), count) in missing.iter().zip(counts?) {
             self.point_cache.insert(key, count);
             self.pending_factors.remove(&key);
         }
