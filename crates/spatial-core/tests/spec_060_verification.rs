@@ -1,3 +1,5 @@
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use spatial_core::{
     calibration, contract, distance, rng, run_fitted_scpc, run_spur_halflife,
     run_spur_halflife_point, run_spur_halflife_point_in_units, run_spur_i0, run_spur_i0_resid,
@@ -144,18 +146,19 @@ fn scpc_ols(
     nthreads: Option<usize>,
 ) -> Result<spatial_core::ScpcOutput, spatial_core::CoreError> {
     let n = y.len();
-    let (coef, bread, scores) = ols_scores_and_bread(x, y, n, 2);
+    let n_scores = x.len() / n;
+    let (coef, bread, scores) = ols_scores_and_bread(x, y, n, n_scores);
     let design = (!matches!(inference, ScpcInference::Unconditional)).then_some(x);
     run_fitted_scpc(
         ScpcPreparation {
             n_sites: n,
             n_obs: n,
-            n_scores: 2,
-            coefficients: &coef[1..2],
-            bread: &bread[2..4],
+            n_scores,
+            coefficients: &coef[1..],
+            bread: &bread[n_scores..],
             scores: &scores,
             design,
-            design_cols: usize::from(design.is_some()) * 2,
+            design_cols: usize::from(design.is_some()) * n_scores,
             instruments: None,
             instrument_cols: 0,
             direction_design: None,
@@ -357,6 +360,93 @@ fn ols_scores_and_bread(
         }
     }
     (coef, bread, scores)
+}
+
+#[test]
+fn randomized_scpc_coefficient_results() {
+    let mut saw_conditional_increase = false;
+    for seed in 0..12 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let n = rng.gen_range(12..21);
+        let mut coords = Vec::with_capacity(2 * n);
+        let mut design = Vec::with_capacity(3 * n);
+        let mut response = Vec::with_capacity(n);
+        for i in 0..n {
+            coords.extend([
+                i as f64 / n as f64 + rng.gen_range(0.0..0.03),
+                rng.gen_range(0.0..0.7),
+            ]);
+            let x = rng.gen_range(-2.0..2.0);
+            let z = rng.gen_range(-2.0..2.0);
+            design.extend([1.0, x, z]);
+            response.push(1.3 * x - 0.7 * z + rng.gen_range(-3.0..3.0));
+        }
+        let geometry = if seed % 2 == 0 {
+            ScpcGeometry::Exact
+        } else {
+            ScpcGeometry::Nystrom {
+                seed: seed as u32,
+                landmarks: n - 2,
+                samples: 2,
+            }
+        };
+        let avc = rng.gen_range(0.22..0.44);
+        let run = |inference, cvs| {
+            scpc_ols(
+                &coords,
+                2,
+                Metric::Euclidean,
+                &design,
+                &response,
+                avc,
+                geometry,
+                inference,
+                None,
+                cvs,
+                Some(1 + seed as usize % 2),
+            )
+            .unwrap_or_else(|err| panic!("seed {seed}, {inference:?}, cvs={cvs}: {err:?}"))
+        };
+
+        let unconditional = run(ScpcInference::Unconditional, true);
+        let conditional = run(ScpcInference::ConditionalOls, true);
+        assert_eq!(unconditional.cvfin, conditional.cvfin, "seed {seed}");
+        assert_eq!(unconditional.q, conditional.q, "seed {seed}");
+        for (inference, full) in [
+            (ScpcInference::Unconditional, &unconditional),
+            (ScpcInference::ConditionalOls, &conditional),
+        ] {
+            let plain = run(inference, false);
+            assert!(plain.scpccvs.is_none());
+            assert_eq!(plain.scpcstats, full.scpcstats, "seed {seed}");
+            assert_eq!(plain.critical_95, full.critical_95, "seed {seed}");
+            assert_eq!(plain.reject_95, full.reject_95, "seed {seed}");
+            assert_eq!(plain.worst_mesh_index_coef, full.worst_mesh_index_coef);
+            let cutoffs = full.scpccvs.as_deref().unwrap();
+            assert_eq!(full.scpcstats.len(), 12);
+            assert_eq!(cutoffs.len(), 8);
+            for (j, row) in full.scpcstats.chunks_exact(6).enumerate() {
+                let cv = full.critical_95[j];
+                assert_eq!(&row[..3], &unconditional.scpcstats[j * 6..j * 6 + 3]);
+                assert!((unconditional.scpcstats[j * 6 + 3]..=1.0).contains(&row[3]));
+                if inference == ScpcInference::Unconditional {
+                    assert_eq!(cv, full.cvfin);
+                } else {
+                    assert!(cv >= full.cvfin);
+                    saw_conditional_increase |= cv > full.cvfin;
+                }
+                assert_eq!(row[4], row[0] - cv * row[1]);
+                assert_eq!(row[5], row[0] + cv * row[1]);
+                assert_eq!(full.reject_95[j], row[2].abs() > cv);
+                let nominal = &cutoffs[j * 4..j * 4 + 4];
+                assert_eq!(nominal[2], cv);
+                assert!(nominal.windows(2).all(|pair| pair[0] <= pair[1]));
+                let uncond_nominal = &unconditional.scpccvs.as_ref().unwrap()[j * 4..j * 4 + 4];
+                assert!(nominal.iter().zip(uncond_nominal).all(|(a, b)| a >= b));
+            }
+        }
+    }
+    assert!(saw_conditional_increase);
 }
 
 #[test]

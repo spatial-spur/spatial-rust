@@ -809,101 +809,63 @@ fn finalize_scpc_output(
         )
     })?;
 
-    let cvs_uncond: Option<[f64; 4]> = if cvs {
+    let extra_cutoffs = |family: &ProbabilityFamily, cv_95| -> Result<_, CoreError> {
+        if !cvs {
+            return Ok(None);
+        }
         let vals = map_indices(EXTRA_CV_LEVELS.len(), |idx| {
-            let mut ws = ProbabilityWorkspace::new(q);
-            ws.critical_with_hint(
-                location_family,
-                EXTRA_CV_LEVELS[idx],
-                cv_tolerance,
-                Some(cvfin),
-            )
-            .map(|sol| sol.cv)
+            ProbabilityWorkspace::new(q)
+                .critical_with_hint(family, EXTRA_CV_LEVELS[idx], cv_tolerance, Some(cv_95))
+                .map(|sol| sol.cv)
         })?;
-        Some([vals[0], vals[1], cvfin, vals[2]])
-    } else {
-        None
+        Ok(Some([vals[0], vals[1], cv_95, vals[2]]))
     };
+    let cvs_uncond = extra_cutoffs(location_family, cvfin)?;
 
-    let mut scpcstats = vec![0.0; checked_len(&[k_use, 6])?];
-    let mut critical_95 = vec![cvfin; k_use];
-    let mut reject_95 = vec![false; k_use];
-    let mut worst_mesh_index_coef: Vec<usize> = p_u.iter().map(|&(_, idx)| idx).collect();
-    let mut scpccvs = if cvs {
-        Some(vec![0.0; checked_len(&[k_use, 4])?])
-    } else {
-        None
-    };
+    let mut scpcstats = Vec::with_capacity(checked_len(&[k_use, 6])?);
+    let mut critical_95 = Vec::with_capacity(k_use);
+    let mut reject_95 = Vec::with_capacity(k_use);
+    let mut worst_mesh_index_coef = Vec::with_capacity(k_use);
+    let mut scpccvs = cvs
+        .then(|| checked_len(&[k_use, 4]).map(Vec::with_capacity))
+        .transpose()?;
 
-    if let Some(omsx_list) = omsx_list {
-        let cond_results = map_indices(k_use, |j| {
-            let family = ProbabilityFamily::new(&omsx_list[j], q + 1, q)?;
-            let mut ws = ProbabilityWorkspace::new(q);
-            let cvx_sol = ws.critical_with_hint(&family, 0.05, cv_tolerance, Some(cvfin))?;
-            let (p_c, p_idx) =
-                ws.maximum(&family, tau_vec[j].abs() / q_root, TailKind::Inclusive)?;
-            let cond_cvs = if cvs {
-                let extra = map_indices(EXTRA_CV_LEVELS.len(), |idx| {
-                    let mut inner = ProbabilityWorkspace::new(q);
-                    inner
-                        .critical_with_hint(
-                            &family,
-                            EXTRA_CV_LEVELS[idx],
-                            cv_tolerance,
-                            Some(cvx_sol.cv),
-                        )
-                        .map(|sol| sol.cv)
-                })?;
-                Some([extra[0], extra[1], cvx_sol.cv, extra[2]])
-            } else {
-                None
-            };
-            Ok((p_c, p_idx, cvx_sol.cv, cond_cvs))
-        })?;
+    let conditional = omsx_list
+        .map(|omegas| {
+            map_indices(k_use, |j| {
+                let family = ProbabilityFamily::new(&omegas[j], q + 1, q)?;
+                let mut ws = ProbabilityWorkspace::new(q);
+                let cv = ws
+                    .critical_with_hint(&family, 0.05, cv_tolerance, Some(cvfin))?
+                    .cv;
+                let p = ws.maximum(&family, tau_vec[j].abs() / q_root, TailKind::Inclusive)?;
+                Ok((p, cv, extra_cutoffs(&family, cv)?))
+            })
+        })
+        .transpose()?;
 
-        for j in 0..k_use {
-            let (p_c, p_c_idx, cvx, cond_cvs) = cond_results[j];
-            let (p_final, worst_idx) = if p_c > p_u[j].0 {
-                (p_c, p_c_idx)
-            } else {
-                p_u[j]
-            };
-            worst_mesh_index_coef[j] = worst_idx;
-            let cv = cvfin.max(cvx);
-            critical_95[j] = cv;
-            reject_95[j] = tau_vec[j].abs() > cv;
-            let row = &mut scpcstats[j * 6..(j + 1) * 6];
-            row[0] = coef[j];
-            row[1] = se_vec[j];
-            row[2] = tau_vec[j];
-            row[3] = p_final;
-            row[4] = coef[j] - cv * se_vec[j];
-            row[5] = coef[j] + cv * se_vec[j];
-
-            if let (Some(out_cvs), Some(uncond_cvs), Some(c_cvs)) =
-                (scpccvs.as_mut(), cvs_uncond.as_ref(), cond_cvs.as_ref())
-            {
-                let row = &mut out_cvs[j * 4..(j + 1) * 4];
-                for idx in 0..4 {
-                    row[idx] = uncond_cvs[idx].max(c_cvs[idx]);
+    for (j, mut p) in p_u.into_iter().enumerate() {
+        let mut cv = cvfin;
+        let mut cutoffs = cvs_uncond;
+        if let Some(results) = &conditional {
+            let (p_cond, cv_cond, cutoffs_cond) = results[j];
+            if p_cond.0 > p.0 {
+                p = p_cond;
+            }
+            cv = cv.max(cv_cond);
+            if let (Some(row), Some(extra)) = (&mut cutoffs, cutoffs_cond) {
+                for (value, candidate) in row.iter_mut().zip(extra) {
+                    *value = value.max(candidate);
                 }
             }
         }
-    } else {
-        for j in 0..k_use {
-            reject_95[j] = tau_vec[j].abs() > cvfin;
-            let row = &mut scpcstats[j * 6..(j + 1) * 6];
-            row[0] = coef[j];
-            row[1] = se_vec[j];
-            row[2] = tau_vec[j];
-            row[3] = p_u[j].0;
-            row[4] = coef[j] - cvfin * se_vec[j];
-            row[5] = coef[j] + cvfin * se_vec[j];
-        }
-        if let (Some(out_cvs), Some(uncond_cvs)) = (scpccvs.as_mut(), cvs_uncond.as_ref()) {
-            for row in out_cvs.chunks_exact_mut(4) {
-                row.copy_from_slice(uncond_cvs);
-            }
+        let (beta, se, t) = (coef[j], se_vec[j], tau_vec[j]);
+        scpcstats.extend([beta, se, t, p.0, beta - cv * se, beta + cv * se]);
+        critical_95.push(cv);
+        reject_95.push(t.abs() > cv);
+        worst_mesh_index_coef.push(p.1);
+        if let (Some(out), Some(row)) = (&mut scpccvs, cutoffs) {
+            out.extend(row);
         }
     }
 
