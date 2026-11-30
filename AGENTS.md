@@ -14,7 +14,7 @@
 - **Flag nearby refactoring opportunities**: If you notice overengineering, dead code, or duplication outside the current task's scope, briefly flag it (file, what is duplicated/overcomplicated, rough payoff) rather than silently expanding the diff.
 
 ## Correctness, Determinism & Performance
-- **Fail fast**: Return explicit `CoreError` / host validation errors on invalid or degenerate inputs rather than silent fallbacks.
+- **Fail fast**: Return a specific `CoreError` or host validation error as soon as a check indicates an invalid design, invalid data, or unresolved inference. Emit a warning when the checks indicate a borderline condition and the requested inference remains valid.
 - **Determinism & invariance**: Preserve reproducible seeded RNG streams, row-permutation and coordinate/response scale invariance, and thread-count invariance (`nthreads = 1` vs multi-threaded).
 - **Hot paths**: Do not remove performance specializations (e.g., packed half-life tiles or BLAS-backed paths) without benchmarking the `#[ignore]` V11 release tests in `crates/spatial-core/tests/spec_060_verification.rs`.
 - **Dependencies**: Keep `--locked` Cargo builds working and avoid adding new crate or Python dependencies without strong justification.
