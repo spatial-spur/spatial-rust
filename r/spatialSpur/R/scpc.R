@@ -122,6 +122,10 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
     execution$nthreads_requested, inference, method,
     seed, as.integer(landmarks_val), as.integer(samples_val), cv_tolerance,
     if (conditional) fit$residualize))
+  if ("near_fitted_rank_cutoff" %in% out$advisories) {
+    warning("The fitted SCPC design is close to the numerical rank cutoff. Check for nearly redundant regressors or instruments.",
+            call. = FALSE)
+  }
   dimnames(out$scpcstats) <- list(coef_names, c("coef", "se", "t", "p", "ci_lower", "ci_upper"))
   if (!is.null(out$scpccvs)) dimnames(out$scpccvs) <- list(coef_names, c("32%", "10%", "5%", "1%"))
   names(out$critical_95) <- coef_names

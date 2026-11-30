@@ -1,9 +1,12 @@
 //! Regression-side preparation for exact and Nyström SCPC. All matrices are row-major.
 
 use crate::scpc_op::{run_scpc_prepared, Residualize, ScpcMode, ScpcRequest};
-use crate::{checked_len, linalg, nystrom::normalize_coords, CoreError, Metric, ScpcOutput};
+use crate::{
+    checked_len, linalg, nystrom::normalize_coords, AdvisoryFlags, CoreError, Metric, ScpcOutput,
+};
 
 const RANK_TOL: f64 = 1e-10;
+const RANK_WARNING_MULTIPLIER: f64 = 10.0;
 
 /// Inputs extracted from the fitted host model. All indices are zero-based.
 #[derive(Clone, Copy)]
@@ -570,6 +573,12 @@ fn directions(
 
 /// Construct model influence values, conditional directions and projection factors.
 pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInputs, CoreError> {
+    prepare_scpc_inputs_with_rank_warning(req).map(|(inputs, _)| inputs)
+}
+
+fn prepare_scpc_inputs_with_rank_warning(
+    req: ScpcPreparation<'_>,
+) -> Result<(PreparedScpcInputs, bool), CoreError> {
     crate::threads::check_native_process()?;
     req.validate()?;
     let k = req.coefficients.len();
@@ -606,7 +615,7 @@ pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInput
         proj_rank: 0,
     };
     let Some(raw) = req.design else {
-        return Ok(out);
+        return Ok((out, false));
     };
     let rows = req.n_obs;
     let p = req.design_cols;
@@ -630,6 +639,7 @@ pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInput
     };
 
     let scales = equilibrate(&mut x, p);
+    let near_rank_cutoff;
     if let Some(raw_z) = req.instruments {
         let deficient = "IV residualizer is rank deficient: projected design is not full rank";
         if rows < p || scales.contains(&0.0) {
@@ -643,9 +653,11 @@ pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInput
         // C = Qz' X. Its SVD avoids squaring the condition number in X' Pz X.
         let c = product(&qz, &x, rank, rows, p, true)?;
         let mut csvd = thin_svd(&c, rank, p, true)?;
-        if csvd.s[p - 1] <= RANK_TOL * csvd.s[0].max(1.0) {
+        let cutoff = RANK_TOL * csvd.s[0].max(1.0);
+        if csvd.s[p - 1] <= cutoff {
             return Err(CoreError::invalid_input(deficient));
         }
+        near_rank_cutoff = csvd.s[p - 1] <= RANK_WARNING_MULTIPLIER * cutoff;
         for row in csvd.u.chunks_exact_mut(p) {
             for (u, s) in row.iter_mut().zip(&csvd.s) {
                 *u /= s;
@@ -669,9 +681,11 @@ pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInput
             return Err(deficient);
         }
         let svd = thin_svd(&x, rows, p, false)?;
-        if svd.s[p - 1] <= RANK_TOL * svd.s[0] {
+        let cutoff = RANK_TOL * svd.s[0];
+        if svd.s[p - 1] <= cutoff {
             return Err(deficient);
         }
+        near_rank_cutoff = svd.s[p - 1] <= RANK_WARNING_MULTIPLIER * cutoff;
         out.proj_u = Some(svd.u);
         out.proj_v = None;
     }
@@ -686,7 +700,7 @@ pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInput
     out.xjs = Some(directions(&xj, k, req.n_sites, req.cluster_ids)?);
     out.xj = Some(xj);
     out.proj_rank = p;
-    Ok(out)
+    Ok((out, near_rank_cutoff))
 }
 
 /// Statistical procedure requested by the host adapter.
@@ -784,7 +798,14 @@ pub fn run_fitted_scpc(
         && prep.cluster_ids.is_none())
     .then(|| prep.design.map(|x| (x, prep.design_cols, prep.bread)))
     .flatten();
-    let inputs = prepare_scpc_inputs(prep)?;
+    let (inputs, near_rank_cutoff) = prepare_scpc_inputs_with_rank_warning(prep)?;
+    let add_rank_advisory = |mut out: ScpcOutput| {
+        if near_rank_cutoff {
+            out.advisory_flags
+                .insert(AdvisoryFlags::NEAR_FITTED_RANK_CUTOFF);
+        }
+        out
+    };
     let request = ScpcRequest {
         coords,
         n,
@@ -813,7 +834,7 @@ pub fn run_fitted_scpc(
         samples,
     } = options.geometry
     else {
-        return run_scpc_prepared(request, residualize);
+        return run_scpc_prepared(request, residualize).map(add_rank_advisory);
     };
     let (coords, perm) = normalize_coords(coords, n, d, metric)?;
     let wj: Vec<_> = perm
@@ -847,7 +868,7 @@ pub fn run_fitted_scpc(
         .into_iter()
         .flat_map(|i| out.wfin[i * width..(i + 1) * width].iter().copied())
         .collect();
-    Ok(out)
+    Ok(add_rank_advisory(out))
 }
 
 #[cfg(test)]
@@ -855,11 +876,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selected_ols_columns_share_one_scale_invariant_rank_cutoff() {
+    fn conditional_design_rank_warning_is_scale_invariant() {
         let x = [-1., 1., -1., 1.];
         let z = [-1., -1., 1., 1.];
+        let instruments: Vec<_> = x.iter().zip(z).flat_map(|(&x, z)| [x, z]).collect();
         for scale in [1e-200, 1.0, 1e200] {
-            for (gap, identified) in [(1e-9, true), (1e-11, false), (1e-13, false)] {
+            for (gap, warning) in [
+                (1e-7, Some(false)),
+                (1e-9, Some(true)),
+                (1e-11, None),
+                (1e-13, None),
+            ] {
                 let design: Vec<f64> = x
                     .iter()
                     .zip(z)
@@ -881,9 +908,23 @@ mod tests {
                     fixed_effects: None,
                 };
                 assert_eq!(
-                    prepare_scpc_inputs(req).is_ok(),
-                    identified,
+                    prepare_scpc_inputs_with_rank_warning(req)
+                        .ok()
+                        .map(|(_, warning)| warning),
+                    warning,
                     "scale={scale}, gap={gap}"
+                );
+                let iv = ScpcPreparation {
+                    instruments: Some(&instruments),
+                    instrument_cols: 2,
+                    ..req
+                };
+                assert_eq!(
+                    prepare_scpc_inputs_with_rank_warning(iv)
+                        .ok()
+                        .map(|(_, warning)| warning),
+                    warning,
+                    "IV scale={scale}, gap={gap}"
                 );
             }
         }

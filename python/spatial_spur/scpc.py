@@ -1,5 +1,6 @@
 """Inference on a fitted OLS or ordinary 2SLS regression."""
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from operator import index
@@ -354,6 +355,12 @@ def scpc(
         samples=landmark_samples,
         cv_tolerance=cv_tolerance,
     )
+    if "near_fitted_rank_cutoff" in out["advisories"]:
+        warnings.warn(
+            "The fitted SCPC design is close to the numerical rank cutoff. "
+            "Check for nearly redundant regressors or instruments.",
+            stacklevel=2,
+        )
     out["w"] = out.pop("wfin")
     out["advisories"] = tuple(out["advisories"])
     out["reject_95"] = tuple(out["reject_95"])

@@ -309,6 +309,9 @@ program scpc, eclass sortpreserve
     if `meta'[1,5] == 1 {
         di as text "Note: Leading spatial eigenvalues exhibited a numerical tie."
     }
+    if mod(floor(`meta'[1,13] / 1024), 2) {
+        noi di as error "The fitted SCPC design is close to the numerical rank cutoff. Check for nearly redundant regressors or instruments."
+    }
     if "`inference'" == "conditional_2sls" {
         di as text "Note: Conditional 2SLS SCPC inference assumes strong first-stage identification; under weak instruments use Anderson-Rubin inference on reduced-form projections."
     }

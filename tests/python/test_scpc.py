@@ -46,6 +46,19 @@ def test_fitted_order_rank_and_nullable_columns():
 
 
 @pytest.mark.parametrize("method", ["exact", "nystrom"])
+def test_conditional_scpc_warns_near_fitted_rank_cutoff(method):
+    d = fixture()
+    d["near_alias"] = d.x + 1e-9 * d.w
+    model = smf.ols("y ~ x + near_alias", d).fit()
+    with pytest.warns(UserWarning, match="close to the numerical rank cutoff"):
+        result = scpc(
+            model, d, coords_euclidean=["a", "b"], method=method, landmarks=22, nthreads=1
+        )
+    assert "near_fitted_rank_cutoff" in result.advisories
+    assert np.isfinite(result.scpcstats).all()
+
+
+@pytest.mark.parametrize("method", ["exact", "nystrom"])
 def test_clustered_public_weights_reconstruct_standard_errors(method):
     d = fixture(72)
     d["site"] = np.arange(len(d)) // 2

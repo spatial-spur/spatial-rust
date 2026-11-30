@@ -113,6 +113,12 @@ selection MUST expand a partial eigensolve far enough to determine the retained
 block boundary or return an error. Do not break a numerical tie arbitrarily to
 obtain a requested dimension.
 
+For conditional SCPC, an accepted fitted design whose smallest singular value
+is at most ten times its rank cutoff emits the `near_fitted_rank_cutoff` advisory.
+This applies to the equilibrated OLS design or the instrument-projected 2SLS
+design. The advisory concerns numerical estimability. Instrument strength
+requires a separate assessment.
+
 The Frobenius shape comparison is invariant under a common orthogonal change
 of contrast coordinates. An entrywise comparison is not a substitute. Shape
 closeness is a profile decision, not a bound on tail-probability differences

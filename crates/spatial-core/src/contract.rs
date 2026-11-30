@@ -189,6 +189,7 @@ impl AdvisoryFlags {
     pub const ENDPOINT_RESOLUTION_LIMIT: u32 = 1 << 7;
     pub const EXACT_LIMIT_ONLY: u32 = 1 << 8;
     pub const NYSTROM_APPROXIMATION: u32 = 1 << 9;
+    pub const NEAR_FITTED_RANK_CUTOFF: u32 = 1 << 10;
 
     pub const fn empty() -> Self {
         Self(0)
@@ -225,6 +226,7 @@ impl AdvisoryFlags {
             (Self::ENDPOINT_RESOLUTION_LIMIT, "endpoint_resolution_limit"),
             (Self::EXACT_LIMIT_ONLY, "exact_limit_only"),
             (Self::NYSTROM_APPROXIMATION, "nystrom_approximation"),
+            (Self::NEAR_FITTED_RANK_CUTOFF, "near_fitted_rank_cutoff"),
         ];
         table
             .iter()
