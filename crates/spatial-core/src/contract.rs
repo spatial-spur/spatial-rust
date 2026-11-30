@@ -131,22 +131,39 @@ pub struct DecayMeshSummary {
     pub include_exact_limit: bool,
 }
 
+macro_rules! labeled_advisories {
+    ($($flag:ident = $bit:literal => $label:literal),+ $(,)?) => {
+        $(pub const $flag: u32 = 1 << $bit;)+
+
+        /// Return canonical lowercase flag labels in stable order for host bridges.
+        pub fn labels(self) -> Vec<&'static str> {
+            let table: &[(u32, &str)] = &[$((Self::$flag, $label)),+];
+            table
+                .iter()
+                .filter_map(|&(bit, label)| self.contains(bit).then_some(label))
+                .collect()
+        }
+    };
+}
+
 /// Consolidated bitwise advisory flags emitted per operation by `spatial-core`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdvisoryFlags(pub u32);
 
 impl AdvisoryFlags {
-    pub const FINITE_MESH_CALIBRATION: u32 = 1 << 0;
-    pub const HEURISTIC_CONFIDENCE_SET: u32 = 1 << 1;
-    pub const LARGE_Q: u32 = 1 << 2;
-    pub const ALL_POSITIVE_DIRECTIONS: u32 = 1 << 3;
-    pub const LOW_TUNING_POWER: u32 = 1 << 4;
-    pub const REFERENCE_POWER_UNATTAINED: u32 = 1 << 5;
-    pub const UNINFORMATIVE_WITHIN_PROFILE: u32 = 1 << 6;
-    pub const ENDPOINT_RESOLUTION_LIMIT: u32 = 1 << 7;
-    pub const EXACT_LIMIT_ONLY: u32 = 1 << 8;
-    pub const NYSTROM_APPROXIMATION: u32 = 1 << 9;
-    pub const NEAR_FITTED_RANK_CUTOFF: u32 = 1 << 10;
+    labeled_advisories! {
+        FINITE_MESH_CALIBRATION = 0 => "finite_mesh_calibration",
+        HEURISTIC_CONFIDENCE_SET = 1 => "heuristic_confidence_set",
+        LARGE_Q = 2 => "large_q",
+        ALL_POSITIVE_DIRECTIONS = 3 => "all_positive_directions",
+        LOW_TUNING_POWER = 4 => "low_tuning_power",
+        REFERENCE_POWER_UNATTAINED = 5 => "reference_power_unattained",
+        UNINFORMATIVE_WITHIN_PROFILE = 6 => "uninformative_within_profile",
+        ENDPOINT_RESOLUTION_LIMIT = 7 => "endpoint_resolution_limit",
+        EXACT_LIMIT_ONLY = 8 => "exact_limit_only",
+        NYSTROM_APPROXIMATION = 9 => "nystrom_approximation",
+        NEAR_FITTED_RANK_CUTOFF = 10 => "near_fitted_rank_cutoff",
+    }
 
     pub(crate) fn for_basis(meta: &BasisMetadata) -> Self {
         let mut flags = Self::empty();
@@ -173,33 +190,6 @@ impl AdvisoryFlags {
 
     pub fn insert(&mut self, flag: u32) {
         self.0 |= flag;
-    }
-
-    /// Return canonical lowercase flag labels in stable order for host bridges.
-    pub fn labels(self) -> Vec<&'static str> {
-        let table: &[(u32, &str)] = &[
-            (Self::FINITE_MESH_CALIBRATION, "finite_mesh_calibration"),
-            (Self::HEURISTIC_CONFIDENCE_SET, "heuristic_confidence_set"),
-            (Self::LARGE_Q, "large_q"),
-            (Self::ALL_POSITIVE_DIRECTIONS, "all_positive_directions"),
-            (Self::LOW_TUNING_POWER, "low_tuning_power"),
-            (
-                Self::REFERENCE_POWER_UNATTAINED,
-                "reference_power_unattained",
-            ),
-            (
-                Self::UNINFORMATIVE_WITHIN_PROFILE,
-                "uninformative_within_profile",
-            ),
-            (Self::ENDPOINT_RESOLUTION_LIMIT, "endpoint_resolution_limit"),
-            (Self::EXACT_LIMIT_ONLY, "exact_limit_only"),
-            (Self::NYSTROM_APPROXIMATION, "nystrom_approximation"),
-            (Self::NEAR_FITTED_RANK_CUTOFF, "near_fitted_rank_cutoff"),
-        ];
-        table
-            .iter()
-            .filter_map(|&(bit, label)| self.contains(bit).then_some(label))
-            .collect()
     }
 }
 
