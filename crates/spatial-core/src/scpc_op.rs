@@ -126,18 +126,11 @@ pub(crate) fn expected_length_objective(q: usize, cv: f64) -> f64 {
 fn project_mesh_omegas(
     geom: &UnitDiameterGeometry<'_>,
     weights: &[&[f64]],
-    widths: &[usize],
+    width: usize,
     rates_norm: &[f64],
 ) -> Result<Vec<Vec<f64>>, CoreError> {
-    let n = geom.n();
-    let mut grid = covariance::project(n, weights, widths, rates_norm, |i, j, ni, nj, tile| {
-        geom.fill_tile_norm(i, j, ni, nj, tile);
-    })?;
-    let locations = geom.locations();
-    for ((values, basis), &width) in grid.iter_mut().zip(weights).zip(widths) {
-        values.extend(covariance::independence_limit(locations, basis, width)?);
-    }
-    Ok(grid)
+    let fill = |i, j, ni, nj, tile: &mut [f64]| geom.fill_tile_norm(i, j, ni, nj, tile);
+    covariance::project_mesh(weights, width, rates_norm, geom.locations(), fill)
 }
 
 struct SelectedPrefix {
@@ -900,8 +893,7 @@ fn finish_scpc_pipeline(
         let omsx_list = wx_list
             .map(|wx| {
                 let wx_refs: Vec<&[f64]> = wx.iter().map(Vec::as_slice).collect();
-                let widths = vec![width; k_use];
-                project_mesh_omegas(&phase1.geom, &wx_refs, &widths, &phase1.mesh.rates_norm)
+                project_mesh_omegas(&phase1.geom, &wx_refs, width, &phase1.mesh.rates_norm)
             })
             .transpose()?;
 
@@ -1009,7 +1001,7 @@ pub(crate) fn run_scpc_prepared(
                     });
                 }
                 let full_width = qmax + 1;
-                let oms = project_mesh_omegas(&geom, &[&weights], &[full_width], &mesh.rates_norm)?
+                let oms = project_mesh_omegas(&geom, &[&weights], full_width, &mesh.rates_norm)?
                     .remove(0);
                 let Some(selected) =
                     select_final_q(&oms, full_width, &candidates, common.cv_tolerance)?

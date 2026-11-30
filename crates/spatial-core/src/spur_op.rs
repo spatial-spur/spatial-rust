@@ -71,7 +71,7 @@ impl<'a> UnitDiameterGeometry<'a> {
             return Ok(Vec::new());
         }
         let grid =
-            covariance::project_kernels(self.n(), &[mr], &[q], kernels, |i, j, ni, nj, tile| {
+            covariance::project_kernels(self.n(), &[mr], q, kernels, |i, j, ni, nj, tile| {
                 self.fill_tile_norm(i, j, ni, nj, tile);
             })?
             .remove(0);

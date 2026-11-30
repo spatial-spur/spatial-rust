@@ -128,7 +128,7 @@ fn v09_partial_landmarks_with_near_tied_local_spectra() {
     let omegas = project_mesh_omegas(
         &geom,
         &[&actual.weights, &block_mean],
-        &[width; 2],
+        width,
         &mesh.rates_norm,
     )
     .unwrap();
@@ -206,20 +206,17 @@ fn test_covariance_grids(
     dist: &[f64],
     n: usize,
     weights: &[&[f64]],
-    widths: &[usize],
+    width: usize,
     scales: &[f64],
     locations: &Locations,
 ) -> Result<Vec<Vec<f64>>, CoreError> {
-    let mut grid = covariance::project(n, weights, widths, scales, |i, j, ni, nj, tile| {
+    let fill = |i, j, ni, nj, tile: &mut [f64]| {
         for (row, values) in tile.chunks_exact_mut(nj).take(ni).enumerate() {
             let start = (i + row) * n + j;
             values.copy_from_slice(&dist[start..start + nj]);
         }
-    })?;
-    for ((values, basis), &width) in grid.iter_mut().zip(weights).zip(widths) {
-        values.extend(covariance::independence_limit(locations, basis, width)?);
-    }
-    Ok(grid)
+    };
+    covariance::project_mesh(weights, width, scales, locations, fill)
 }
 
 fn solve_linear(a: &mut [f64], b: &mut [f64], p: usize) {
@@ -2000,7 +1997,7 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
         &dist,
         n,
         &[&conditional],
-        &[out_iv.q + 1],
+        out_iv.q + 1,
         &[out_iv.c0],
         &locations,
     )
@@ -2326,10 +2323,9 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         cal_steps.len()
     );
     let mut ws = ProbabilityWorkspace::new(out6.q);
-    let omega_grid =
-        test_covariance_grids(&dm, 6, &[&out6.wfin], &[out6.q + 1], &dense_steps, &locs)
-            .unwrap()
-            .remove(0);
+    let omega_grid = test_covariance_grids(&dm, 6, &[&out6.wfin], out6.q + 1, &dense_steps, &locs)
+        .unwrap()
+        .remove(0);
     let family = ProbabilityFamily::new(&omega_grid, out6.q + 1, out6.q).unwrap();
     let (max_p, _) = ws
         .maximum(
