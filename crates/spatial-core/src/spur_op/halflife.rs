@@ -1312,7 +1312,7 @@ impl<'a> PreparedHalfLife<'a> {
         let (t_init, h_init) = half_life_search_grid_060(self.geom.d_min_norm)?;
         self.ensure_cached(&h_init)?;
 
-        let mut trace_map: BTreeMap<u64, HalfLifeTraceEntry> = BTreeMap::new();
+        let mut trace = Vec::with_capacity(t_init.len());
         let to_entry =
             |t: f64, h_norm: f64, count: usize, stage: HalfLifeTraceStage| HalfLifeTraceEntry {
                 t,
@@ -1325,7 +1325,6 @@ impl<'a> PreparedHalfLife<'a> {
                 stage,
             };
 
-        let mut init_accepted = Vec::with_capacity(t_init.len());
         for (i, (&t, &h)) in t_init.iter().zip(&h_init).enumerate() {
             let stage = if i == 0 {
                 HalfLifeTraceStage::EndpointZero
@@ -1335,18 +1334,18 @@ impl<'a> PreparedHalfLife<'a> {
                 HalfLifeTraceStage::InitialGrid
             };
             let cnt = self.point_cache[&canonical_h_bits(h)];
-            let entry = to_entry(t, h, cnt, stage);
-            init_accepted.push(entry.accepted);
-            trace_map.insert(t.to_bits(), entry);
+            trace.push(to_entry(t, h, cnt, stage));
         }
 
         // Locate every adjacent acceptance sign change and run 20-step bisection in t.
-        let mut transitions: Vec<(f64, f64, f64, f64, bool)> = t_init
+        let mut transitions: Vec<_> = trace
             .windows(2)
-            .zip(init_accepted.windows(2))
-            .filter(|(_, a)| a[0] != a[1])
-            .map(|(pts, a)| (pts[0], pts[1], pts[0], pts[1], a[0]))
+            .filter_map(|pair| {
+                let (lo, hi) = (&pair[0], &pair[1]);
+                (lo.accepted != hi.accepted).then_some((lo.t, hi.t, lo.t, hi.t, lo.accepted))
+            })
             .collect();
+        trace.reserve_exact(transitions.len() * HALFLIFE_BISECTION_STEPS);
 
         for _step in 0..HALFLIFE_BISECTION_STEPS {
             let mut step_hs = Vec::with_capacity(transitions.len());
@@ -1364,14 +1363,13 @@ impl<'a> PreparedHalfLife<'a> {
                 let mid = 0.5 * (*lo + *hi);
                 let h_mid = t_to_h(mid);
                 let cnt = self.point_cache[&canonical_h_bits(h_mid)];
-                trace_map
-                    .entry(mid.to_bits())
-                    .or_insert_with(|| to_entry(mid, h_mid, cnt, HalfLifeTraceStage::Bisection));
-                if accept_halflife_level(cnt, b, level) == left_acc {
+                let entry = to_entry(mid, h_mid, cnt, HalfLifeTraceStage::Bisection);
+                if entry.accepted == left_acc {
                     *lo = mid;
                 } else {
                     *hi = mid;
                 }
+                trace.push(entry);
             }
         }
 
@@ -1394,8 +1392,8 @@ impl<'a> PreparedHalfLife<'a> {
             })
             .collect();
 
-        let exact_zero_entry = &trace_map[&0.0_f64.to_bits()];
-        let exact_inf_entry = &trace_map[&1.0_f64.to_bits()];
+        let exact_zero_entry = &trace[0];
+        let exact_inf_entry = &trace[t_init.len() - 1];
 
         // Construct outward-rounded components separately preserving endpoint membership.
         let mut component_details = Vec::new();
@@ -1461,7 +1459,8 @@ impl<'a> PreparedHalfLife<'a> {
             upper_closed,
         );
 
-        let trace: Vec<HalfLifeTraceEntry> = trace_map.into_values().collect();
+        // Midpoints stay strictly inside disjoint, shrinking intervals.
+        trace.sort_unstable_by(|a, b| a.t.total_cmp(&b.t));
         Ok(SpurHalfLifeOutput {
             max_dist: diameter,
             tied: self.tied,
