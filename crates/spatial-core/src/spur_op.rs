@@ -293,21 +293,26 @@ pub struct SpurPipelineOutput {
     pub whitening_rank: usize,
 }
 
-fn double_demean(mat: &mut [f64], n: usize) {
-    let mut col_means = vec![0.0_f64; n];
-    for row in mat.chunks_exact(n) {
-        for j in 0..n {
-            col_means[j] += row[j];
+fn column_means(values: &[f64], n: usize, width: usize) -> Vec<f64> {
+    let mut means = vec![0.0; width];
+    for row in values.chunks_exact(width) {
+        for (mean, value) in means.iter_mut().zip(row) {
+            *mean += value;
         }
     }
-    for m in &mut col_means {
-        *m /= n as f64;
+    for mean in &mut means {
+        *mean /= n as f64;
     }
+    means
+}
+
+fn double_demean(mat: &mut [f64], n: usize) {
+    let col_means = column_means(mat, n, n);
     for row in mat.chunks_exact_mut(n) {
         let mut row_sum = 0.0_f64;
-        for j in 0..n {
-            row[j] -= col_means[j];
-            row_sum += row[j];
+        for (value, mean) in row.iter_mut().zip(&col_means) {
+            *value -= mean;
+            row_sum += *value;
         }
         let row_mean = row_sum / n as f64;
         for v in row.iter_mut() {
@@ -328,18 +333,10 @@ fn symmetrize(mat: &mut [f64], n: usize) {
 }
 
 fn center_columns(out: &mut [f64], n: usize, q: usize) {
-    let mut col_means = vec![0.0_f64; q];
-    for row in out.chunks_exact(q) {
-        for j in 0..q {
-            col_means[j] += row[j];
-        }
-    }
-    for m in &mut col_means {
-        *m /= n as f64;
-    }
+    let col_means = column_means(out, n, q);
     for row in out.chunks_exact_mut(q) {
-        for j in 0..q {
-            row[j] -= col_means[j];
+        for (value, mean) in row.iter_mut().zip(&col_means) {
+            *value -= mean;
         }
     }
 }
