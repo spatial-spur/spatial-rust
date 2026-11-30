@@ -654,7 +654,6 @@ fn bounded_strength_search(
     evaluated.push((1.0, p_1));
     let p_05 = build_shape_and_power(0.5)?;
     evaluated.push((0.5, p_05));
-    let mut interior_count = 1usize;
 
     let select_best = |cands: &[(f64, f64)]| -> (f64, f64) {
         *cands
@@ -668,57 +667,36 @@ fn bounded_strength_search(
             .expect("at least one positive candidate")
     };
 
-    // 2. Check if any retained candidate already meets |power - 0.5| <= 0.01.
-    let near: Vec<(f64, f64)> = evaluated
-        .iter()
-        .copied()
-        .filter(|&(_, p)| (p - 0.5).abs() <= TUNING_POWER_TOL)
-        .collect();
-    if !near.is_empty() {
-        let (w, pow) = select_best(&near);
+    let (w, pow) = select_best(&evaluated);
+    if (pow - 0.5).abs() <= TUNING_POWER_TOL {
         return Ok((w, pow, TuningStatus::TargetAttained, evaluated));
     }
 
-    // 3. Find adjacent sign bracket in { (0, 0.0), (0.5, p_05), (1.0, p_1) }.
-    let bracket = if p_05 > 0.5 {
-        Some((0.0_f64, 0.0_f64, 0.5_f64, p_05))
+    // Find adjacent opposite signs against target power in [0, 0.5, 1].
+    let (mut w_lo, mut w_hi) = if p_05 > 0.5 {
+        (0.0, 0.5)
     } else if p_05 < 0.5 && p_1 > 0.5 {
-        Some((0.5_f64, p_05, 1.0_f64, p_1))
+        (0.5, 1.0)
     } else {
-        None
-    };
-
-    let Some((mut w_lo, mut _p_lo, mut w_hi, mut _p_hi)) = bracket else {
-        let (w, pow) = select_best(&evaluated);
         return Ok((w, pow, TuningStatus::NoEvaluatedBracket, evaluated));
     };
 
-    // 4. Arithmetic midpoint bisection within remaining interior budget.
-    while interior_count < TUNING_MAX_INTERIOR_CANDIDATES {
+    for _ in 1..TUNING_MAX_INTERIOR_CANDIDATES {
         let w_mid = 0.5 * (w_lo + w_hi);
         if w_mid <= w_lo || w_mid >= w_hi {
             break;
         }
         let p_mid = build_shape_and_power(w_mid)?;
         evaluated.push((w_mid, p_mid));
-        interior_count += 1;
 
+        // Earlier candidates missed the tolerance, so this is the only match.
         if (p_mid - 0.5).abs() <= TUNING_POWER_TOL {
-            let (w, pow) = select_best(
-                &evaluated
-                    .iter()
-                    .copied()
-                    .filter(|&(_, p)| (p - 0.5).abs() <= TUNING_POWER_TOL)
-                    .collect::<Vec<_>>(),
-            );
-            return Ok((w, pow, TuningStatus::TargetAttained, evaluated));
+            return Ok((w_mid, p_mid, TuningStatus::TargetAttained, evaluated));
         }
         if p_mid < 0.5 {
             w_lo = w_mid;
-            _p_lo = p_mid;
         } else {
             w_hi = w_mid;
-            _p_hi = p_mid;
         }
     }
 
