@@ -816,9 +816,10 @@ pub fn run_fitted_scpc(
         fe_id,
         xj: inputs.xj.as_deref(),
         xjs: inputs.xjs.as_deref(),
-        proj_u: inputs.proj_u.as_deref(),
-        proj_v: inputs.proj_v.as_deref().or(inputs.proj_u.as_deref()),
-        proj_rank: inputs.proj_rank,
+        projection: inputs
+            .proj_u
+            .as_deref()
+            .map(|u| (u, inputs.proj_v.as_deref().unwrap_or(u), inputs.proj_rank)),
         raw_ols,
         cv_tolerance: options.cv_tolerance,
         nthreads: options.nthreads,

@@ -22,6 +22,9 @@ const EXTRA_CV_LEVELS: [f64; 3] = [0.32, 0.10, 0.01];
 const SCALE_REL_TOL: f64 = 1e-12;
 const INITIAL_PREFIX_LIMIT: usize = 20;
 
+/// Left and right factors of the transposed projection, followed by their width.
+pub(crate) type ProjectionFactors<'a> = (&'a [f64], &'a [f64], usize);
+
 /// Complete internal input bundle for exact or Nyström SCPC inference.
 ///
 /// All two-dimensional arrays are contiguous and row-major.
@@ -39,9 +42,7 @@ pub(crate) struct ScpcRequest<'a> {
     pub(crate) fe_id: Option<&'a [usize]>,
     pub(crate) xj: Option<&'a [f64]>,
     pub(crate) xjs: Option<&'a [f64]>,
-    pub(crate) proj_u: Option<&'a [f64]>,
-    pub(crate) proj_v: Option<&'a [f64]>,
-    pub(crate) proj_rank: usize,
+    pub(crate) projection: Option<ProjectionFactors<'a>>,
     pub(crate) raw_ols: Option<(&'a [f64], usize, &'a [f64])>,
     pub(crate) cv_tolerance: f64,
     pub(crate) nthreads: Option<usize>,
@@ -222,9 +223,7 @@ fn build_conditional_basis(
     xjs: &[f64],
     k_use: usize,
     col_j: usize,
-    proj_u: Option<&[f64]>,
-    proj_v: Option<&[f64]>,
-    proj_rank: usize,
+    projection: Option<ProjectionFactors<'_>>,
 ) -> Result<Vec<f64>, CoreError> {
     let common = ScpcRequest {
         coords: &[],
@@ -240,9 +239,7 @@ fn build_conditional_basis(
         fe_id,
         xj: Some(xj),
         xjs: Some(xjs),
-        proj_u,
-        proj_v,
-        proj_rank,
+        projection,
         raw_ols: None,
         cv_tolerance: 0.001,
         nthreads: None,
@@ -265,9 +262,6 @@ fn conditional_basis(
     let k_use = common.coef.len();
     let cluster_id = common.cluster_id;
     let fe_id = common.fe_id;
-    let proj_u = common.proj_u;
-    let proj_v = common.proj_v;
-    let proj_rank = common.proj_rank;
     let width = q + 1;
     let mut wx = vec![0.0; checked_len(&[n, width])?];
     let m_obs = xj.len() / k_use;
@@ -304,9 +298,7 @@ fn conditional_basis(
         } else if let Some(ids) = fe_id {
             crate::preparation::within(&mut weighted, q, ids, false)?;
         }
-        if proj_rank > 0 {
-            let u = proj_u.expect("validated projection U");
-            let v = proj_v.expect("validated projection V");
+        if let Some((u, v, proj_rank)) = common.projection {
             let mut vtw = crate::zeroed(&[proj_rank, q], "fixed-effect score projection")?;
             let mut adjustment = crate::zeroed(&[m_obs, q], "fixed-effect score adjustment")?;
             linalg::multiply(v, &weighted, &mut vtw, proj_rank, m_obs, q, true);
@@ -331,13 +323,7 @@ fn conditional_basis(
         }
         pre_frob = denominator_norm(&wx, width);
 
-        if proj_rank > 0 {
-            let u = proj_u.ok_or(CoreError::invalid_input(
-                "missing conditional projection U factor",
-            ))?;
-            let v = proj_v.ok_or(CoreError::invalid_input(
-                "missing conditional projection V factor",
-            ))?;
+        if let Some((u, v, proj_rank)) = common.projection {
             let mut u_cl = vec![0.0_f64; checked_len(&[n, proj_rank])?];
             let mut v_cl = vec![0.0_f64; checked_len(&[n, proj_rank])?];
             for i in 0..m_obs {
@@ -541,6 +527,7 @@ fn validate_prepared_request(req: &ScpcRequest<'_>) -> Result<(), CoreError> {
             "cv_tolerance must be finite and strictly positive",
         ));
     }
+    let m_obs = req.cluster_id.map_or(req.n, <[usize]>::len);
     // Stored within-transformed designs bypass the fixed-effect check in fitted preparation.
     if let Some(fe) = req.fe_id {
         if req.uncond {
@@ -548,7 +535,6 @@ fn validate_prepared_request(req: &ScpcRequest<'_>) -> Result<(), CoreError> {
                 "unconditional SCPC does not accept absorbed fe_id",
             ));
         }
-        let m_obs = req.cluster_id.map_or(req.n, <[usize]>::len);
         if fe.len() != m_obs {
             return Err(CoreError::invalid_input(
                 "fe_id length must match the number of model observations",
@@ -572,15 +558,8 @@ fn validate_prepared_request(req: &ScpcRequest<'_>) -> Result<(), CoreError> {
             ));
         }
     }
-    if !req.uncond && req.proj_rank > 0 {
-        let m_obs = req.cluster_id.map_or(req.n, <[usize]>::len);
-        let expected = checked_len(&[m_obs, req.proj_rank])?;
-        let u = req.proj_u.ok_or(CoreError::invalid_input(
-            "conditional SCPC requires projection U factor",
-        ))?;
-        let v = req.proj_v.ok_or(CoreError::invalid_input(
-            "conditional SCPC requires projection V factor",
-        ))?;
+    if let Some((u, v, rank)) = req.projection.filter(|_| !req.uncond) {
+        let expected = checked_len(&[m_obs, rank])?;
         if u.len() != expected || v.len() != expected {
             return Err(CoreError::invalid_input(
                 "conditional projection factor dimensions do not match",
