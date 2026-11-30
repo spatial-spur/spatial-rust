@@ -692,23 +692,18 @@ fn solve_lambda_pos_ln(
 /// Solve the negative root `eta in (a, b)` of
 /// `-s / eta + sum_{j} w_j / (mu_j - eta) = alpha^2` with shifted coordinates
 /// around `mid = 0.5 * (a + b)` so poles at `a` and `b` never cancel.
-fn solve_eta_interval(
-    active: &[(f64, f64)],
-    s: f64,
-    two_ln_alpha: f64,
-    a: f64,
-    k: usize,
-) -> Result<f64, CoreError> {
+fn solve_eta_interval(active: &[(f64, f64)], s: f64, two_ln_alpha: f64, k: usize) -> f64 {
+    let a = k.checked_sub(1).map_or(0.0, |prev| active[prev].0);
     let b = active[k].0;
     let log_rhs = two_ln_alpha + b.ln();
     if log_rhs > 100.0 {
-        return Ok(b);
+        return b;
     }
     let rhs = if log_rhs < -745.0 { 0.0 } else { log_rhs.exp() };
     let a_hat = a / b;
     let half = 0.5 * (1.0 - a_hat);
     if half <= 0.0 {
-        return Ok(b);
+        return b;
     }
     let mid_hat = 0.5 * (a_hat + 1.0);
 
@@ -720,39 +715,38 @@ fn solve_eta_interval(
         val - rhs
     };
 
-    if eval_direct(mid_hat) >= 0.0 {
-        // Root lies in (a_hat, mid_hat]; parameterize by t = eta_hat - a_hat in (0, half].
-        let pole_w = if a == 0.0 { s } else { active[k - 1].1 };
-        let eval_near_a = |t: f64| -> (f64, f64, f64) {
-            let mut non_pole = if a > 0.0 && s > 0.0 {
-                -s / (a_hat + t)
-            } else {
-                0.0
-            };
-            let mut deriv = if a > 0.0 && s > 0.0 {
-                let d = a_hat + t;
-                s / (d * d)
-            } else {
-                0.0
-            };
-            for (j, &(mu, w)) in active.iter().enumerate() {
+    // At either endpoint, use the distance to the nearest pole as the argument.
+    let shifted_sum = |t: f64, near_lower: bool| {
+        let u = if near_lower { a_hat + t } else { 1.0 - t };
+        let (mut total, mut slope) = if s > 0.0 && (!near_lower || a > 0.0) {
+            (-s / u, s / (u * u))
+        } else {
+            (0.0, 0.0)
+        };
+        for (j, &(mu, w)) in active.iter().enumerate() {
+            let denom = if near_lower {
                 if a > 0.0 && j + 1 == k {
                     continue;
                 }
-                let denom = if j < k {
-                    -((a - mu) / b + t)
-                } else {
-                    (mu - a) / b - t
-                };
-                non_pole += w / denom;
-                deriv += w / (denom * denom);
-            }
-            let pole = -pole_w / t;
-            deriv += pole_w / (t * t);
-            (pole + non_pole - rhs, non_pole - rhs, deriv)
-        };
+                (mu - a) / b - t
+            } else if j == k {
+                t
+            } else {
+                (mu / b - 1.0) + t
+            };
+            total += w / denom;
+            slope += w / (denom * denom);
+        }
+        (total, slope)
+    };
 
-        let (_, r_half, _) = eval_near_a(half);
+    if eval_direct(mid_hat) >= 0.0 {
+        let pole_w = if a == 0.0 { s } else { active[k - 1].1 };
+        let evaluate = |t: f64| {
+            let (total, slope) = shifted_sum(t, true);
+            (-pole_w / t + total - rhs, slope + pole_w / (t * t))
+        };
+        let r_half = shifted_sum(half, true).0 - rhs;
         let mut t_lo = if r_half > 0.0 {
             (0.5 * pole_w / r_half)
                 .min(0.5 * half)
@@ -761,8 +755,7 @@ fn solve_eta_interval(
             half * 1e-6
         };
         for _ in 0..128 {
-            let (f_lo, _, _) = eval_near_a(t_lo);
-            if f_lo < 0.0 || t_lo <= f64::MIN_POSITIVE {
+            if evaluate(t_lo).0 < 0.0 || t_lo <= f64::MIN_POSITIVE {
                 break;
             }
             t_lo *= 0.25;
@@ -771,47 +764,25 @@ fn solve_eta_interval(
         if !(t > t_lo && t < half) {
             t = 0.5 * (t_lo + half);
         }
-        let coordinates = SecularCoordinates::NearLowerPole(a_hat);
-        let t = secular_root(t_lo, half, t, coordinates, |t| {
-            let (f, _, df) = eval_near_a(t);
-            (f, df)
-        });
-        Ok(b * (a_hat + t))
+        let t = secular_root(
+            t_lo,
+            half,
+            t,
+            SecularCoordinates::NearLowerPole(a_hat),
+            evaluate,
+        );
+        b * (a_hat + t)
     } else {
-        // Root lies in (mid_hat, 1.0); parameterize by t = 1.0 - eta_hat in (0, half).
-        let pole_w = active[k].1;
-        let eval_near_b = |t: f64| -> (f64, f64) {
-            let mut val = if s > 0.0 { -s / (1.0 - t) } else { 0.0 };
-            let mut deriv = if s > 0.0 {
-                let d = 1.0 - t;
-                -s / (d * d)
-            } else {
-                0.0
-            };
-            for (j, &(mu, w)) in active.iter().enumerate() {
-                if j == k {
-                    val += pole_w / t;
-                    deriv -= pole_w / (t * t);
-                } else if j < k {
-                    let denom = (1.0 - mu / b) - t;
-                    val -= w / denom;
-                    deriv -= w / (denom * denom);
-                } else {
-                    let denom = (mu / b - 1.0) + t;
-                    val += w / denom;
-                    deriv -= w / (denom * denom);
-                }
-            }
-            (val - rhs, deriv)
-        };
-
         let t = if rhs > 0.0 {
-            (pole_w / rhs).clamp(1e-16, 0.5 * half)
+            (active[k].1 / rhs).clamp(1e-16, 0.5 * half)
         } else {
             0.5 * half
         };
-        let t = secular_root(0.0, half, t, SecularCoordinates::NearUpperPole, eval_near_b);
-        Ok(b * (1.0 - t))
+        let t = secular_root(0.0, half, t, SecularCoordinates::NearUpperPole, |t| {
+            let (total, slope) = shifted_sum(t, false);
+            (total - rhs, -slope)
+        });
+        b * (1.0 - t)
     }
 }
 
@@ -1253,19 +1224,9 @@ impl PreparedCovariance {
                 ratios.push(log_r.exp());
             }
         };
-        if !active.is_empty() {
-            if s > 0.0 {
-                add_ratio(solve_eta_interval(active, s, two_ln_alpha, 0.0, 0)?);
-            }
-            for k in 1..active.len() {
-                add_ratio(solve_eta_interval(
-                    active,
-                    s,
-                    two_ln_alpha,
-                    active[k - 1].0,
-                    k,
-                )?);
-            }
+        let first = if s > 0.0 { 0 } else { 1 };
+        for k in first..active.len() {
+            add_ratio(solve_eta_interval(active, s, two_ln_alpha, k));
         }
         for &eta in deflated {
             add_ratio(eta);
