@@ -51,16 +51,149 @@ fn check_rows(actual: usize, expected: usize, subject: &str) -> PyResult<()> {
     Ok(())
 }
 
-fn require_c_aligned_f64<'py>(
-    require_fn: &Bound<'py, PyAny>,
-    kwargs: &Bound<'py, PyDict>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-) -> PyResult<Bound<'py, PyAny>> {
-    if obj.is_none() {
-        return Err(PyTypeError::new_err(format!("{name} must not be None")));
+struct NumpyInput<'py> {
+    require: Bound<'py, PyAny>,
+    float_args: Bound<'py, PyDict>,
+}
+
+impl<'py> NumpyInput<'py> {
+    fn new(py: Python<'py>) -> PyResult<Self> {
+        let np = py.import_bound("numpy")?;
+        let require = np.getattr("require")?;
+        let float_args = PyDict::new_bound(py);
+        float_args.set_item("dtype", np.getattr("float64")?)?;
+        float_args.set_item("requirements", PyTuple::new_bound(py, ["C", "A"]))?;
+        Ok(Self {
+            require,
+            float_args,
+        })
     }
-    require_fn.call((obj,), Some(kwargs))
+
+    fn array<D: Dimension>(
+        &self,
+        value: &Bound<'py, PyAny>,
+        name: &str,
+    ) -> PyResult<PyReadonlyArray<'py, f64, D>> {
+        if value.is_none() {
+            return Err(PyTypeError::new_err(format!("{name} must not be None")));
+        }
+        self.require
+            .call((value,), Some(&self.float_args))?
+            .extract()
+    }
+
+    fn vector(&self, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+        let arr: PyReadonlyArray1<'py, f64> = self.array(value, name)?;
+        copy_finite_f64(&arr, name)
+    }
+
+    fn matrix(&self, value: &Bound<'py, PyAny>, name: &str) -> PyResult<(Vec<f64>, usize, usize)> {
+        let arr: PyReadonlyArray2<'py, f64> = self.array(value, name)?;
+        let shape = arr.shape();
+        Ok((copy_finite_f64(&arr, name)?, shape[0], shape[1]))
+    }
+
+    fn responses(
+        &self,
+        value: &Bound<'py, PyAny>,
+        expected_n: usize,
+        name: &str,
+    ) -> PyResult<(Vec<f64>, usize, bool)> {
+        let arr: PyReadonlyArrayDyn<'py, f64> = self.array(value, name)?;
+        let (cols, was_vector) = match *arr.shape() {
+            [n] if n == expected_n => (1, true),
+            [n] => {
+                return Err(PyValueError::new_err(format!(
+                    "{name} length {n} does not match expected {expected_n}"
+                )))
+            }
+            [rows, cols] if rows == expected_n => (cols, false),
+            [rows, cols] => {
+                return Err(PyValueError::new_err(format!(
+                    "{name} shape ({rows}, {cols}) does not match expected rows {expected_n}"
+                )))
+            }
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "{name} must be a 1D or 2D float array"
+                )))
+            }
+        };
+        Ok((copy_finite_f64(&arr, name)?, cols, was_vector))
+    }
+
+    fn coords(
+        &self,
+        coords: &Bound<'py, PyAny>,
+        latlong: bool,
+    ) -> PyResult<(Vec<f64>, usize, usize, Metric)> {
+        let (coords_vec, n, d) = self.matrix(coords, "coords")?;
+        if n < 2 || d == 0 {
+            return Err(PyValueError::new_err(
+                "coords must have at least 2 rows and 1 column",
+            ));
+        }
+        if latlong && d != 2 {
+            return Err(PyValueError::new_err(
+                "geodesic coordinates require exactly 2 columns (lon, lat)",
+            ));
+        }
+        let metric = if latlong {
+            Metric::GreatCircleLonLat
+        } else {
+            Metric::Euclidean
+        };
+        Ok((coords_vec, n, d, metric))
+    }
+
+    fn indices(
+        &self,
+        obj: &Bound<'py, PyAny>,
+        upper_bound: usize,
+        name: &str,
+        bound_label: &str,
+    ) -> PyResult<Vec<usize>> {
+        if obj.is_none() {
+            return Err(PyTypeError::new_err(format!("{name} must not be None")));
+        }
+        let py = self.require.py();
+        let np_mod = py.import_bound("numpy")?;
+        let raw_arr = np_mod.getattr("asarray")?.call1((obj,))?;
+        let dtype = raw_arr.getattr("dtype")?;
+        let kind: String = dtype.getattr("kind")?.extract()?;
+        if kind != "i" && kind != "u" {
+            return Err(PyTypeError::new_err(format!(
+                "{name} must have an integer dtype (int/uint)"
+            )));
+        }
+        let int64_dtype = np_mod.getattr("int64")?;
+        let reqs = PyTuple::new_bound(py, ["C", "A"]);
+        let kwargs = PyDict::new_bound(py);
+        kwargs.set_item("dtype", int64_dtype)?;
+        kwargs.set_item("requirements", reqs)?;
+        let aligned = self.require.call((raw_arr,), Some(&kwargs))?;
+        let arr: PyReadonlyArray1<'py, i64> = aligned.extract()?;
+        if !arr.is_empty()
+            && (!arr.is_c_contiguous() || (arr.data() as usize) % align_of::<i64>() != 0)
+        {
+            return Err(PyValueError::new_err(format!(
+                "{name} must be aligned and C-contiguous"
+            )));
+        }
+        let slice = arr
+            .as_slice()
+            .map_err(|_| PyValueError::new_err(format!("{name} must be C-contiguous")))?;
+        let mut out = Vec::with_capacity(slice.len());
+        for &val in slice {
+            if val < 0 || (val as usize) >= upper_bound {
+                return Err(PyValueError::new_err(format!(
+                    "{name} entry {val} out of bounds for {upper_bound} {bound_label}"
+                )));
+            }
+            out.push(val as usize);
+        }
+        Ok(out)
+    }
 }
 
 fn copy_finite_f64<D: Dimension>(
@@ -84,30 +217,6 @@ fn copy_finite_f64<D: Dimension>(
         )));
     }
     Ok(data.to_vec())
-}
-
-fn extract_1d_f64<'py>(
-    require_fn: &Bound<'py, PyAny>,
-    kwargs: &Bound<'py, PyDict>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-) -> PyResult<Vec<f64>> {
-    let aligned = require_c_aligned_f64(require_fn, kwargs, obj, name)?;
-    let arr: PyReadonlyArray1<'py, f64> = aligned.extract()?;
-    copy_finite_f64(&arr, name)
-}
-
-fn extract_2d_row_major_f64<'py>(
-    require_fn: &Bound<'py, PyAny>,
-    kwargs: &Bound<'py, PyDict>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-) -> PyResult<(Vec<f64>, usize, usize)> {
-    let aligned = require_c_aligned_f64(require_fn, kwargs, obj, name)?;
-    let arr: PyReadonlyArray2<'py, f64> = aligned.extract()?;
-    let shape = arr.shape();
-    let (rows, cols) = (shape[0], shape[1]);
-    Ok((copy_finite_f64(&arr, name)?, rows, cols))
 }
 
 fn vec_to_pyarray1<'py>(py: Python<'py>, data: Vec<f64>) -> Bound<'py, PyArray1<f64>> {
@@ -319,54 +428,6 @@ fn parse_nthreads(nthreads: Option<Bound<'_, PyAny>>) -> PyResult<Option<usize>>
     Ok(count)
 }
 
-fn extract_1d_index_id<'py>(
-    py: Python<'py>,
-    require_fn: &Bound<'py, PyAny>,
-    obj: &Bound<'py, PyAny>,
-    upper_bound: usize,
-    name: &str,
-    bound_label: &str,
-) -> PyResult<Vec<usize>> {
-    if obj.is_none() {
-        return Err(PyTypeError::new_err(format!("{name} must not be None")));
-    }
-    let np_mod = py.import_bound("numpy")?;
-    let raw_arr = np_mod.getattr("asarray")?.call1((obj,))?;
-    let dtype = raw_arr.getattr("dtype")?;
-    let kind: String = dtype.getattr("kind")?.extract()?;
-    if kind != "i" && kind != "u" {
-        return Err(PyTypeError::new_err(format!(
-            "{name} must have an integer dtype (int/uint)"
-        )));
-    }
-    let int64_dtype = np_mod.getattr("int64")?;
-    let reqs = PyTuple::new_bound(py, ["C", "A"]);
-    let kwargs = PyDict::new_bound(py);
-    kwargs.set_item("dtype", int64_dtype)?;
-    kwargs.set_item("requirements", reqs)?;
-    let aligned = require_fn.call((raw_arr,), Some(&kwargs))?;
-    let arr: PyReadonlyArray1<'py, i64> = aligned.extract()?;
-    if !arr.is_empty() && (!arr.is_c_contiguous() || (arr.data() as usize) % align_of::<i64>() != 0)
-    {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be aligned and C-contiguous"
-        )));
-    }
-    let slice = arr
-        .as_slice()
-        .map_err(|_| PyValueError::new_err(format!("{name} must be C-contiguous")))?;
-    let mut out = Vec::with_capacity(slice.len());
-    for &val in slice {
-        if val < 0 || (val as usize) >= upper_bound {
-            return Err(PyValueError::new_err(format!(
-                "{name} entry {val} out of bounds for {upper_bound} {bound_label}"
-            )));
-        }
-        out.push(val as usize);
-    }
-    Ok(out)
-}
-
 fn build_scpc_result_dict<'py>(
     py: Python<'py>,
     o: ScpcOutput,
@@ -473,12 +534,12 @@ fn run_model_scpc<'py>(
             "cv_tolerance must be finite and strictly positive",
         ));
     }
-    let (require, kwargs) = make_float64_kwargs(py)?;
-    let (coords, n_sites, d, metric) = parse_coords(&require, &kwargs, coords, latlong)?;
-    let coefficients = extract_1d_f64(&require, &kwargs, coef, "coef")?;
+    let input = NumpyInput::new(py)?;
+    let (coords, n_sites, d, metric) = input.coords(coords, latlong)?;
+    let coefficients = input.vector(coef, "coef")?;
     let k = coefficients.len();
-    let (scores, n_obs, n_scores) = extract_2d_row_major_f64(&require, &kwargs, scores, "scores")?;
-    let (bread, rows, cols) = extract_2d_row_major_f64(&require, &kwargs, bread, "bread")?;
+    let (scores, n_obs, n_scores) = input.matrix(scores, "scores")?;
+    let (bread, rows, cols) = input.matrix(bread, "bread")?;
     if k == 0 || n_scores < k || (rows, cols) != (k, n_scores) {
         return Err(PyValueError::new_err(
             "scores, bread, coefficients and coordinates have incompatible dimensions",
@@ -486,7 +547,7 @@ fn run_model_scpc<'py>(
     }
     let cluster_ids = cluster_id
         .as_ref()
-        .map(|x| extract_1d_index_id(py, &require, x, n_sites, "cluster_id", "sites"))
+        .map(|x| input.indices(x, n_sites, "cluster_id", "sites"))
         .transpose()?;
     if cluster_ids.as_ref().map_or(n_sites, Vec::len) != n_obs {
         return Err(PyValueError::new_err(
@@ -495,7 +556,7 @@ fn run_model_scpc<'py>(
     }
     let fixed_effects = fe_id
         .as_ref()
-        .map(|x| extract_1d_index_id(py, &require, x, n_obs, "fe_id", "observations"))
+        .map(|x| input.indices(x, n_obs, "fe_id", "observations"))
         .transpose()?;
     if fixed_effects.as_ref().is_some_and(|fe| fe.len() != n_obs) {
         return Err(PyValueError::new_err(
@@ -507,7 +568,7 @@ fn run_model_scpc<'py>(
             let Some(value) = value else {
                 return Ok((None, 0));
             };
-            let (data, rows, cols) = extract_2d_row_major_f64(&require, &kwargs, &value, name)?;
+            let (data, rows, cols) = input.matrix(&value, name)?;
             if rows != n_obs || cols == 0 {
                 return Err(PyValueError::new_err(format!(
                     "{name} must have one row per observation and at least one column",
@@ -536,9 +597,8 @@ fn run_model_scpc<'py>(
                     .expect("present residualizer")
                     .bind(py)
                     .call1((matrix,))?;
-                let (require, kwargs) = make_float64_kwargs(py)?;
-                let (projected, rows, cols) =
-                    extract_2d_row_major_f64(&require, &kwargs, &fit, "within directions")?;
+                let input = NumpyInput::new(py)?;
+                let (projected, rows, cols) = input.matrix(&fit, "within directions")?;
                 if (rows, cols) != (n_obs, width) {
                     return Err(PyValueError::new_err(
                         "host residualizer changed the dimensions of its input",
@@ -593,74 +653,6 @@ fn run_model_scpc<'py>(
     }
     let output = output_result.map_err(map_core_err)?;
     build_scpc_result_dict(py, output, n_sites, k)
-}
-
-fn make_float64_kwargs<'py>(py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
-    let np_mod = py.import_bound("numpy")?;
-    let require_fn = np_mod.getattr("require")?;
-    let float64_dtype = np_mod.getattr("float64")?;
-    let reqs = PyTuple::new_bound(py, ["C", "A"]);
-    let kwargs = PyDict::new_bound(py);
-    kwargs.set_item("dtype", float64_dtype)?;
-    kwargs.set_item("requirements", reqs)?;
-    Ok((require_fn, kwargs))
-}
-
-fn extract_y_matrix_f64<'py>(
-    require_fn: &Bound<'py, PyAny>,
-    kwargs: &Bound<'py, PyDict>,
-    obj: &Bound<'py, PyAny>,
-    expected_n: usize,
-    name: &str,
-) -> PyResult<(Vec<f64>, usize, bool)> {
-    let aligned = require_c_aligned_f64(require_fn, kwargs, obj, name)?;
-    let arr: PyReadonlyArrayDyn<'py, f64> = aligned.extract()?;
-    match *arr.shape() {
-        [n] => {
-            if n != expected_n {
-                return Err(PyValueError::new_err(format!(
-                    "{name} length {n} does not match expected {expected_n}"
-                )));
-            }
-            Ok((copy_finite_f64(&arr, name)?, 1, true))
-        }
-        [rows, cols] => {
-            if rows != expected_n {
-                return Err(PyValueError::new_err(format!(
-                    "{name} shape ({rows}, {cols}) does not match expected rows {expected_n}"
-                )));
-            }
-            Ok((copy_finite_f64(&arr, name)?, cols, false))
-        }
-        _ => Err(PyValueError::new_err(format!(
-            "{name} must be a 1D or 2D float array"
-        ))),
-    }
-}
-
-fn parse_coords<'py>(
-    require_fn: &Bound<'py, PyAny>,
-    kwargs: &Bound<'py, PyDict>,
-    coords: &Bound<'py, PyAny>,
-    latlong: bool,
-) -> PyResult<(Vec<f64>, usize, usize, Metric)> {
-    let (coords_vec, n, d) = extract_2d_row_major_f64(require_fn, kwargs, coords, "coords")?;
-    if n < 2 || d == 0 {
-        return Err(PyValueError::new_err(
-            "coords must have at least 2 rows and 1 column",
-        ));
-    }
-    if latlong && d != 2 {
-        return Err(PyValueError::new_err(
-            "geodesic coordinates require exactly 2 columns (lon, lat)",
-        ));
-    }
-    let metric = if latlong {
-        Metric::GreatCircleLonLat
-    } else {
-        Metric::Euclidean
-    };
-    Ok((coords_vec, n, d, metric))
 }
 
 macro_rules! py_spur_common_dict {
@@ -865,10 +857,31 @@ fn build_spur_halflife_point_dict<'py>(
     )
 }
 
+fn draw_block<'py>(
+    input: &NumpyInput<'py>,
+    value: &Bound<'py, PyAny>,
+    q: usize,
+    count: Option<usize>,
+    name: &str,
+    count_name: &str,
+) -> PyResult<(Vec<f64>, usize)> {
+    let (draws, rows, cols) = input.matrix(value, name)?;
+    if rows != q {
+        return Err(PyValueError::new_err(format!(
+            "{name} shape ({rows}, {cols}) does not match expected ({q}, {count_name})"
+        )));
+    }
+    if count.is_some_and(|expected| expected != cols) {
+        return Err(PyValueError::new_err(format!(
+            "{count_name} does not match supplied {name} columns"
+        )));
+    }
+    Ok((draws, cols))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_py_spur_draws<'py>(
-    require_fn: &Bound<'py, PyAny>,
-    kwargs: &Bound<'py, PyDict>,
+    input: &NumpyInput<'py>,
     q: usize,
     nrep: Option<usize>,
     nrep_tune: Option<usize>,
@@ -896,34 +909,9 @@ fn resolve_py_spur_draws<'py>(
             })
         }
         (Some(d_obj), Some(t_obj)) => {
-            let (inf, d_rows, b_inf) =
-                extract_2d_row_major_f64(require_fn, kwargs, d_obj, "draws")?;
-            if d_rows != q {
-                return Err(PyValueError::new_err(format!(
-                    "draws shape ({d_rows}, {b_inf}) does not match expected ({q}, nrep)"
-                )));
-            }
-            if let Some(nr) = nrep {
-                if nr != b_inf {
-                    return Err(PyValueError::new_err(
-                        "nrep does not match supplied draws columns",
-                    ));
-                }
-            }
-            let (tune, t_rows, b_tune) =
-                extract_2d_row_major_f64(require_fn, kwargs, t_obj, "tuning_draws")?;
-            if t_rows != q {
-                return Err(PyValueError::new_err(format!(
-                    "tuning_draws shape ({t_rows}, {b_tune}) does not match expected ({q}, nrep_tune)"
-                )));
-            }
-            if let Some(nt) = nrep_tune {
-                if nt != b_tune {
-                    return Err(PyValueError::new_err(
-                        "nrep_tune does not match supplied tuning_draws columns",
-                    ));
-                }
-            }
+            let (inf, b_inf) = draw_block(input, d_obj, q, nrep, "draws", "nrep")?;
+            let (tune, b_tune) =
+                draw_block(input, t_obj, q, nrep_tune, "tuning_draws", "nrep_tune")?;
             Ok(OwnedSpurDraws::SuppliedSeparate {
                 emat_inf: inf,
                 b_inf,
@@ -935,8 +923,7 @@ fn resolve_py_spur_draws<'py>(
 }
 
 fn resolve_py_halflife_draws<'py>(
-    require_fn: &Bound<'py, PyAny>,
-    kwargs: &Bound<'py, PyDict>,
+    input: &NumpyInput<'py>,
     q: usize,
     nrep: Option<usize>,
     seed: Option<u32>,
@@ -952,19 +939,7 @@ fn resolve_py_halflife_draws<'py>(
             })
         }
         Some(d_obj) => {
-            let (emat, d_rows, b) = extract_2d_row_major_f64(require_fn, kwargs, d_obj, "draws")?;
-            if d_rows != q {
-                return Err(PyValueError::new_err(format!(
-                    "draws shape ({d_rows}, {b}) does not match expected ({q}, nrep)"
-                )));
-            }
-            if let Some(nr) = nrep {
-                if nr != b {
-                    return Err(PyValueError::new_err(
-                        "nrep does not match supplied draws columns",
-                    ));
-                }
-            }
+            let (emat, b) = draw_block(input, d_obj, q, nrep, "draws", "nrep")?;
             Ok(OwnedHalfLifeDraws::Supplied { emat, b })
         }
     }
@@ -987,43 +962,34 @@ fn run_spur_test_impl<'py>(
     is_i0: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let nthreads_usize = parse_nthreads(nthreads)?;
-    let (require_fn, kwargs) = make_float64_kwargs(py)?;
-    let (coords_vec, n, d, metric) = parse_coords(&require_fn, &kwargs, coords, latlong)?;
-    let (y_vec, n_y, _) = extract_y_matrix_f64(&require_fn, &kwargs, y, n, "y")?;
-    let py_draws = resolve_py_spur_draws(
-        &require_fn,
-        &kwargs,
-        q,
-        nrep,
-        nrep_tune,
-        seed,
-        draws,
-        tuning_draws,
-    )?;
+    let input = NumpyInput::new(py)?;
+    let (coords_vec, n, d, metric) = input.coords(coords, latlong)?;
+    let (y_vec, n_y, _) = input.responses(y, n, "y")?;
+    let py_draws = resolve_py_spur_draws(&input, q, nrep, nrep_tune, seed, draws, tuning_draws)?;
     let (x_vec, k_x) = match x_in {
         Some(x_obj) => {
-            let (xv, xr, xc) = extract_2d_row_major_f64(&require_fn, &kwargs, x_obj, "x_in")?;
+            let (xv, xr, xc) = input.matrix(x_obj, "x_in")?;
             check_rows(xr, n, "x_in rows")?;
             (Some(xv), xc)
         }
         None => (None, 0),
     };
 
+    let req = SpurRequest {
+        coords: &coords_vec,
+        n,
+        d,
+        metric,
+        y: &y_vec,
+        n_y,
+        x_in: x_vec.as_deref(),
+        k_x,
+        draws: py_draws.as_borrowed(),
+        q,
+        nthreads: nthreads_usize,
+    };
     if is_i0 {
         let output = allow_threads_checked(py, || {
-            let req = SpurRequest {
-                coords: &coords_vec,
-                n,
-                d,
-                metric,
-                y: &y_vec,
-                n_y,
-                x_in: x_vec.as_deref(),
-                k_x,
-                draws: py_draws.as_borrowed(),
-                q,
-                nthreads: nthreads_usize,
-            };
             if req.x_in.is_some() {
                 spatial_core::run_spur_i0_resid(&req)
             } else {
@@ -1034,19 +1000,6 @@ fn run_spur_test_impl<'py>(
         build_spur_i0_dict(py, output, n_y)
     } else {
         let output = allow_threads_checked(py, || {
-            let req = SpurRequest {
-                coords: &coords_vec,
-                n,
-                d,
-                metric,
-                y: &y_vec,
-                n_y,
-                x_in: x_vec.as_deref(),
-                k_x,
-                draws: py_draws.as_borrowed(),
-                q,
-                nthreads: nthreads_usize,
-            };
             if req.x_in.is_some() {
                 spatial_core::run_spur_i1_resid(&req)
             } else {
@@ -1059,14 +1012,15 @@ fn run_spur_test_impl<'py>(
 }
 
 macro_rules! py_spur_test_fn {
-    ($fn_name:ident, no_x, $is_i0:expr) => {
+    ($fn_name:ident($($x:ident)?), $is_i0:expr, $design:expr) => {
         #[pyfunction]
-        #[pyo3(signature = (coords, y, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
+        #[pyo3(signature = (coords, y, $($x,)? q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
         #[allow(clippy::too_many_arguments)]
         fn $fn_name<'py>(
             py: Python<'py>,
             coords: &Bound<'py, PyAny>,
             y: &Bound<'py, PyAny>,
+            $($x: &Bound<'py, PyAny>,)?
             #[pyo3(from_py_with = "extract_integer")] q: usize,
             #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
             #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
@@ -1088,52 +1042,17 @@ macro_rules! py_spur_test_fn {
                 tuning_draws.as_ref(),
                 latlong,
                 nthreads,
-                None,
-                $is_i0,
-            )
-        }
-    };
-    ($fn_name:ident, with_x, $is_i0:expr) => {
-        #[pyfunction]
-        #[pyo3(signature = (coords, y, x_in, q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
-        #[allow(clippy::too_many_arguments)]
-        fn $fn_name<'py>(
-            py: Python<'py>,
-            coords: &Bound<'py, PyAny>,
-            y: &Bound<'py, PyAny>,
-            x_in: &Bound<'py, PyAny>,
-            #[pyo3(from_py_with = "extract_integer")] q: usize,
-            #[pyo3(from_py_with = "extract_integer")] nrep: Option<usize>,
-            #[pyo3(from_py_with = "extract_integer")] nrep_tune: Option<usize>,
-            #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
-            draws: Option<Bound<'py, PyAny>>,
-            tuning_draws: Option<Bound<'py, PyAny>>,
-            latlong: bool,
-            nthreads: Option<Bound<'py, PyAny>>,
-        ) -> PyResult<Bound<'py, PyDict>> {
-            run_spur_test_impl(
-                py,
-                coords,
-                y,
-                q,
-                nrep,
-                nrep_tune,
-                seed,
-                draws.as_ref(),
-                tuning_draws.as_ref(),
-                latlong,
-                nthreads,
-                Some(x_in),
+                $design,
                 $is_i0,
             )
         }
     };
 }
 
-py_spur_test_fn!(run_spur_i0, no_x, true);
-py_spur_test_fn!(run_spur_i1, no_x, false);
-py_spur_test_fn!(run_spur_i0_resid, with_x, true);
-py_spur_test_fn!(run_spur_i1_resid, with_x, false);
+py_spur_test_fn!(run_spur_i0(), true, None);
+py_spur_test_fn!(run_spur_i1(), false, None);
+py_spur_test_fn!(run_spur_i0_resid(x_in), true, Some(x_in));
+py_spur_test_fn!(run_spur_i1_resid(x_in), false, Some(x_in));
 
 type HlParsedInputs = (
     Vec<f64>,
@@ -1158,11 +1077,11 @@ fn parse_hl_inputs<'py>(
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<HlParsedInputs> {
     let nthreads_usize = parse_nthreads(nthreads)?;
-    let (require_fn, kwargs) = make_float64_kwargs(py)?;
-    let (coords_vec, n, d, metric) = parse_coords(&require_fn, &kwargs, coords, latlong)?;
-    let y_vec = extract_1d_f64(&require_fn, &kwargs, y, "y")?;
+    let input = NumpyInput::new(py)?;
+    let (coords_vec, n, d, metric) = input.coords(coords, latlong)?;
+    let y_vec = input.vector(y, "y")?;
     check_rows(y_vec.len(), n, "y length")?;
-    let py_draws = resolve_py_halflife_draws(&require_fn, &kwargs, q, nrep, seed, draws.as_ref())?;
+    let py_draws = resolve_py_halflife_draws(&input, q, nrep, seed, draws.as_ref())?;
     Ok((coords_vec, n, d, metric, y_vec, py_draws, nthreads_usize))
 }
 
@@ -1265,7 +1184,7 @@ fn run_spur_transform<'py>(
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let nthreads_usize = parse_nthreads(nthreads)?;
-    let (require_fn, kwargs) = make_float64_kwargs(py)?;
+    let input = NumpyInput::new(py)?;
     let transform_kind = match kind {
         "nn" => SpurTransformKind::Nn,
         "iso" => {
@@ -1287,7 +1206,7 @@ fn run_spur_transform<'py>(
 
     let (coords_opt, d, metric) = match coords.as_ref() {
         Some(c_obj) => {
-            let (cv, cn, cd, cm) = parse_coords(&require_fn, &kwargs, c_obj, latlong)?;
+            let (cv, cn, cd, cm) = input.coords(c_obj, latlong)?;
             if cn != n {
                 return Err(PyValueError::new_err(format!(
                     "coords rows {cn} does not match expected n={n}"
@@ -1299,18 +1218,11 @@ fn run_spur_transform<'py>(
     };
 
     let cluster_opt = match cluster_id.as_ref() {
-        Some(cl_obj) => Some(extract_1d_index_id(
-            py,
-            &require_fn,
-            cl_obj,
-            n,
-            "cluster_id",
-            "observations",
-        )?),
+        Some(cl_obj) => Some(input.indices(cl_obj, n, "cluster_id", "observations")?),
         None => None,
     };
 
-    let (y_vec, n_y, y_was_1d) = extract_y_matrix_f64(&require_fn, &kwargs, y, n, "y")?;
+    let (y_vec, n_y, y_was_1d) = input.responses(y, n, "y")?;
 
     let output = allow_threads_checked(py, || {
         spatial_core::run_spur_transform_detailed(&SpurTransformRequest {
@@ -1372,15 +1284,14 @@ fn run_spur_pipeline<'py>(
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let nthreads_usize = parse_nthreads(nthreads)?;
-    let (require_fn, kwargs) = make_float64_kwargs(py)?;
-    let (coords_vec, n, d, metric) = parse_coords(&require_fn, &kwargs, coords, latlong)?;
-    let y_vec = extract_1d_f64(&require_fn, &kwargs, y, "y")?;
+    let input = NumpyInput::new(py)?;
+    let (coords_vec, n, d, metric) = input.coords(coords, latlong)?;
+    let y_vec = input.vector(y, "y")?;
     check_rows(y_vec.len(), n, "y length")?;
-    let (x_vec, xr, k_x) = extract_2d_row_major_f64(&require_fn, &kwargs, x_in, "x_in")?;
+    let (x_vec, xr, k_x) = input.matrix(x_in, "x_in")?;
     check_rows(xr, n, "x_in rows")?;
     let py_draws = resolve_py_spur_draws(
-        &require_fn,
-        &kwargs,
+        &input,
         q,
         nrep,
         nrep_tune,
@@ -1388,8 +1299,7 @@ fn run_spur_pipeline<'py>(
         draws.as_ref(),
         tuning_draws.as_ref(),
     )?;
-    let (tr_vec, tr_rows, n_tr) =
-        extract_2d_row_major_f64(&require_fn, &kwargs, transform_vars, "transform_vars")?;
+    let (tr_vec, tr_rows, n_tr) = input.matrix(transform_vars, "transform_vars")?;
     check_rows(tr_rows, n, "transform_vars rows")?;
 
     let output = allow_threads_checked(py, || {
