@@ -987,11 +987,7 @@ impl EigenWorkspace {
                 self.matrix[(j - 1) * q + i - 1] = val;
             }
         }
-        symmetric_eigen(
-            &mut self.matrix,
-            &mut self.auxiliary,
-            Some(&mut self.scratch),
-        )?;
+        symmetric_eigen(&mut self.matrix, &mut self.auxiliary, &mut self.scratch)?;
 
         // Check the denominator on its own scale, even beside a large numerator.
         if self.auxiliary.iter().any(|&mu| mu < -base_tol) {
@@ -1249,17 +1245,15 @@ impl PreparedCovariance {
     }
 }
 
-pub(crate) fn symmetric_eigen(
+fn symmetric_eigen(
     a: &mut [f64],
     values: &mut [f64],
-    mut vectors: Option<&mut [f64]>,
+    vectors: &mut [f64],
 ) -> Result<(), CoreError> {
     let n = values.len();
-    if let Some(vectors) = vectors.as_deref_mut() {
-        vectors.fill(0.0);
-        for i in 0..n {
-            vectors[i * n + i] = 1.0;
-        }
+    vectors.fill(0.0);
+    for i in 0..n {
+        vectors[i * n + i] = 1.0;
     }
     for _ in 0..64 {
         let mut changed = false;
@@ -1282,25 +1276,20 @@ pub(crate) fn symmetric_eigen(
                 };
                 let cosine = 1.0 / (1.0 + tangent * tangent).sqrt();
                 let sine = tangent * cosine;
+                let rotate =
+                    |left, right| (cosine * left - sine * right, sine * left + cosine * right);
                 a[p * n + p] = app - tangent * apq;
                 a[q * n + q] = aqq + tangent * apq;
                 a[p * n + q] = 0.0;
                 a[q * n + p] = 0.0;
                 for k in (0..n).filter(|&k| k != p && k != q) {
-                    let left = a[k * n + p];
-                    let right = a[k * n + q];
-                    a[k * n + p] = cosine * left - sine * right;
-                    a[k * n + q] = sine * left + cosine * right;
+                    (a[k * n + p], a[k * n + q]) = rotate(a[k * n + p], a[k * n + q]);
                     a[p * n + k] = a[k * n + p];
                     a[q * n + k] = a[k * n + q];
                 }
-                if let Some(vectors) = vectors.as_deref_mut() {
-                    for k in 0..n {
-                        let left = vectors[p * n + k];
-                        let right = vectors[q * n + k];
-                        vectors[p * n + k] = cosine * left - sine * right;
-                        vectors[q * n + k] = sine * left + cosine * right;
-                    }
+                for k in 0..n {
+                    (vectors[p * n + k], vectors[q * n + k]) =
+                        rotate(vectors[p * n + k], vectors[q * n + k]);
                 }
             }
         }
@@ -1588,7 +1577,7 @@ mod tests {
         let mut a = omega.clone();
         let mut vals = vec![0.0; n];
         let mut vecs = vec![0.0; n * n];
-        symmetric_eigen(&mut a, &mut vals, Some(&mut vecs)).unwrap();
+        symmetric_eigen(&mut a, &mut vals, &mut vecs).unwrap();
         let cv = 1.5_f64;
         let mut mat = vec![0.0; n * n];
         for i in 0..n {
@@ -1601,7 +1590,7 @@ mod tests {
             }
         }
         let mut evs = vec![0.0; n];
-        symmetric_eigen(&mut mat, &mut evs, None).unwrap();
+        symmetric_eigen(&mut mat, &mut evs, &mut vecs).unwrap();
         let max_p = evs.iter().copied().fold(0.0_f64, f64::max);
         let mut ref_r: Vec<f64> = evs
             .iter()
