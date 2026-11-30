@@ -406,37 +406,25 @@ pub(super) fn half_life_mixture_checked(
     min_distance: f64,
     diameter: f64,
 ) -> Result<(Vec<f64>, Vec<f64>, usize), CoreError> {
-    const NODES: [f64; HALFLIFE_QUADRATURE_ORDER] = [
-        -0.9739065285171717,
-        -0.8650633666889844,
-        -0.6794095682990244,
-        -0.4333953941292472,
-        -0.1488743389816312,
-        0.1488743389816312,
-        0.4333953941292472,
-        0.6794095682990244,
-        0.8650633666889844,
-        0.9739065285171717,
-    ];
-    const WEIGHTS: [f64; HALFLIFE_QUADRATURE_ORDER] = [
-        0.06667134430868787,
-        0.14945134915058075,
-        0.2190863625159821,
-        0.2692667193099964,
-        0.295524224714753,
-        0.295524224714753,
-        0.2692667193099964,
-        0.2190863625159821,
-        0.14945134915058075,
-        0.06667134430868787,
+    // Keep these coefficients fixed so near-tied Monte Carlo ranks stay reproducible.
+    const NEGATIVE_RULE: [(f64, f64); HALFLIFE_QUADRATURE_ORDER / 2] = [
+        (-0.9739065285171717, 0.06667134430868787),
+        (-0.8650633666889844, 0.14945134915058075),
+        (-0.6794095682990244, 0.2190863625159821),
+        (-0.4333953941292472, 0.2692667193099964),
+        (-0.1488743389816312, 0.295524224714753),
     ];
     let (mut right, panels) = half_life_quadrature_preflight(min_distance, diameter)?;
+    let rule = NEGATIVE_RULE
+        .iter()
+        .copied()
+        .chain(NEGATIVE_RULE.iter().rev().map(|&(x, w)| (-x, w)));
     let mut half_lives = Vec::with_capacity(HALFLIFE_QUADRATURE_ORDER * panels);
     let mut masses = Vec::with_capacity(HALFLIFE_QUADRATURE_ORDER * panels);
     let mut left = 0.0;
     for _ in 0..panels {
         let half_width = (right - left) * 0.5;
-        for (node, weight) in NODES.into_iter().zip(WEIGHTS) {
+        for (node, weight) in rule.clone() {
             half_lives.push(left + half_width * (1.0 + node));
             masses.push(half_width * weight);
         }
