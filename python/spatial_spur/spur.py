@@ -559,6 +559,49 @@ def _scale_component_details(details: Sequence[dict], normdist: bool) -> tuple[d
     return tuple(out)
 
 
+def _halflife(var, data, spatial, q, nrep, level, normdist, seed, draws, runtime, *, h0_args=()):
+    _require_dataframe(data)
+    if not isinstance(normdist, (bool, np.bool_)):
+        raise TypeError("normdist must be a boolean")
+    normdist = bool(normdist)
+    if h0_args:
+        (value,) = h0_args
+        if isinstance(value, (bool, np.bool_, complex, np.complexfloating, str, bytes)):
+            raise TypeError("h0 must be a real number in [0, +infinity]")
+        try:
+            value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("h0 must be a real number in [0, +infinity]") from exc
+        if np.isnan(value) or value < 0.0:
+            raise ValueError("h0 must be in [0, +infinity]")
+        h0_args = (value,)
+    execution = native_info(*runtime)
+    q = integer(q, "q", 2, 100)
+    level = real_float(level, "level", gt=0.0, lt=100.0)
+    coords, geographic = _coordinates(data, *spatial)
+    if q >= len(coords):
+        raise ValueError("q must be smaller than the fitted sample size")
+    d_inf, _, sim = _draw_blocks(
+        q, nrep, None, seed, draws, None, tune=False, rng_id=execution.get("rng_id")
+    )
+    compute = _native.run_spur_halflife_point if h0_args else _native.run_spur_halflife
+    out = compute(
+        coords,
+        _response(data, var),
+        q,
+        *h0_args,
+        nrep=sim.inference_draws,
+        seed=sim.seed,
+        draws=d_inf,
+        level=level / 100,
+        normdist=normdist,
+        latlong=geographic,
+        nthreads=execution["nthreads_requested"],
+    )
+    out.update(level=level, normdist=normdist, simulation=sim, execution=execution)
+    return out
+
+
 def spurhalflife(
     var: str,
     data: pd.DataFrame,
@@ -575,53 +618,25 @@ def spurhalflife(
     backend: str | None = None,
     nthreads: int | None = None,
 ) -> HalfLifeResult:
-    _require_dataframe(data)
-    if not isinstance(normdist, (bool, np.bool_)):
-        raise TypeError("normdist must be a boolean")
-    normdist = bool(normdist)
-    execution = native_info(backend, nthreads)
-    q = integer(q, "q", 2, 100)
-    level = real_float(level, "level", gt=0.0, lt=100.0)
-    coords, geographic = _coordinates(data, lon, lat, coords_euclidean)
-    if q >= len(coords):
-        raise ValueError("q must be smaller than the fitted sample size")
-    d_inf, _, sim = _draw_blocks(
-        q, nrep, None, seed, draws, None, tune=False, rng_id=execution.get("rng_id")
-    )
-    out = _native.run_spur_halflife(
-        coords,
-        _response(data, var),
-        q,
-        nrep=sim.inference_draws,
-        seed=sim.seed,
-        draws=d_inf,
-        level=level / 100,
-        normdist=normdist,
-        latlong=geographic,
-        nthreads=execution["nthreads_requested"],
-    )
+    spatial = (lon, lat, coords_euclidean)
+    runtime = (backend, nthreads)
+    out = _halflife(var, data, spatial, q, nrep, level, normdist, seed, draws, runtime)
+    sim = out["simulation"]
     _warn_spur_inference(
         sim.q,
         sim.inference_draws,
         [],
-        level=level,
+        level=out["level"],
         all_directions=out["all_directions"],
         advisories=out["advisories"],
     )
-    out["level"] = level
     out["hl_grid"] = out.pop("hl_grid_ho")
     out["components"] = np.asarray(out["components"], dtype=float).reshape(-1, 2)
-    out["component_details"] = _scale_component_details(out["component_details"], normdist)
+    out["component_details"] = _scale_component_details(out["component_details"], out["normdist"])
     out["trace"] = tuple(out["trace"])
     out["brackets"] = tuple(out["brackets"])
     out["advisories"] = tuple(out["advisories"])
-    return HalfLifeResult(
-        normdist=normdist,
-        simulation=sim,
-        observations=data.index.copy(),
-        execution=execution,
-        **out,
-    )
+    return HalfLifeResult(observations=data.index.copy(), **out)
 
 
 def spurhalflife_point(
@@ -641,49 +656,13 @@ def spurhalflife_point(
     backend: str | None = None,
     nthreads: int | None = None,
 ) -> HalfLifePointResult:
-    _require_dataframe(data)
-    if not isinstance(normdist, (bool, np.bool_)):
-        raise TypeError("normdist must be a boolean")
-    normdist = bool(normdist)
-    if isinstance(h0, (bool, np.bool_, complex, np.complexfloating, str, bytes)):
-        raise TypeError("h0 must be a real number in [0, +infinity]")
-    try:
-        h0_val = float(h0)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("h0 must be a real number in [0, +infinity]") from exc
-    if np.isnan(h0_val) or h0_val < 0.0:
-        raise ValueError("h0 must be in [0, +infinity]")
-    execution = native_info(backend, nthreads)
-    q = integer(q, "q", 2, 100)
-    level = real_float(level, "level", gt=0.0, lt=100.0)
-    coords, geographic = _coordinates(data, lon, lat, coords_euclidean)
-    if q >= len(coords):
-        raise ValueError("q must be smaller than the fitted sample size")
-    d_inf, _, sim = _draw_blocks(
-        q, nrep, None, seed, draws, None, tune=False, rng_id=execution.get("rng_id")
+    spatial = (lon, lat, coords_euclidean)
+    runtime = (backend, nthreads)
+    out = _halflife(
+        var, data, spatial, q, nrep, level, normdist, seed, draws, runtime, h0_args=(h0,)
     )
-    out = _native.run_spur_halflife_point(
-        coords,
-        _response(data, var),
-        q,
-        h0_val,
-        normdist=normdist,
-        nrep=sim.inference_draws,
-        seed=sim.seed,
-        draws=d_inf,
-        level=level / 100,
-        latlong=geographic,
-        nthreads=execution["nthreads_requested"],
-    )
-    out["level"] = level
     out["advisories"] = tuple(out["advisories"])
-    return HalfLifePointResult(
-        normdist=normdist,
-        simulation=sim,
-        observations=data.index.copy(),
-        execution=execution,
-        **out,
-    )
+    return HalfLifePointResult(observations=data.index.copy(), **out)
 
 
 class _TransformNAAction(NAAction):
