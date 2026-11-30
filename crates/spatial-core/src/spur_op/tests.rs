@@ -1012,8 +1012,13 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         center_columns(&mut mr, n_hl, q_hl);
         let p_vec = prepare_y_projections(&y_hl, n_hl, 1, &basis_r, q_hl, None).unwrap();
         let (_, compact_h) = half_life_search_grid_060(g.d_min_norm).unwrap();
-        let ho_f: Vec<_> = half_life_covariances_from_h(&g, &mr, q_hl, &compact_h)
-            .unwrap()
+        let mut omegas = g.independence_limit(&mr, q_hl).unwrap();
+        omegas.extend(
+            half_life_covariances_from_h(&g, &mr, q_hl, &compact_h[1..compact_h.len() - 1])
+                .unwrap(),
+        );
+        omegas.extend(g.projected_kernels(&[Kernel::Brownian], &mr, q_hl).unwrap());
+        let ho_f: Vec<_> = omegas
             .chunks_exact(q_hl * q_hl)
             .map(|omega| factor_omega_spectral(omega, q_hl).unwrap())
             .collect();

@@ -523,18 +523,7 @@ fn canonical_h_bits(h_norm: f64) -> u64 {
     }
 }
 
-fn kernel_for_half_life_norm(h_norm: f64, d_min_norm: f64) -> Option<Kernel> {
-    if h_norm == 0.0 {
-        None
-    } else if h_norm.is_infinite() {
-        Some(Kernel::Brownian)
-    } else if h_norm <= d_min_norm {
-        Some(Kernel::HalfLifeShort(h_norm))
-    } else {
-        Some(Kernel::HalfLifeDirect(h_norm))
-    }
-}
-
+// For informative designs, each endpoint has a pending factor or cached count.
 pub(super) fn half_life_covariances_from_h(
     geom: &UnitDiameterGeometry<'_>,
     mr: &[f64],
@@ -543,25 +532,16 @@ pub(super) fn half_life_covariances_from_h(
 ) -> Result<Vec<f64>, CoreError> {
     let kernels: Vec<_> = half_lives_norm
         .iter()
-        .filter_map(|&h| kernel_for_half_life_norm(h, geom.d_min_norm))
-        .collect();
-    let projected = geom.projected_kernels(&kernels, mr, q)?;
-    if kernels.len() == half_lives_norm.len() {
-        return Ok(projected);
-    }
-    let exact = geom.independence_limit(mr, q)?;
-    let mut covariances = projected.chunks_exact(q * q);
-    Ok(half_lives_norm
-        .iter()
-        .flat_map(|&h| {
-            if h == 0.0 {
-                &exact
+        .map(|&h| {
+            debug_assert!(h.is_finite() && h > 0.0);
+            if h <= geom.d_min_norm {
+                Kernel::HalfLifeShort(h)
             } else {
-                covariances.next().expect("projected half-life covariance")
+                Kernel::HalfLifeDirect(h)
             }
         })
-        .copied()
-        .collect())
+        .collect();
+    geom.projected_kernels(&kernels, mr, q)
 }
 
 struct PreparedDrawsHL {
@@ -858,12 +838,9 @@ impl<'a> PreparedHalfLife<'a> {
             true
         } else {
             let (_, h_init) = half_life_search_grid_060(geom.d_min_norm)?;
-            let finite_init: Vec<f64> = h_init
-                .into_iter()
-                .filter(|&h| h > 0.0 && h.is_finite())
-                .collect();
+            let finite_init = &h_init[1..h_init.len() - 1];
             let grid_factors = factor_omegas(
-                &half_life_covariances_from_h(&geom, &mr, q, &finite_init)?,
+                &half_life_covariances_from_h(&geom, &mr, q, finite_init)?,
                 q,
             )?;
             let any_info = grid_factors
@@ -872,7 +849,8 @@ impl<'a> PreparedHalfLife<'a> {
             if any_info {
                 pending_factors.extend(
                     finite_init
-                        .into_iter()
+                        .iter()
+                        .copied()
                         .map(canonical_h_bits)
                         .zip(grid_factors),
                 );
