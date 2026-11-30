@@ -4,7 +4,7 @@
 
 use numpy::ndarray::{Array1, Array2, Dimension};
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray, PyReadonlyArray1,
+    Element, IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray, PyReadonlyArray1,
     PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
@@ -217,16 +217,16 @@ fn copy_finite_f64<D: Dimension>(
     Ok(data.to_vec())
 }
 
-fn vec_to_pyarray1<'py>(py: Python<'py>, data: Vec<f64>) -> Bound<'py, PyArray1<f64>> {
+fn vec_to_pyarray1<'py, T: Element>(py: Python<'py>, data: Vec<T>) -> Bound<'py, PyArray1<T>> {
     Array1::from_vec(data).into_pyarray_bound(py)
 }
 
-fn vec_to_pyarray2<'py>(
+fn vec_to_pyarray2<'py, T: Element>(
     py: Python<'py>,
-    data: Vec<f64>,
+    data: Vec<T>,
     rows: usize,
     cols: usize,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
+) -> PyResult<Bound<'py, PyArray2<T>>> {
     let array = Array2::from_shape_vec((rows, cols), data)
         .map_err(|err| PyValueError::new_err(format!("invalid output shape: {err}")))?;
     Ok(array.into_pyarray_bound(py))
@@ -237,24 +237,6 @@ fn usize_vec_to_i64(values: &[usize]) -> PyResult<Vec<i64>> {
         .iter()
         .map(|&v| i64::try_from(v).map_err(|_| PyValueError::new_err("index exceeds i64 range")))
         .collect()
-}
-
-fn usize_vec_to_pyarray1<'py>(
-    py: Python<'py>,
-    values: &[usize],
-) -> PyResult<Bound<'py, PyArray1<i64>>> {
-    Ok(Array1::from_vec(usize_vec_to_i64(values)?).into_pyarray_bound(py))
-}
-
-fn usize_vec_to_pyarray2<'py>(
-    py: Python<'py>,
-    values: &[usize],
-    rows: usize,
-    cols: usize,
-) -> PyResult<Bound<'py, PyArray2<i64>>> {
-    let array = Array2::from_shape_vec((rows, cols), usize_vec_to_i64(values)?)
-        .map_err(|err| PyValueError::new_err(format!("invalid output shape: {err}")))?;
-    Ok(array.into_pyarray_bound(py))
 }
 
 macro_rules! py_dict_set {
@@ -690,11 +672,11 @@ fn build_spur_i0_dict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let n_rho = out.rho_grid.len();
     let mesh_exc = match out.mesh_exceedances.as_deref() {
-        Some(v) => usize_vec_to_pyarray2(py, v, n_rho, n_y)?.into_any(),
+        Some(v) => vec_to_pyarray2(py, usize_vec_to_i64(v)?, n_rho, n_y)?.into_any(),
         None => py.None().into_bound(py),
     };
     let max_exc = match out.max_exceedance_count.as_deref() {
-        Some(v) => usize_vec_to_pyarray1(py, v)?.into_any(),
+        Some(v) => vec_to_pyarray1(py, usize_vec_to_i64(v)?).into_any(),
         None => py.None().into_bound(py),
     };
     let pv_mat = vec_to_pyarray2(py, out.pvalue_mat, n_rho, n_y)?;
@@ -702,33 +684,27 @@ fn build_spur_i0_dict<'py>(
     let rho_grid = vec_to_pyarray1(py, out.rho_grid);
     let mr_norm = vec_to_pyarray1(py, out.mesh_rates_norm);
     let mr_phys = vec_to_pyarray1(py, out.mesh_rates_phys);
-    let mr_exact = out.mesh_is_exact_limit;
-    let worst = out.worst_mesh_index;
-    let (cstar_n, cstar_p, ref_inf) = (
-        out.reference_c_star_norm,
-        out.reference_c_star_phys,
-        out.reference_is_exact_limit,
-    );
     let ms_dict = mesh_summary_dict(py, &out.mesh_summary)?;
-    let (diam, du, ru) = (
+    let d = py_spur_common_dict!(
+        py,
+        out,
         out.mesh_summary.diameter,
         out.mesh_summary.distance_units,
-        out.mesh_summary.rate_units,
-    );
-    let d = py_spur_common_dict!(py, out, diam, du, ru)?;
+        out.mesh_summary.rate_units
+    )?;
     py_dict_set!(d;
         "pvalue_mat" => pv_mat,
         "cvalue_mat" => cv_mat,
         "rho_grid" => rho_grid,
         "mesh_rates_norm" => mr_norm,
         "mesh_rates_phys" => mr_phys,
-        "mesh_is_exact_limit" => mr_exact,
+        "mesh_is_exact_limit" => out.mesh_is_exact_limit,
         "mesh_exceedances" => mesh_exc,
         "max_exceedance_count" => max_exc,
-        "worst_mesh_index" => worst,
-        "reference_c_star_norm" => cstar_n,
-        "reference_c_star_phys" => cstar_p,
-        "reference_is_exact_limit" => ref_inf,
+        "worst_mesh_index" => out.worst_mesh_index,
+        "reference_c_star_norm" => out.reference_c_star_norm,
+        "reference_c_star_phys" => out.reference_c_star_phys,
+        "reference_is_exact_limit" => out.reference_is_exact_limit,
         "mesh_summary" => ms_dict,
     );
     Ok(d)
@@ -736,27 +712,18 @@ fn build_spur_i0_dict<'py>(
 
 fn build_spur_i1_dict<'py>(py: Python<'py>, out: SpurI1Output) -> PyResult<Bound<'py, PyDict>> {
     let exc = match out.exceedance_count.as_deref() {
-        Some(v) => usize_vec_to_pyarray1(py, v)?.into_any(),
+        Some(v) => vec_to_pyarray1(py, usize_vec_to_i64(v)?).into_any(),
         None => py.None().into_bound(py),
     };
-    let (c_ref_n, c_ref_p, c_a_n, c_a_p, avc, alt_inf) = (
-        out.c_ref_norm,
-        out.c_ref_phys,
-        out.c_a_norm,
-        out.c_a_phys,
-        out.achieved_avc,
-        out.alternative_is_exact_limit,
-    );
-    let (diam, du, ru) = (out.diameter, out.distance_units, out.rate_units);
-    let d = py_spur_common_dict!(py, out, diam, du, ru)?;
+    let d = py_spur_common_dict!(py, out, out.diameter, out.distance_units, out.rate_units)?;
     py_dict_set!(d;
         "exceedance_count" => exc,
-        "c_ref_norm" => c_ref_n,
-        "c_ref_phys" => c_ref_p,
-        "c_a_norm" => c_a_n,
-        "c_a_phys" => c_a_p,
-        "achieved_avc" => avc,
-        "alternative_is_exact_limit" => alt_inf,
+        "c_ref_norm" => out.c_ref_norm,
+        "c_ref_phys" => out.c_ref_phys,
+        "c_a_norm" => out.c_a_norm,
+        "c_a_phys" => out.c_a_phys,
+        "achieved_avc" => out.achieved_avc,
+        "alternative_is_exact_limit" => out.alternative_is_exact_limit,
     );
     Ok(d)
 }
