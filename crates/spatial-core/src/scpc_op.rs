@@ -417,7 +417,8 @@ fn certify_two_group_ols_zero(
     if locations.distinct_count() != 2 {
         return None;
     }
-    let constant = (0..2).find(|&j| x[j] != 0.0 && x.chunks_exact(2).all(|row| row[j] == x[j]))?;
+    let (rows, _) = x.as_chunks::<2>();
+    let constant = (0..2).find(|&j| x[j] != 0.0 && rows.iter().all(|row| row[j] == x[j]))?;
     let slope = 1 - constant;
     let constant_bread = bread[2 * col_j + constant];
     let slope_bread = bread[2 * col_j + slope];
@@ -425,7 +426,7 @@ fn certify_two_group_ols_zero(
         return None;
     }
     let mut groups = [Vec::new(), Vec::new()];
-    for (i, row) in x.chunks_exact(2).enumerate() {
+    for (i, row) in rows.iter().enumerate() {
         let site = common.cluster_id.map_or(i, |ids| ids[i]);
         groups[locations.ids[site]].push(row[slope]);
     }

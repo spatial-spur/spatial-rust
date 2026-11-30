@@ -13,6 +13,7 @@ workspace = true
 portable = ["dep:faer"]
 
 [dependencies]
+bilby = "0.3.0"
 faer = { version = "0.24", default-features = false, features = ["std"], optional = true }
 rand = { version = "0.8.8", default-features = false, features = ["std"] }
 rand_chacha = { version = "0.3.1", default-features = false }

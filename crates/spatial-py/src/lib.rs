@@ -18,7 +18,6 @@ use spatial_core::{
     SpurHalfLifePointRequest, SpurHalfLifeRequest, SpurI0Output, SpurI1Output, SpurPipelineRequest,
     SpurRequest, SpurTransformKind, SpurTransformRequest,
 };
-use std::mem::align_of;
 
 // PyO3 0.22's exception macro checks its own `gil-refs` feature in the caller.
 #[allow(unexpected_cfgs)]
@@ -173,9 +172,7 @@ impl<'py> NumpyInput<'py> {
         kwargs.set_item("requirements", reqs)?;
         let aligned = self.require.call((raw_arr,), Some(&kwargs))?;
         let arr: PyReadonlyArray1<'py, i64> = aligned.extract()?;
-        if !arr.is_empty()
-            && (!arr.is_c_contiguous() || (arr.data() as usize) % align_of::<i64>() != 0)
-        {
+        if !arr.is_empty() && (!arr.is_c_contiguous() || !arr.data().is_aligned()) {
             return Err(PyValueError::new_err(format!(
                 "{name} must be aligned and C-contiguous"
             )));
@@ -203,7 +200,7 @@ fn copy_finite_f64<D: Dimension>(
     if arr.is_empty() {
         return Ok(Vec::new());
     }
-    if !arr.is_c_contiguous() || (arr.data() as usize) % align_of::<f64>() != 0 {
+    if !arr.is_c_contiguous() || !arr.data().is_aligned() {
         return Err(PyValueError::new_err(format!(
             "{name} must be aligned and C-contiguous"
         )));

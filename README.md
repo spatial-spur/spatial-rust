@@ -14,7 +14,7 @@ implements methods version 0.6.0. Python, R, and Stata fit models in their own r
 
 Python wheels include the native library. Install the source checkout as
 `pip install ".[pyfixest]"` if you use PyFixest. R installs need Cargo, Rust
-1.85 or newer, and R’s normal compilation tools. The R release archive includes
+1.93 or newer, and R’s normal compilation tools. The R release archive includes
 locked Rust dependencies for offline compilation. Stata bundles contain one
 platform-specific plugin shared by every command.
 

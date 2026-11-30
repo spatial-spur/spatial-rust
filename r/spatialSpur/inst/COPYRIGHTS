@@ -46,6 +46,7 @@ Cargo packages and their declared licenses
 ==========================================
 autocfg 1.5.1 | Apache-2.0 OR MIT
   Cargo authors: Josh Stone
+bilby 0.3.0 | MIT OR Apache-2.0
 bitflags 2.13.2 | MIT OR Apache-2.0
   Cargo authors: The Rust Project Developers
 bytemuck 1.25.2 | Zlib OR Apache-2.0 OR MIT

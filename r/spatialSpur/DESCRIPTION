@@ -23,5 +23,5 @@ Encoding: UTF-8
 Depends: R (>= 4.2)
 Imports: stats, utils
 Suggests: fixest (>= 0.14.0)
-SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.85), GNU make
+SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.93), GNU make
 NeedsCompilation: yes

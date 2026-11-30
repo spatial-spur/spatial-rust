@@ -1,10 +1,9 @@
 //! Gaussian rejection probabilities, error-aware integration, and bidirectional critical-value calibration.
 
 use crate::linalg::{log1p_exp, EigenWorkspace, PreparedCovariance, RejectionOutcome, TailKind};
-use crate::quadrature::RULE;
 use crate::CoreError;
+use bilby::{AdaptiveIntegrator, GKPair};
 use std::f64::consts::{FRAC_2_PI, FRAC_PI_2};
-use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug)]
 struct ProbabilityEval {
@@ -43,96 +42,48 @@ fn complement_integrand(sin2: f64, denom: f64, ratios: &[f64], scale: f64) -> f6
     deficit / ((1.0 + product.sqrt()) * denom)
 }
 
-fn panel(f: &impl Fn(f64, f64) -> f64, left: f64, right: f64) -> f64 {
-    const HALF: f64 = FRAC_PI_2 * 0.5;
-    type Rule = [(f64, f64, f64); RULE.len()];
-    static COMMON: OnceLock<[Rule; 3]> = OnceLock::new();
-    let index = match (left, right) {
-        (0.0, FRAC_PI_2) => Some(0),
-        (0.0, HALF) => Some(1),
-        (HALF, FRAC_PI_2) => Some(2),
-        _ => None,
-    };
-    if let Some(index) = index {
-        let rules = COMMON.get_or_init(|| {
-            [(0.0, FRAC_PI_2), (0.0, HALF), (HALF, FRAC_PI_2)].map(|(lo, hi)| {
-                RULE.map(|(node, weight)| {
-                    let (sin, cos) = (lo + (hi - lo) * node).sin_cos();
-                    (sin * sin, cos * cos, (hi - lo) * weight)
-                })
-            })
-        });
-        return rules[index]
-            .iter()
-            .map(|&(sin2, cos2, weight)| weight * f(sin2, cos2))
-            .sum();
-    }
-    let width = right - left;
-    width
-        * RULE
-            .iter()
-            .map(|&(node, weight)| {
-                let (sin, cos) = (left + width * node).sin_cos();
-                weight * f(sin * sin, cos * cos)
-            })
-            .sum::<f64>()
-}
-
-const MAX_INTEGRATION_DEPTH: u8 = 20;
-
-fn adaptive(
+fn integrate(
     f: &impl Fn(f64, f64) -> f64,
-    lo: f64,
-    hi: f64,
-    whole: f64,
-    tol: f64,
     rel_scale: f64,
-    depth: u8,
+    split_end: bool,
 ) -> Result<(f64, f64), CoreError> {
-    let mid = 0.5 * (lo + hi);
-    if mid == lo || mid == hi {
-        return Err(CoreError::numerical_accuracy(
-            "SCPC adaptive quadrature interval collapsed before meeting accuracy tolerance",
-        ));
-    }
-    let left = panel(f, lo, mid);
-    let right = panel(f, mid, hi);
-    let sum = left + right;
-    let diff = (sum - whole).abs();
-    let req_tol = tol.max(1e-11 * rel_scale * whole.abs());
-    if !sum.is_finite() {
-        return Err(CoreError::numerical_accuracy(
-            "SCPC adaptive quadrature produced a non-finite integral",
-        ));
-    }
-    if diff <= req_tol {
-        return Ok((sum, diff));
-    }
-    if depth >= MAX_INTEGRATION_DEPTH {
-        return Err(CoreError::numerical_accuracy("SCPC adaptive quadrature reached maximum recursion depth without meeting tolerance").with_message(format!(
-            "SCPC probability quadrature did not meet accuracy tolerance {req_tol:.3e} (remaining diff {diff:.3e}) at recursion depth {MAX_INTEGRATION_DEPTH}."
-        )));
-    }
-    let (l_val, l_err) = adaptive(f, lo, mid, left, tol * 0.5, rel_scale, depth + 1)?;
-    let (r_val, r_err) = adaptive(f, mid, hi, right, tol * 0.5, rel_scale, depth + 1)?;
-    Ok((l_val + r_val, l_err + r_err))
-}
-
-fn integrate(f: &impl Fn(f64, f64) -> f64, rel_scale: f64) -> Result<(f64, f64), CoreError> {
-    let whole = panel(f, 0.0, FRAC_PI_2);
-    if !whole.is_finite() {
-        return Err(CoreError::numerical_accuracy(
-            "SCPC quadrature initial panel produced non-finite value",
-        ));
-    }
-    let est = whole.abs() * FRAC_2_PI;
-    let tolerance = if est < 1e-8 {
-        (1e-8 * whole.abs()).max(f64::MIN_POSITIVE) * rel_scale
-    } else {
-        (1e-11 / FRAC_2_PI) * rel_scale
+    let evaluate = |theta: f64| {
+        let (sin, cos) = theta.sin_cos();
+        f(sin * sin, cos * cos)
     };
-    let (val, err) = adaptive(f, 0.0, FRAC_PI_2, whole, tolerance, rel_scale, 0)?;
-    Ok((val * FRAC_2_PI, err * FRAC_2_PI))
+    // Seed smaller panels near the endpoint, where small denominator modes can
+    // change the integrand too close to the boundary for the initial panel.
+    // The caller requests these splits when a mode lies below the squared
+    // angular scale 1/16, in units scaled for the selected integrand.
+    let breaks = [FRAC_PI_2 - 1.0 / 64.0, FRAC_PI_2 - 1.0 / 4096.0];
+    let run = |config: &AdaptiveIntegrator| {
+        if split_end {
+            config.integrate_with_breaks(0.0, FRAC_PI_2, &breaks, evaluate)
+        } else {
+            config.integrate(0.0, FRAC_PI_2, evaluate)
+        }
+        .map_err(|error| {
+            CoreError::numerical_accuracy("SCPC probability quadrature failed")
+                .with_message(error.to_string())
+        })
+    };
+    let adaptive = AdaptiveIntegrator::default()
+        .with_pair(GKPair::G10K21)
+        .with_max_evals(4096)
+        .with_abs_tol((1e-11 / FRAC_2_PI) * rel_scale)
+        .with_rel_tol(0.0);
+    let ordinary = run(&adaptive)?;
+    let result = if ordinary.value.abs() * FRAC_2_PI < 1e-8 {
+        run(&adaptive.with_abs_tol(0.0).with_rel_tol(1e-8 * rel_scale))?
+    } else {
+        ordinary
+    };
+    if !result.is_converged() || !result.value.is_finite() || !result.error_estimate.is_finite() {
+        return Err(CoreError::numerical_accuracy(
+            "SCPC probability quadrature did not meet accuracy tolerance",
+        ));
+    }
+    Ok((result.value * FRAC_2_PI, result.error_estimate * FRAC_2_PI))
 }
 
 pub(super) struct CriticalSolution {
@@ -231,16 +182,19 @@ impl ProbabilityWorkspace {
             ));
         }
         let (raw_prob, err_est) = if scale < 0.0625 {
+            // Reflect the complementary integrand to put its narrow features near the split endpoint.
             let root_scale = scale.sqrt();
             let (deficit, def_err) = integrate(
-                &|sin2, cos2| complement_integrand(sin2, cos2 + scale * sin2, &self.ratios, scale),
+                &|cos2, sin2| complement_integrand(sin2, cos2 + scale * sin2, &self.ratios, scale),
                 rel_tol_scale,
+                self.ratios.iter().any(|&ratio| ratio < scale / 256.0),
             )?;
             (1.0 - root_scale * deficit, root_scale * def_err)
         } else {
             integrate(
                 &|_, cos2| angular_product(cos2, &self.ratios, &self.logs),
                 rel_tol_scale,
+                self.ratios.iter().any(|&ratio| ratio < 1.0 / 256.0),
             )?
         };
 
@@ -521,5 +475,49 @@ impl ProbabilityWorkspace {
             bracket: [cv0 * root_q, cv1 * root_q],
             max_index: final_idx,
         })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gaussian_quadrature_resolves_endpoint_layers() {
+    // Independent angular integrals for a tail and a near-one complement.
+    for (denominator, cv, expected) in [
+        (
+            &[
+                1.7681250201191416e-5,
+                0.00045122873572301997,
+                171236379.1849026,
+            ][..],
+            0.001682501733308733,
+            0.028895366185194546,
+        ),
+        (
+            &[
+                1.2001471265864094e-5,
+                4.221752730850807e-11,
+                1.8070460395852287e-6,
+                2.2971087955809527e-11,
+                52225.01363764368,
+            ][..],
+            1.45268925693435e-6,
+            0.9997886549339179,
+        ),
+    ] {
+        let width = 1 + denominator.len();
+        let mut omega = vec![0.0; width * width];
+        for (i, value) in std::iter::once(1.0)
+            .chain(denominator.iter().copied())
+            .enumerate()
+        {
+            omega[i * width + i] = value;
+        }
+        let probability = ProbabilityWorkspace::new(width - 1)
+            .evaluate(&omega, width, cv)
+            .unwrap();
+        assert!(
+            (probability - expected).abs() < 1e-11,
+            "{probability} != {expected}"
+        );
     }
 }

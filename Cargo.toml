@@ -12,7 +12,7 @@ default-members = [
 ]
 
 [workspace.package]
-rust-version = "1.85"
+rust-version = "1.93"
 
 [workspace.lints.clippy]
 redundant_clone = "warn"

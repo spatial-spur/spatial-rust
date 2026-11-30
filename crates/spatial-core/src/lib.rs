@@ -12,7 +12,6 @@ pub mod mesh;
 mod neighbors;
 pub mod nystrom;
 pub mod preparation;
-mod quadrature;
 pub mod rng;
 mod scpc_op;
 pub mod spur_op;

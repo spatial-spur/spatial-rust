@@ -665,7 +665,9 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
     save_macro("_native_dist_units", out.distance_units.as_str())?;
     let mut data = vec![f64::INFINITY; HALF_LIFE_COMPONENT_ROWS * 4];
     for ((row, comp), &[lo, hi]) in data
-        .chunks_exact_mut(4)
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
         .zip(&out.component_details)
         .zip(&bounds)
     {

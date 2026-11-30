@@ -425,7 +425,7 @@ fn randomized_scpc_coefficient_results() {
             let cutoffs = full.scpccvs.as_deref().unwrap();
             assert_eq!(full.scpcstats.len(), 12);
             assert_eq!(cutoffs.len(), 8);
-            for (j, row) in full.scpcstats.chunks_exact(6).enumerate() {
+            for (j, row) in full.scpcstats.as_chunks::<6>().0.iter().enumerate() {
                 let cv = full.critical_95[j];
                 assert_eq!(&row[..3], &unconditional.scpcstats[j * 6..j * 6 + 3]);
                 assert!((unconditional.scpcstats[j * 6 + 3]..=1.0).contains(&row[3]));
@@ -476,7 +476,10 @@ fn randomized_regression_scores_match_orthogonal_projection() {
 
         // The first three instrument columns are orthogonal, with norm sqrt(n).
         let mut projection = [[0.0; 3]; 3];
-        for (z, x) in instruments.chunks_exact(width).zip(design.chunks_exact(3)) {
+        for (z, x) in instruments
+            .chunks_exact(width)
+            .zip(design.as_chunks::<3>().0.iter())
+        {
             for j in 0..3 {
                 for k in 0..3 {
                     projection[j][k] += z[j] * x[k] / n as f64;

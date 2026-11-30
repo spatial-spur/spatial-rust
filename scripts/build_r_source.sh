@@ -27,7 +27,7 @@ resolver = "2"
 members = ["crates/spatial-core", "crates/spatial-r"]
 
 [workspace.package]
-rust-version = "1.85"
+rust-version = "1.93"
 
 [workspace.lints.clippy]
 redundant_clone = "warn"

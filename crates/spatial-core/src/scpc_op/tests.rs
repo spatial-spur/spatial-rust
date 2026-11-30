@@ -687,7 +687,13 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         [1.5473280763431876, 0.09650902048915827, 16.032989128897157],
         [-0.6589528089605742, 0.10738682321940547, -6.13625386435211],
     ];
-    for (row, expected) in out_euclid.scpcstats.chunks_exact(6).zip(expected_stats) {
+    for (row, expected) in out_euclid
+        .scpcstats
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .zip(expected_stats)
+    {
         for (got, exp) in row.iter().zip(expected) {
             assert!(
                 (got - exp).abs() <= 1e-3 * exp.abs().max(1.0),
@@ -905,7 +911,7 @@ fn exact_scpc_matches_release_score_statistics_bench_1000() {
         [1.745699446088806, 0.0697326838936868, 25.03416401913148],
         [-0.9039531747843945, 0.037101498337623266, -24.3643306951765],
     ];
-    for (row, expected) in out.scpcstats.chunks_exact(6).zip(expected_stats) {
+    for (row, expected) in out.scpcstats.as_chunks::<6>().0.iter().zip(expected_stats) {
         assert!((row[0] - expected[0]).abs() < 1e-12);
         for (got, exp) in row.iter().zip(expected) {
             assert!(
@@ -1734,8 +1740,10 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
         assert!((out_1.cvfin - out_4.cvfin).abs() < 1e-12);
         for (row1, row4) in out_1
             .scpcstats
-            .chunks_exact(6)
-            .zip(out_4.scpcstats.chunks_exact(6))
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .zip(out_4.scpcstats.as_chunks::<6>().0.iter())
         {
             assert!(row1[1] > 0.0 && row1[4] < row1[0] && row1[0] < row1[5]);
             assert!(row1[3] >= 0.0 && row1[3] <= 1.0);

@@ -90,24 +90,19 @@ pub(crate) fn exp_scaled(input: &[f64], scale: f64, output: &mut [f64]) {
     }
     #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
     {
-        let mut in_chunks = input.chunks_exact(8);
-        let mut out_chunks = output.chunks_exact_mut(8);
-        for (ich, och) in (&mut in_chunks).zip(&mut out_chunks) {
-            let z = <[f64; 8]>::try_from(ich).unwrap().map(|x| scale * x);
+        let (in_chunks, in_tail) = input.as_chunks::<8>();
+        let (out_chunks, out_tail) = output.as_chunks_mut::<8>();
+        for (ich, och) in in_chunks.iter().zip(out_chunks) {
+            let z = ich.map(|x| scale * x);
             // A bitwise reduction can vectorize the independent lane comparisons.
             let fast_ok = z.iter().fold(true, |good, x| good & (x.abs() <= 700.0));
-            let values = if fast_ok {
+            *och = if fast_ok {
                 fast_exp_block8(z)
             } else {
                 z.map(f64::exp)
             };
-            och.copy_from_slice(&values);
         }
-        for (value, distance) in out_chunks
-            .into_remainder()
-            .iter_mut()
-            .zip(in_chunks.remainder())
-        {
+        for (value, distance) in out_tail.iter_mut().zip(in_tail) {
             *value = (scale * distance).exp();
         }
     }

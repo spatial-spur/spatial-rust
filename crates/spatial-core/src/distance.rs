@@ -185,7 +185,9 @@ impl<'a> Distances<'a> {
                 let lat_idx = usize::from(metric.is_lon_first());
                 Some(
                     coordinates
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|row| GeographicPoint::new(row[lat_idx], row[1 - lat_idx]))
                         .collect::<Result<_, _>>()?,
                 )
