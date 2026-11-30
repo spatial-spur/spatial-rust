@@ -87,6 +87,13 @@ pub fn avg_correlation(c: f64, distances: &[f64]) -> f64 {
 
 /// Fraction of zero-distance pairs in `distances` (co-location correlation floor).
 pub fn correlation_floor(distances: &[f64]) -> Result<f64, CoreError> {
+    scan_pair_distances(distances, |_| {})
+}
+
+fn scan_pair_distances(
+    distances: &[f64],
+    mut visit_positive: impl FnMut(f64),
+) -> Result<f64, CoreError> {
     if distances.is_empty() {
         return Err(CoreError::invalid_input(
             "at least two locations are required",
@@ -101,6 +108,8 @@ pub fn correlation_floor(distances: &[f64]) -> Result<f64, CoreError> {
         }
         if d == 0.0 {
             zeros += 1;
+        } else {
+            visit_positive(d);
         }
     }
     Ok(zeros as f64 / distances.len() as f64)
@@ -108,7 +117,23 @@ pub fn correlation_floor(distances: &[f64]) -> Result<f64, CoreError> {
 
 /// Evaluate strictly-positive pair sums `(sum_{d>0} term(c, d), sum_{d>0} d * exp(-c * d))`
 /// without including `d == 0` co-located pairs in exponential accumulation.
-pub(crate) fn eval_positive_pair_chunk(
+fn sum_positive_pairs(distances: impl Iterator<Item = f64>, c: f64, near_one: bool) -> (f64, f64) {
+    distances
+        .filter(|&d| d > 0.0)
+        .fold((0.0, 0.0), |(mass, slope), d| {
+            let x = -c * d;
+            let (term, density) = if near_one {
+                let m1 = x.exp_m1();
+                (m1, 1.0 + m1)
+            } else {
+                let e = x.exp();
+                (e, e)
+            };
+            (mass + term, slope + d * density)
+        })
+}
+
+fn eval_positive_pair_chunk(
     distances: &[f64],
     c: f64,
     near_one: bool,
@@ -116,16 +141,7 @@ pub(crate) fn eval_positive_pair_chunk(
     exp_buf: &mut Vec<f64>,
 ) -> (f64, f64) {
     if near_one {
-        return distances
-            .iter()
-            .fold((0.0, 0.0), |(delta_sum, slope_sum), &d| {
-                if d == 0.0 {
-                    (delta_sum, slope_sum)
-                } else {
-                    let m1 = (-c * d).exp_m1();
-                    (delta_sum + m1, slope_sum + d * (1.0 + m1))
-                }
-            });
+        return sum_positive_pairs(distances.iter().copied(), c, near_one);
     }
     pos_buf.clear();
     pos_buf.extend(distances.iter().copied().filter(|&d| d > 0.0));
@@ -390,33 +406,17 @@ pub(crate) fn solve_decay_analytic(
 /// slice of pairwise distances (physical or normalized).
 pub fn solve_c0_from_avc(distances: &[f64], target_avc: f64) -> Result<f64, CoreError> {
     check_native_process()?;
-    if distances.is_empty() {
-        return Err(CoreError::invalid_input(
-            "at least two locations are required",
-        ));
-    }
-    let mut zeros = 0usize;
     let mut max_d = 0.0_f64;
     let mut min_pos_d = f64::INFINITY;
-    for &d in distances {
-        if !d.is_finite() || d < 0.0 {
-            return Err(CoreError::invalid_input(
-                "distances must be finite and nonnegative",
-            ));
-        }
-        if d == 0.0 {
-            zeros += 1;
-        } else {
-            max_d = max_d.max(d);
-            min_pos_d = min_pos_d.min(d);
-        }
-    }
+    let floor = scan_pair_distances(distances, |d| {
+        max_d = max_d.max(d);
+        min_pos_d = min_pos_d.min(d);
+    })?;
     if max_d == 0.0 {
         return Err(CoreError::calibration(
             "all site pairs are co-located; positive distance required",
         ));
     }
-    let floor = zeros as f64 / distances.len() as f64;
     let (c, _, _, _, _) = solve_decay_analytic(
         target_avc,
         floor,
@@ -453,25 +453,8 @@ pub(crate) fn calibrate_geometry(
                     cache, rate, target_avc, floor, near_one,
                 );
             }
-            let eval_row = |i: usize| {
-                let mut mass = 0.0_f64;
-                let mut slope = 0.0_f64;
-                for j in 0..i {
-                    let d = geom.dist_norm(i, j);
-                    if d > 0.0 {
-                        if near_one {
-                            let m1 = (-rate * d).exp_m1();
-                            mass += m1;
-                            slope += d * (1.0 + m1);
-                        } else {
-                            let e = (-rate * d).exp();
-                            mass += e;
-                            slope += d * e;
-                        }
-                    }
-                }
-                (mass, slope)
-            };
+            let eval_row =
+                |i| sum_positive_pairs((0..i).map(|j| geom.dist_norm(i, j)), rate, near_one);
             let sums: Vec<_> = collect_mapped(1..n, use_parallel() && n >= 64, eval_row);
             reduce_pair_sums(sums, total_pairs, target_avc, floor, near_one)
         },
