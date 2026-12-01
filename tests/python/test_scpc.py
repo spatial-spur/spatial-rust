@@ -429,3 +429,20 @@ def test_pyfixest_ordinary_factor_i_matches_C_while_varying_slopes_fail():
     fit_slope._has_varying_slopes = True
     with pytest.raises(ValueError, match="varying-slope"):
         scpc(fit_slope, d, **opts)
+
+
+def test_numeric_matrix_rejects_complex_boolean_and_nullable_na():
+    d = fixture(24)
+    fit = smf.ols("y ~ x", d).fit()
+    complex_coords = d[["a", "b"]].to_numpy().astype(np.complex128) + 1j
+    with pytest.raises((TypeError, ValueError), match="numeric"):
+        scpc(fit, coords=complex_coords, nthreads=1)
+    bool_coords = np.column_stack([np.arange(len(d)) % 2 == 0, np.arange(len(d)) % 3 == 0])
+    with pytest.raises((TypeError, ValueError), match="numeric"):
+        scpc(fit, coords=bool_coords, nthreads=1)
+    nullable_coords = pd.DataFrame(
+        {"a": pd.array(d["a"], dtype="Float64"), "b": pd.array(d["b"], dtype="Float64")}
+    )
+    nullable_coords.loc[0, "a"] = pd.NA
+    with pytest.raises(ValueError, match="missing or non-finite"):
+        scpc(fit, coords=nullable_coords, nthreads=1)

@@ -622,6 +622,15 @@ def spurhalflife_point(
     out = _halflife(
         var, data, spatial, q, nrep, level, normdist, seed, draws, runtime, h0_args=(h0,)
     )
+    sim = out["simulation"]
+    _warn_spur_inference(
+        sim.q,
+        sim.inference_draws,
+        [],
+        level=out["level"],
+        all_directions=bool(out["basis_metadata"]["all_positive_directions_used"]),
+        advisories=out["advisories"],
+    )
     out["advisories"] = tuple(out["advisories"])
     return HalfLifePointResult(observations=data.index.copy(), **out)
 

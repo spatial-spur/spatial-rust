@@ -504,3 +504,16 @@ def test_python_api_packaging_hygiene():
     res = spur("y ~ x", df, lon="lon", lat="lat", q=2, nrep=19, nrep_tune=19, seed=1, nthreads=1)
     assert str(res) == res.summary()
     assert "PipelineResult(" in repr(res)
+
+
+def test_spurhalflife_point_emits_advisory_warnings():
+    rng = np.random.default_rng(11)
+    d = pd.DataFrame(
+        {
+            "lon": rng.uniform(-100.0, -90.0, 24),
+            "lat": rng.uniform(30.0, 40.0, 24),
+            "y": rng.normal(size=24),
+        }
+    )
+    with pytest.warns(UserWarning, match="few spatial contrasts"):
+        spurhalflife_point("y", d, 0.25, lon="lon", lat="lat", q=4, nrep=120, seed=42, nthreads=1)

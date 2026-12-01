@@ -20,7 +20,34 @@ from spatial_spur import (
 )
 
 HERE = Path(__file__).resolve().parent
-TERMS = ["fracblack", "racseg", "segpov25", "fraccom15", "hipc", "gini", "incsh1", "tsr", "tsperc", "hsdrop", "scind", "fracrel", "crimer", "fracsm", "fracdiv", "fracmar", "loctr", "colpc", "coltui", "colgrad", "manshare", "chimp", "tlfpr", "migirate", "migorate", "fracfor"]
+TERMS = [
+    "fracblack",
+    "racseg",
+    "segpov25",
+    "fraccom15",
+    "hipc",
+    "gini",
+    "incsh1",
+    "tsr",
+    "tsperc",
+    "hsdrop",
+    "scind",
+    "fracrel",
+    "crimer",
+    "fracsm",
+    "fracdiv",
+    "fracmar",
+    "loctr",
+    "colpc",
+    "coltui",
+    "colgrad",
+    "manshare",
+    "chimp",
+    "tlfpr",
+    "migirate",
+    "migorate",
+    "fracfor",
+]
 GEO = {"lon": "lon", "lat": "lat", "nthreads": 1, "backend": "rust"}
 ARCHIVES = HERE / "fixtures"
 
@@ -59,7 +86,9 @@ def common_inputs(directory, full_chetty):
     half_raw = spurhalflife("y", common, q=6, draws=half_normals, normdist=False, **GEO)
     p_seeded = spur("y ~ x + x2", common, q=6, nrep=400, nrep_tune=250, seed=42, cvs=True, **GEO)
     half_seeded = spurhalflife("y", common, q=6, nrep=400, seed=42, normdist=True, **GEO)
-    half_pt_seeded = spurhalflife_point("y", common, 0.25, q=6, nrep=400, seed=42, normdist=True, **GEO)
+    half_pt_seeded = spurhalflife_point(
+        "y", common, 0.25, q=6, nrep=400, seed=42, normdist=True, **GEO
+    )
     diagnostic = pd.DataFrame(
         [(name, t.lr, t.pvalue, t.ha_param, *t.cvalue) for name, t in p.tests.items()]
         + [
@@ -70,15 +99,11 @@ def common_inputs(directory, full_chetty):
     )
     cvs_df = pd.concat(
         [
-            pd.DataFrame(
-                p.levels.scpccvs, columns=["cv32", "cv10", "cv05", "cv01"]
-            ).assign(
+            pd.DataFrame(p.levels.scpccvs, columns=["cv32", "cv10", "cv05", "cv01"]).assign(
                 stage="levels",
                 term=[("_cons" if n == "Intercept" else n) for n in p.levels.coef_names],
             ),
-            pd.DataFrame(
-                p.transformed.scpccvs, columns=["cv32", "cv10", "cv05", "cv01"]
-            ).assign(
+            pd.DataFrame(p.transformed.scpccvs, columns=["cv32", "cv10", "cv05", "cv01"]).assign(
                 stage="adjusted",
                 term=[("_cons" if n == "Intercept" else n) for n in p.transformed.coef_names],
             ),
@@ -283,7 +308,9 @@ def main():
         np.testing.assert_allclose(
             half_seeded, matrix_seeded, rtol=2e-9, atol=1e-10, err_msg=f"{lang}-seeded"
         )
-        np.testing.assert_allclose(half_pt_p, float(pt_row[0]), rtol=1e-12, atol=1e-12, err_msg=f"{lang}-pt")
+        np.testing.assert_allclose(
+            half_pt_p, float(pt_row[0]), rtol=1e-12, atol=1e-12, err_msg=f"{lang}-pt"
+        )
         nn_other = read(work / f"tr_nn_{lang}.{extension}")["h_y"].to_numpy()
         iso_other = read(work / f"tr_iso_{lang}.{extension}")["h_y"].to_numpy()
         cl_other = read(work / f"tr_cl_{lang}.{extension}")["h_y"].to_numpy()

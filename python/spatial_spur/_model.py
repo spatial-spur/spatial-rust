@@ -39,7 +39,25 @@ class Sites:
 
 
 def numeric_matrix(values: Any, name: str, *, width: int | None = None) -> FloatMatrix:
-    matrix = np.asarray(values, dtype=float)
+    if isinstance(values, pd.DataFrame):
+        if not all(is_real_numeric_dtype(values[col]) for col in values.columns):
+            raise TypeError(f"{name} must contain real numeric values")
+        matrix = values.to_numpy(dtype=float, na_value=np.nan)
+    else:
+        raw = np.asarray(values)
+        if raw.dtype == object:
+            if any(isinstance(v, (bool, np.bool_, complex, np.complexfloating)) for v in raw.flat):
+                raise TypeError(f"{name} must contain real numeric values")
+            try:
+                matrix = np.asarray(
+                    [np.nan if pd.isna(v) else float(v) for v in raw.flat], dtype=float
+                ).reshape(raw.shape)
+            except (TypeError, ValueError) as exc:
+                raise TypeError(f"{name} must contain real numeric values") from exc
+        elif not is_real_numeric_dtype(raw):
+            raise TypeError(f"{name} must contain real numeric values")
+        else:
+            matrix = raw.astype(float, copy=False)
     if (
         matrix.ndim != 2
         or not matrix.shape[0]
@@ -149,13 +167,14 @@ def _extract_pyfixest(model) -> Fit:
         raise ValueError("SCPC accepts one unweighted PyFixest feols() or ordinary 2SLS fit")
     fml = str(getattr(model, "_fml", "") or "")
     fml_parts = fml.split("|")
-    if getattr(model, "_offset", None) is not None or getattr(model, "_has_offset", False) or re.search(
-        r"\boffset\s*\(", fml
+    if (
+        getattr(model, "_offset", None) is not None
+        or getattr(model, "_has_offset", False)
+        or re.search(r"\boffset\s*\(", fml)
     ):
         raise ValueError("SCPC does not support regression offsets")
-    if (
-        getattr(model, "_has_varying_slopes", False)
-        or (len(fml_parts) >= 2 and "[" in fml_parts[1])
+    if getattr(model, "_has_varying_slopes", False) or (
+        len(fml_parts) >= 2 and "[" in fml_parts[1]
     ):
         raise ValueError("SCPC does not support varying-slope absorbed effects")
     weights = getattr(model, "_weights", None)
@@ -262,8 +281,10 @@ def _same_series_values(left: pd.Series, right: pd.Series) -> bool:
         lv = left.to_numpy(dtype=float, na_value=np.nan)
         rv = right.to_numpy(dtype=float, na_value=np.nan)
         return bool(np.array_equal(lv, rv, equal_nan=True))
-    return left.reset_index(drop=True).astype(object).equals(
-        right.reset_index(drop=True).astype(object)
+    return (
+        left.reset_index(drop=True)
+        .astype(object)
+        .equals(right.reset_index(drop=True).astype(object))
     )
 
 
@@ -340,8 +361,7 @@ def align_frame(
         positions = supplied_keys.take(unique_positions).get_indexer(stored_keys)
         if (positions < 0).any():
             raise ValueError(
-                "Shared PyFixest rows do not uniquely match fitted observations; "
-                "supply row_id=..."
+                "Shared PyFixest rows do not uniquely match fitted observations; supply row_id=..."
             )
         positions = unique_positions[positions]
         labels = data.index.take(positions)
