@@ -130,6 +130,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'Windows' && 'x86_64-pc-windows-gnu' || '' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-vendor-filterer
@@ -137,6 +139,13 @@ jobs:
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           working-directory: r/spatialSpur
+      - name: Install the shell portability checker for CRAN checks
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v checkbashisms >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends devscripts
+          fi
       - name: Run spatial-r unit tests
         run: cargo test --release --locked -p spatial-r --lib
       - name: Build and offline-check CRAN R source archive
