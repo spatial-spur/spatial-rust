@@ -229,37 +229,25 @@ fn checked_matrix(name: &str, [rows, cols]: [c_int; 2], prefix: &str) -> Result<
     Ok(c_name)
 }
 
-/// Read a Stata matrix into a row-major `expected_rows x expected_cols` `Vec<f64>`.
-///
-/// Stata SPI v3 `SF_mat_el` uses 1-based row/col indices (`1..=rows`, `1..=cols`).
-pub fn read_matrix(
-    name: &str,
-    expected_rows: usize,
-    expected_cols: usize,
-) -> Result<Vec<f64>, String> {
-    let expected_rows_i32 = c_int::try_from(expected_rows).map_err(|_| {
-        format!("Stata matrix '{name}' expected rows {expected_rows} exceeds i32::MAX")
-    })?;
-    let expected_cols_i32 = c_int::try_from(expected_cols).map_err(|_| {
+/// Read a fitted coefficient row from a Stata matrix.
+pub fn read_matrix_row(name: &str, expected_cols: usize) -> Result<Vec<f64>, String> {
+    let cols = c_int::try_from(expected_cols).map_err(|_| {
         format!("Stata matrix '{name}' expected cols {expected_cols} exceeds i32::MAX")
     })?;
-    let c_name = checked_matrix(name, [expected_rows_i32, expected_cols_i32], "")?;
-    let total = expected_rows
-        .checked_mul(expected_cols)
-        .ok_or_else(|| format!("Stata matrix '{name}' size overflow"))?;
-    let mut out = vec![0.0; total];
-    for (r, row) in (1..=expected_rows_i32).zip(out.chunks_exact_mut(expected_cols)) {
-        for (c, cell) in (1..=expected_cols_i32).zip(row) {
-            let rc = unsafe { st_mat_el(c_name.as_ptr(), r, c, cell) };
-            if rc != STATA_OK {
-                return Err(format!("SF_mat_el failed for '{name}'[{r},{c}] (rc={rc})"));
-            }
-            if unsafe { st_is_missing(*cell) } != 0 || !cell.is_finite() {
-                return Err(format!(
-                    "missing or non-finite entry in matrix '{name}'[{r},{c}]"
-                ));
-            }
+    let c_name = checked_matrix(name, [1, cols], "")?;
+    let mut out = Vec::with_capacity(expected_cols);
+    for c in 1..=cols {
+        let mut value = 0.0;
+        let rc = unsafe { st_mat_el(c_name.as_ptr(), 1, c, &mut value) };
+        if rc != STATA_OK {
+            return Err(format!("SF_mat_el failed for '{name}'[1,{c}] (rc={rc})"));
         }
+        if unsafe { st_is_missing(value) } != 0 || !value.is_finite() {
+            return Err(format!(
+                "missing or non-finite entry in matrix '{name}'[1,{c}]"
+            ));
+        }
+        out.push(value);
     }
     Ok(out)
 }
@@ -494,7 +482,7 @@ mod tests {
         // test_stubs::st_row/st_col return 0, so dimension check rejects missing matrix
         let err = write_matrix("m", 2, 2, &[1.0, 2.0, 3.0, 4.0]).unwrap_err();
         assert!(err.contains("missing or empty"));
-        let err_read = read_matrix("m", usize::MAX, 1).unwrap_err();
+        let err_read = read_matrix_row("m", usize::MAX).unwrap_err();
         assert!(err_read.contains("i32::MAX"));
         assert!(save_scalar_or_missing("s", Some(f64::NAN)).is_err());
     }

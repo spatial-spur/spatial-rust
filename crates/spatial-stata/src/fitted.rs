@@ -11,7 +11,7 @@ use spatial_core::{
 };
 
 use crate::stata_spi::{
-    active_obs, plugin_var_count, read_matrix, read_var_matrix, save_macro, write_matrix,
+    active_obs, plugin_var_count, read_matrix_row, read_var_matrix, save_macro, write_matrix,
 };
 use crate::{
     cluster_coordinates, format_core_error, parse_bool_flag, parse_nthreads, parse_seed,
@@ -110,7 +110,7 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
         design.z.as_deref().map(|z| (z, design.z_cols)),
     )
     .map_err(format_core_error)?;
-    let estimates = read_matrix(estimates, 1, p)?;
+    let estimates = read_matrix_row(estimates, p)?;
     verify_normal_equations(
         &scores,
         &residuals,
