@@ -19,7 +19,7 @@ use crate::r_ffi::{
     make_scalar_bool, make_scalar_int, make_scalar_real, make_scalar_str, make_str_vec,
     make_unnamed_list, r_nil, ProtectGuard, RealMatrixView, SEXP,
 };
-use crate::{col_major_to_row_major, parse_r_index_slice, parse_r_nthreads, ScpcError};
+use crate::{parse_r_index_slice, parse_r_nthreads, ScpcError};
 
 unsafe fn wrap_call(body: impl FnOnce() -> Result<SEXP, ScpcError>) -> SEXP {
     let result = catch_unwind(AssertUnwindSafe(body));
@@ -585,9 +585,9 @@ unsafe fn resolve_r_spur_draws(
                 }
             }
             Ok(OwnedSpurDraws::SuppliedSeparate {
-                emat_inf: col_major_to_row_major(d_m.data, q, d_m.ncols)?,
+                emat_inf: d_m.row_major()?,
                 b_inf: d_m.ncols,
-                emat_tune: col_major_to_row_major(t_m.data, q, t_m.ncols)?,
+                emat_tune: t_m.row_major()?,
                 b_tune: t_m.ncols,
             })
         }
@@ -608,11 +608,35 @@ unsafe fn resolve_r_halflife_draws(
         Some(d_m) => {
             check_r_inference_draws(&d_m, q, nrep, "Half-life draws must have q rows")?;
             Ok(OwnedHalfLifeDraws::Supplied {
-                emat: col_major_to_row_major(d_m.data, q, d_m.ncols)?,
+                emat: d_m.row_major()?,
                 b: d_m.ncols,
             })
         }
     }
+}
+
+fn spur_matrix_cols(
+    matrix: &RealMatrixView<'_>,
+    n: usize,
+    name: &str,
+    expected: &str,
+) -> Result<usize, String> {
+    if matrix.nrows != n || matrix.ncols == 0 {
+        return Err(format!(
+            "{name} dimensions ({} x {}) incompatible with {expected} = {n}",
+            matrix.nrows, matrix.ncols
+        ));
+    }
+    Ok(matrix.ncols)
+}
+
+fn check_y_length(actual: usize, n: usize) -> Result<(), String> {
+    if actual != n {
+        return Err(format!(
+            "y length {actual} does not match coords rows n = {n}"
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -642,18 +666,11 @@ unsafe fn run_spur_test_r_impl(
 
     let n = coords.nrows;
     let d = coords.ncols;
-    if y.nrows != n || y.ncols == 0 {
-        return Err(format!(
-            "Y dimensions ({} x {}) incompatible with coords rows n = {n}",
-            y.nrows, y.ncols
-        )
-        .into());
-    }
-    let n_y = y.ncols;
+    let n_y = spur_matrix_cols(&y, n, "Y", "coords rows n")?;
     let metric = metric_from_latlong(latlong);
 
-    let coords_rm = col_major_to_row_major(coords.data, n, d)?;
-    let y_rm = col_major_to_row_major(y.data, n, n_y)?;
+    let coords_rm = coords.row_major()?;
+    let y_rm = y.row_major()?;
     let r_draws = resolve_r_spur_draws(
         q_usize,
         nrep_opt,
@@ -666,15 +683,8 @@ unsafe fn run_spur_test_r_impl(
         None => (None, 0usize),
         Some(xs) => {
             let xm = as_f64_matrix(xs, "x_in")?;
-            if xm.nrows != n || xm.ncols == 0 {
-                return Err(format!(
-                    "X_in dimensions ({} x {}) incompatible with n = {n}",
-                    xm.nrows, xm.ncols
-                )
-                .into());
-            }
-            let kx = xm.ncols;
-            (Some(col_major_to_row_major(xm.data, n, kx)?), kx)
+            let kx = spur_matrix_cols(&xm, n, "X_in", "n")?;
+            (Some(xm.row_major()?), kx)
         }
     };
 
@@ -714,7 +724,7 @@ pub unsafe extern "C" fn wrap__rust_canonical_lonlat(coords: SEXP) -> SEXP {
     wrap_call(|| {
         let coords = as_f64_matrix(coords, "coords")?;
         let (n, d) = (coords.nrows, coords.ncols);
-        let rows = col_major_to_row_major(coords.data, n, d)?;
+        let rows = coords.row_major()?;
         let canonical =
             spatial_core::distance::canonical_coordinates(&rows, n, d, Metric::GreatCircleLonLat)?;
         Ok(make_real_matrix_col_major_from_row_major(&canonical, n, d)?)
@@ -809,15 +819,9 @@ unsafe fn parse_r_hl_common(
     let level = as_f64(level, "level")?;
     let nthreads_usize = parse_r_nthreads(as_opt_i32(nthreads, "nthreads")?)?;
     let (n, d) = (coords.nrows, coords.ncols);
-    if y_slice.len() != n {
-        return Err(format!(
-            "y length {} does not match coords rows n = {n}",
-            y_slice.len()
-        )
-        .into());
-    }
+    check_y_length(y_slice.len(), n)?;
     let metric = metric_from_latlong(latlong);
-    let coords_rm = col_major_to_row_major(coords.data, n, d)?;
+    let coords_rm = coords.row_major()?;
     let r_draws = resolve_r_halflife_draws(q_usize, nrep_opt, seed_opt, draws)?;
     Ok(OwnedSpurHalfLifeRequest {
         coords: coords_rm,
@@ -928,25 +932,14 @@ pub unsafe extern "C" fn wrap__rust_run_spur_transform(
                     .into());
                 }
                 let dc = cm.ncols;
-                (
-                    Some(col_major_to_row_major(cm.data, n_usize, dc)?),
-                    dc,
-                    metric_from_latlong(latlong),
-                )
+                (Some(cm.row_major()?), dc, metric_from_latlong(latlong))
             }
         };
 
         let cluster_vec =
             parse_r_index_slice(cluster_slice, n_usize, "cluster_id", "observations")?;
-        let n_y = y.ncols;
-        if y.nrows != n_usize || n_y == 0 {
-            return Err(format!(
-                "Y dimensions ({} x {n_y}) incompatible with n = {n_usize}",
-                y.nrows
-            )
-            .into());
-        }
-        let y_rm = col_major_to_row_major(y.data, n_usize, n_y)?;
+        let n_y = spur_matrix_cols(&y, n_usize, "Y", "n")?;
+        let y_rm = y.row_major()?;
 
         let out = run_spur_transform_detailed(&SpurTransformRequest {
             coords: coords_rm.as_deref(),
@@ -1004,33 +997,13 @@ pub unsafe extern "C" fn wrap__rust_run_spur_pipeline(
 
         let n = coords.nrows;
         let d = coords.ncols;
-        if y_slice.len() != n {
-            return Err(format!(
-                "y length {} does not match coords rows n = {n}",
-                y_slice.len()
-            )
-            .into());
-        }
-        if x_in.nrows != n || x_in.ncols == 0 {
-            return Err(format!(
-                "X_in dimensions ({} x {}) incompatible with n = {n}",
-                x_in.nrows, x_in.ncols
-            )
-            .into());
-        }
-        if transform_vars.nrows != n || transform_vars.ncols == 0 {
-            return Err(format!(
-                "transform_vars dimensions ({} x {}) incompatible with n = {n}",
-                transform_vars.nrows, transform_vars.ncols
-            )
-            .into());
-        }
-        let k_x = x_in.ncols;
-        let n_tr = transform_vars.ncols;
+        check_y_length(y_slice.len(), n)?;
+        let k_x = spur_matrix_cols(&x_in, n, "X_in", "n")?;
+        let n_tr = spur_matrix_cols(&transform_vars, n, "transform_vars", "n")?;
         let metric = metric_from_latlong(latlong);
 
-        let coords_rm = col_major_to_row_major(coords.data, n, d)?;
-        let x_rm = col_major_to_row_major(x_in.data, n, k_x)?;
+        let coords_rm = coords.row_major()?;
+        let x_rm = x_in.row_major()?;
         let r_draws = resolve_r_spur_draws(
             q_usize,
             nrep_opt,
@@ -1039,7 +1012,7 @@ pub unsafe extern "C" fn wrap__rust_run_spur_pipeline(
             draws,
             tuning_draws,
         )?;
-        let tr_rm = col_major_to_row_major(transform_vars.data, n, n_tr)?;
+        let tr_rm = transform_vars.row_major()?;
 
         let out = run_spur_pipeline(&SpurPipelineRequest {
             coords: &coords_rm,
@@ -1134,7 +1107,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
                                 "a model matrix has the wrong number of observations".to_string()
                             );
                         }
-                        Ok((Some(col_major_to_row_major(m.data, n_obs, m.ncols)?), m.ncols))
+                        Ok((Some(m.row_major()?), m.ncols))
                     }
                 }
             };
@@ -1158,9 +1131,9 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             },
             _ => return Err("invalid SCPC method or approximation settings".into()),
         };
-        let coord_data = col_major_to_row_major(coords.data, n, d)?;
-        let obs_scores = col_major_to_row_major(scores.data, n_obs, p)?;
-        let bread_rows = col_major_to_row_major(bread.data, k, p)?;
+        let coord_data = coords.row_major()?;
+        let obs_scores = scores.row_major()?;
+        let bread_rows = bread.row_major()?;
         let model = ScpcPreparation {
             n_sites: n,
             n_obs,

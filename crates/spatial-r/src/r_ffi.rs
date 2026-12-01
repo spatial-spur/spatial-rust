@@ -120,6 +120,12 @@ pub struct RealMatrixView<'a> {
     pub ncols: usize,
 }
 
+impl RealMatrixView<'_> {
+    pub fn row_major(&self) -> Result<Vec<f64>, String> {
+        crate::col_major_to_row_major(self.data, self.nrows, self.ncols)
+    }
+}
+
 pub unsafe fn as_f64_matrix<'a>(sexp: SEXP, name: &str) -> Result<RealMatrixView<'a>, String> {
     if TYPEOF(sexp) != REALSXP as c_int || guard_call(|j| sp_r_is_matrix(sexp, j))? == 0 {
         return Err(format!(
@@ -310,7 +316,7 @@ pub unsafe fn call_residualizer(
     if view.nrows != nrows || view.ncols != ncols {
         return Err("host residualizer changed the dimensions of its input".to_string());
     }
-    crate::col_major_to_row_major(view.data, nrows, ncols)
+    view.row_major()
 }
 
 unsafe fn mk_charsxp(s: &str) -> Result<SEXP, String> {
