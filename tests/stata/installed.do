@@ -1,0 +1,355 @@
+clear all
+set more off
+args package plus
+sysdir set PLUS "`plus'"
+net install spatial_spur, from("`package'") replace
+
+mata:
+void spatial_spur_test_weights() {
+  real matrix X, W, V
+  real colvector y
+  real rowvector s
+  X = st_data(., "x"), J(st_nobs(),1,1)
+  y = st_data(., st_local("epsilon"))
+  W = st_matrix("W")
+  W = W[,2..cols(W)]
+  V = W' * ((X :* y) * invsym(quadcross(X,X)))
+  s = sqrt(st_nobs()/st_numscalar("n_q")) :* sqrt(colsum(V:^2))
+  assert(max(abs(s' - st_matrix("table")[,2])) < 1e-10)
+}
+end
+set obs 96
+set seed 9082
+gen double s_1 = runiform()
+gen double s_2 = runiform()
+gen int g = mod(_n, 8)
+gen int h = ceil(_n/16)
+gen double z = rnormal()
+gen double x = z + rnormal()
+gen double y = x + rnormal() + g + h
+gen byte h_yy = 7
+set varabbrev on
+
+local state `"`c(rngstate)'"'
+spurtest i0 y, q(4) nrep(200) backend(rust)
+assert "`r(backend)'" == "rust"
+assert "`r(calibration_status)'" != ""
+assert "`r(tuning_status)'" != ""
+assert `"`c(rngstate)'"' == `"`state'"'
+spurtest i0 y, q(4) nrep(80) nrep_tune(25) seed(3000000000) backend(rust)
+assert `"`c(rngstate)'"' == `"`state'"'
+spurhalflife y, q(4) nrep(200) h0(0.25) backend(rust) nthreads(1)
+assert inrange(r(p), 0, 1)
+assert "`r(bypass_reason)'" != ""
+assert `"`c(rngstate)'"' == `"`state'"'
+spurhalflife y, q(4) nrep(200) h0(inf) backend(rust) nthreads(1)
+assert r(t0) == 1
+assert "`r(bypass_reason)'" != ""
+gen double const = 1
+capture quietly spurtest i0 const, q(4) nrep(200)
+assert _rc == 198
+assert `"`c(rngstate)'"' == `"`state'"'
+drop const
+spurhalflife y, q(4) nrep(200) normdist backend(rust) nthreads(1)
+assert r(normdist) == 1
+assert r(n_components) > 0
+assert "`r(distance_units)'" == "input_units"
+assert "`r(status)'" != ""
+assert `"`c(rngstate)'"' == `"`state'"'
+
+scalar _native_tr_rank = 4123
+scalar _native_tr_iso_cnt = 5123
+scalar _native_pipe_rank = 6123
+spurtransform y, prefix(h_) replace transformation(nn) nthreads(1)
+assert r(isolated_count) == 0
+assert scalar(_native_tr_rank) == 4123 & scalar(_native_tr_iso_cnt) == 5123
+assert h_yy == 7
+assert !missing(h_y)
+spur y x, q(4) nrep(200) replace avc(.999) nthreads(1)
+assert r(whitening_rank) > 1
+assert scalar(_native_pipe_rank) == 6123
+assert !missing(h_x)
+quietly datasignature
+local before = r(datasignature)
+capture quietly spur y x, q(4) nrep(200) replace avc(1.0) nthreads(1)
+assert _rc == 198
+quietly datasignature
+assert "`r(datasignature)'" == "`before'"
+assert `"`c(rngstate)'"' == `"`state'"'
+gen double abcdefghijklmnopqrstuvwxyzabcdef = y
+quietly datasignature
+local before = r(datasignature)
+capture quietly spurtransform y abcdefghijklmnopqrstuvwxyzabcdef, prefix(h_) replace transformation(nn)
+assert _rc == 198
+quietly datasignature
+assert "`r(datasignature)'" == "`before'"
+
+quietly regress y x
+spur y x, q(4) nrep(200) replace cvs nthreads(1)
+assert "`e(cmd)'" == "regress"
+assert "`r(backend)'" == "rust"
+assert colsof(r(levels_scpcstats)) == 6
+assert rowsof(r(levels_scpcstats)) == 2
+assert rowsof(r(transformed_scpcstats)) == 1
+assert !missing(h_x)
+assert h_yy == 7
+assert `"`c(rngstate)'"' == `"`state'"'
+
+quietly regress y x
+preserve
+quietly replace y = y + 1
+capture quietly scpc
+assert _rc == 198
+restore
+
+quietly regress y x
+preserve
+tempvar u_orig
+quietly predict double `u_orig', residuals
+quietly replace y = _b[_cons] + _b[x] * x + `u_orig'[cond(mod(_n,2)==1, _n+1, _n-1)]
+capture quietly scpc
+assert _rc != 0
+restore
+
+preserve
+gen double y_tiny = 1e-12 * y
+quietly regress y_tiny x
+tempvar u_tiny
+quietly predict double `u_tiny', residuals
+quietly replace y_tiny = _b[_cons] + _b[x] * x + `u_tiny'[cond(mod(_n,2)==1, _n+1, _n-1)]
+capture quietly scpc, uncond nthreads(1)
+assert _rc != 0
+restore
+
+foreach offset in 1e11 1e13 {
+    preserve
+    gen double y_big = `offset' + y
+    quietly regress y_big x
+    scpc, uncond nthreads(1)
+    restore
+}
+
+foreach offset in 1e11 1e13 {
+    preserve
+    gen double y_areg_big = `offset' + y
+    quietly areg y_areg_big x, absorb(g)
+    scpc, uncond nthreads(1)
+    restore
+}
+
+preserve
+gen double y_areg_fe_big = 1e5 + g * 1e5 + y
+quietly areg y_areg_fe_big x, absorb(g)
+scpc, uncond nthreads(1)
+restore
+
+quietly areg y x, absorb(g)
+capture quietly scpc
+assert _rc == 198
+quietly scpc, uncond nthreads(1)
+assert abs(e(calibration_residual)) < 1e-12
+assert abs(e(calibration_achieved_avc) - e(avc) - e(calibration_residual)) < 1e-14
+assert !missing(e(calibration_iterations)) & e(calibration_iterations) > 0
+assert e(calibration_iterations) == floor(e(calibration_iterations))
+assert "`e(calibration_criterion)'" != ""
+matrix cal_bracket = e(calibration_bracket_norm)
+assert inrange(e(c0)*e(diameter), cal_bracket[1,1] - 1e-12, cal_bracket[1,2] + 1e-12)
+matrix slopes = e(scpcstats)
+quietly regress y x i.g
+quietly scpc, uncond k(1) nthreads(1)
+matrix dummy = e(scpcstats)
+assert mreldif(dummy, slopes) < 1e-11
+
+capture quietly areg y x, absorb(g h)
+if !_rc {
+    capture quietly scpc, uncond
+    assert _rc == 198
+}
+capture quietly ivregress 2sls y (x=z), absorb(g)
+if !_rc {
+    capture quietly scpc, uncond
+    assert _rc == 198
+}
+quietly ivregress 2sls y (x=z)
+quietly scpc, cvs nthreads(1)
+assert "`e(inference)'" == "conditional_2sls"
+assert "`e(calibration_status)'" != ""
+assert "`e(distance_units)'" != ""
+assert "`e(rate_units)'" != ""
+matrix iv = e(scpcstats)
+assert abs(iv[1,1] - _b[x]) < 1e-14
+
+quietly regress y x
+quietly scpc, method(nystrom) landmarks(52) samples(4) seed(7) weights nthreads(1)
+assert "`e(method)'" == "nystrom"
+assert e(seed) == 7
+assert rowsof(e(W)) == _N
+assert colsof(e(W)) == e(q) + 1
+matrix W = e(W)
+matrix b = e(b)
+matrix table = e(scpcstats)
+scalar n_q = e(q)
+tempvar epsilon
+quietly predict double `epsilon', residuals
+mata: spatial_spur_test_weights()
+drop `epsilon'
+
+preserve
+replace s_1 = g / 8
+replace s_2 = g^2 / 64
+quietly regress y x if _n > 2
+quietly scpc, cluster(g) uncond weights nthreads(1)
+assert rowsof(e(W)) == 8
+assert colsof(e(W)) == e(q) + 1
+tempname representatives
+matrix `representatives' = e(site_rows)
+mata: assert(all(st_matrix("`representatives'") :== (8, 9, 10, 3, 4, 5, 6, 7)))
+restore
+
+preserve
+clear
+set obs 17
+gen double s_1 = 0
+gen double s_2 = -120 + (_n-1)/4
+gen double y = _n
+spurtransform y, prefix(h_) transformation(nn) latlong nthreads(1)
+assert h_y == 0 if inrange(_n,2,16)
+assert h_y == -1 if _n == 1
+assert h_y == 1 if _n == 17
+replace y = 1e12
+spurtransform y, prefix(h_) transformation(iso) latlong radius(1000000) nthreads(1) replace
+assert h_y == 0
+restore
+
+scpc, capabilities
+assert "`r(specification)'" == "0.6.0"
+assert "`r(profile)'" == "spatial-spur-finite-mesh-0.6.0"
+assert "`r(rng_id)'" != ""
+assert "`r(backend)'" == "rust"
+
+spurhalflife y, q(4) nrep(200) normdist backend(rust) nthreads(1)
+matrix comp_norm = r(components)
+matrix tr_norm = r(trace)
+assert rowsof(tr_norm) >= 20
+assert colsof(tr_norm) == 8
+capture confirm matrix r(brackets)
+if !_rc assert colsof(r(brackets)) == 10
+local max_d = r(max_dist)
+spurhalflife y, q(4) nrep(200) backend(rust) nthreads(1)
+assert r(normdist) == 0
+assert r(n_components) > 0
+matrix comp_raw = r(components)
+matrix comp_scaled = comp_norm * `max_d'
+assert mreldif(comp_raw, comp_scaled) < 1e-12
+
+mata: mata clear
+mata: _sp_fd = 12345
+mata: __000000 = 123; __000001 = 198
+mata: st_local("mata_globals", invtokens(direxternal("*")'))
+spurtest i0 y, q(4) nrep(200) backend(rust) nthreads(1)
+matrix m_i0 = r(mesh)
+matrix t_i0 = r(tuning_evaluations)
+matrix cv_i0 = r(cv)
+assert rowsof(m_i0) >= 2 & colsof(m_i0) == 9
+local mesh_columns : colnames m_i0
+assert "`mesh_columns'" == "c_norm c_phys achieved_avc exceedance_count p exact_limit cv01 cv05 cv10"
+assert rowsof(t_i0) >= 2 & colsof(t_i0) == 2
+assert inrange(r(worst_mesh_index), 1, rowsof(m_i0))
+assert m_i0[r(worst_mesh_index), 4] == r(exceedance_count)
+mata: assert(max(abs(colmax(st_matrix("m_i0")[,7..9])' - st_matrix("cv_i0"))) < 1e-12)
+mata: assert(invtokens(direxternal("*")') == st_local("mata_globals"))
+
+preserve
+clear
+set obs 3
+gen double s_1 = cond(_n == 1, 0, cond(_n == 2, 1, 0.5))
+gen double s_2 = cond(_n == 3, sqrt(3) / 2, 0)
+gen double y = _n
+quietly spurtest i0 y, q(2) nrep(99) nthreads(1)
+assert r(p) == 1 & missing(r(exceedance_count))
+mata: assert(length(st_matrix("r(mesh)")) == 0)
+restore
+
+tempfile truncated_mesh
+tempname bad_file bad_matrix
+file open `bad_file' using "`truncated_mesh'", write binary
+file write `bad_file' %8z (1) %8z (2)
+file close `bad_file'
+capture _spatial_spur loadmat, matrix(`bad_matrix') file("`truncated_mesh'")
+assert _rc != 0
+mata: assert(invtokens(direxternal("*")') == st_local("mata_globals"))
+mata: assert(__000000 == 123 & __000001 == 198)
+mata: rmexternal("__000000"); rmexternal("__000001")
+
+preserve
+clear
+set obs 48
+gen double s_1 = ((_n - 1) / 47 * 2 - 1) * 4e307
+gen double u = (_n - 1) / 47
+gen double y = sin(u * 10)
+spurhalflife y, q(8) nrep(4999) level(85) normdist backend(rust) nthreads(1)
+assert !missing(r(ci_u)) & r(upper_bound_is_inf) == 0
+local adv_norm = r(advisory_flags)
+spurhalflife y, q(8) nrep(4999) level(85) backend(rust) nthreads(1)
+assert missing(r(ci_u)) & r(upper_bound_is_inf) == 1 & r(exact_inf_accepted) == 0
+assert r(advisory_flags) > `adv_norm'
+assert rowsof(r(brackets)) >= 1 & colsof(r(brackets)) == 10
+restore
+spurhalflife y, q(4) nrep(200) backend(rust) nthreads(1)
+quietly regress y x
+scpc, cvs method(nystrom) landmarks(52) samples(4) seed(7) weights nthreads(1)
+mata: assert(_sp_fd == 12345)
+mata: mata drop _sp_fd
+assert colsof(e(scpccvs)) == 4
+assert e(seed) == 7
+scpc, method(exact) nthreads(1)
+assert "`e(cmd)'" == "regress"
+capture confirm matrix e(scpccvs)
+assert _rc != 0
+capture confirm matrix e(W)
+assert _rc != 0
+capture confirm scalar e(seed)
+assert _rc != 0
+
+preserve
+gen str4 sg = string(g)
+quietly areg y x, absorb(g)
+quietly scpc, uncond nthreads(1)
+matrix slopes_num = e(scpcstats)
+quietly areg y x, absorb(sg)
+quietly scpc, uncond nthreads(1)
+matrix slopes_str = e(scpcstats)
+assert mreldif(slopes_num, slopes_str) < 1e-12
+restore
+
+preserve
+replace g = . in 1/3
+capture quietly spurtransform y in 1/3, prefix(cl_) transformation(cluster) clustvar(g) replace
+assert _rc == 2001
+// Transform sample expressions can observe the metadata in r().
+capture quietly spurtransform y x if missing(r(specification)) in 2/10, ///
+    prefix(empty_) transformation(nn) separately nthreads(1)
+assert _rc == 2001
+restore
+
+spurtransform y, prefix(h_) replace transformation(lbmgls) latlong nthreads(1)
+assert r(whitening_rank) > 1
+assert "`r(distance_units)'" == "meters"
+preserve
+clear
+set obs 3
+gen double s_1 = 0
+replace s_1 = 1 in 2
+replace s_1 = 17/8 in 3
+replace s_1 = s_1 + 1e15
+gen double y = 0
+replace y = 1 in 2
+replace y = 4 in 3
+spurtransform y, prefix(h_) transformation(nn) nthreads(1)
+assert h_y[1] == -1 & h_y[2] == 1 & h_y[3] == 3
+restore
+
+capture quietly spur y x, q(4) nrep(200) replace method(bogus)
+assert _rc == 198
+
+di "Stata installed integration checks passed"

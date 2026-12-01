@@ -1,18 +1,18 @@
 [package]
 name = "spatial-r"
-version = "0.2.0"
+version = "0.6.0"
 edition = "2021"
-description = "Shared extendr Rust adapter for scpcR and spuR"
+rust-version.workspace = true
+description = "Native R bindings for Spatial SPUR"
 license = "MIT"
 
 [lib]
 name = "spatial_r"
-crate-type = ["staticlib", "rlib"]
-
-[features]
-default = ["exports"]
-exports = []
+crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-extendr-api = { version = "0.7", features = ["result_condition"] }
 spatial-core = { path = "../spatial-core" }
+transpose = "0.2.3"
+
+[lints]
+workspace = true

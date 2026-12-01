@@ -1,81 +1,103 @@
-//! Symmetric eigensolvers and the centered SCPC working basis.
+//! Symmetric eigensolvers and the centered SCPC working basis (0.6.0 unified tolerances).
 
-use crate::{checked_len, linalg, CoreError};
+use crate::contract::{BasisKind, BasisMetadata};
+use crate::{checked_len, covariance::phi_neg_exp, linalg, CoreError};
 use rayon::prelude::*;
 use std::borrow::Cow;
 
 #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-#[link(name = "Accelerate", kind = "framework")]
-extern "C" {
-    fn dsyevr_(
-        job: *const u8,
-        range: *const u8,
-        triangle: *const u8,
-        n: *const i32,
-        matrix: *mut f64,
-        leading_dimension: *const i32,
-        lower_value: *const f64,
-        upper_value: *const f64,
-        lower_index: *const i32,
-        upper_index: *const i32,
-        tolerance: *const f64,
-        found: *mut i32,
-        values: *mut f64,
-        vectors: *mut f64,
-        vector_dimension: *const i32,
-        support: *mut i32,
-        work: *mut f64,
-        work_len: *const i32,
-        iwork: *mut i32,
-        iwork_len: *const i32,
-        status: *mut i32,
-    );
-    fn dsyevd_(
-        jobz: *const u8,
-        uplo: *const u8,
-        n: *const i32,
-        a: *mut f64,
-        lda: *const i32,
-        w: *mut f64,
-        work: *mut f64,
-        lwork: *const i32,
-        iwork: *mut i32,
-        liwork: *const i32,
-        info: *mut i32,
-    );
-    fn cblas_dgemv(
-        order: i32,
-        transpose: i32,
-        rows: i32,
-        cols: i32,
-        alpha: f64,
-        matrix: *const f64,
-        stride: i32,
-        x: *const f64,
-        inc_x: i32,
-        beta: f64,
-        y: *mut f64,
-        inc_y: i32,
-    );
+use cblas_sys::{cblas_dgemv, CblasNoTrans, CblasRowMajor, CblasTrans};
+#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
+use lapack_sys::{dsyevd_, dsyevr_};
+
+/// Unified numerical rank/block floor per `spec/0.6.0/numerics.md#21-rank-and-eigenvalue-blocks`:
+/// `tau_floor = 64 * epsilon * m_op`, where `m_op` is the size of the spatial operator.
+#[inline]
+pub(crate) fn tau_floor(m_op: usize) -> f64 {
+    64.0 * f64::EPSILON * (m_op.max(1) as f64)
+}
+
+#[inline]
+pub(crate) fn positive_eigen_threshold(leading: f64, m_op: usize) -> f64 {
+    tau_floor(m_op).max(1e-12 * leading.max(0.0))
+}
+
+#[inline]
+pub(crate) fn eigen_gap_tolerance(leading: f64, m_op: usize) -> f64 {
+    tau_floor(m_op).max(1e-11 * leading.abs())
 }
 
 pub struct ScpcBasis {
     /// Row-major weights `n x (q + 1)`, with a normalized constant in column 0.
     pub weights: Vec<f64>,
+    /// Eigenvalues corresponding to the nonconstant weight columns.
+    pub eigenvalues: Vec<f64>,
     /// True when leading eigenvalues are numerically tied or degenerate across the cutoff.
     pub tied: bool,
+    /// Complete positive eigenspace sizes within the computed prefix.
+    pub candidates: Vec<usize>,
+    /// The requested prefix ended inside a positive block.
+    pub cutoff_tied: bool,
+    /// There are additional positive directions beyond the prefix.
+    pub more_positive: bool,
+}
+
+impl ScpcBasis {
+    pub(crate) fn into_prefix(self) -> (Vec<f64>, PositiveBlocks) {
+        (
+            self.weights,
+            PositiveBlocks {
+                ends: self.candidates,
+                tied: self.tied,
+                cutoff_tied: self.cutoff_tied,
+                more_positive: self.more_positive,
+            },
+        )
+    }
+}
+
+pub(crate) fn rank_metadata(
+    kind: BasisKind,
+    q_requested: usize,
+    q_effective: usize,
+    observed_rank: usize,
+    more_positive: bool,
+    block_ends: &[usize],
+) -> BasisMetadata {
+    BasisMetadata {
+        kind,
+        q_requested,
+        q_effective,
+        positive_rank_lower_bound: observed_rank + usize::from(more_positive),
+        total_positive_rank: (!more_positive).then_some(observed_rank),
+        all_positive_directions_used: Some(!more_positive && q_effective == observed_rank),
+        retained_tie_count: retained_tie_count(block_ends, q_effective),
+    }
+}
+
+pub(crate) fn retained_tie_count(block_ends: &[usize], q: usize) -> usize {
+    std::iter::once(0)
+        .chain(block_ends.iter().copied())
+        .zip(block_ends.iter().copied())
+        .take_while(|&(_, end)| end <= q)
+        .filter(|&(start, end)| end - start > 1)
+        .count()
 }
 
 /// The leading algebraic eigenvectors of the exponential covariance restricted
 /// to the centered subspace, with the normalized constant prepended.
+/// Uses operator size `m_op = n` under the unified 0.6.0 rank/block rules.
 pub fn scpc_basis(
     distances: &[f64],
     n: usize,
     scale: f64,
     q: usize,
 ) -> Result<ScpcBasis, CoreError> {
+    crate::threads::check_native_process()?;
     if q == 0 || q >= n || n > i32::MAX as usize / 26 || distances.len() != checked_len(&[n, n])? {
-        return Err(CoreError::invalid_input("SCPC basis dimensions do not match"));
+        return Err(CoreError::invalid_input(
+            "SCPC basis dimensions do not match",
+        ));
     }
     if !scale.is_finite() || scale < 0.0 {
         return Err(CoreError::invalid_input(
@@ -90,7 +112,8 @@ pub fn scpc_basis(
 
     let dimension = n - 1;
     let covariance = contrast_covariance(distances, n, scale);
-    let eigen = leading_eigenpairs(Cow::Owned(covariance), dimension, q)?;
+    let eigen = leading_eigenpairs(Cow::Owned(covariance), dimension, q, n)?;
+    let blocks = positive_blocks(&eigen.values, eigen.next_value, n);
 
     let root_n = (n as f64).sqrt();
     let mut result = vec![root_n.recip(); checked_len(&[n, q + 1])?];
@@ -104,7 +127,11 @@ pub fn scpc_basis(
     }
     Ok(ScpcBasis {
         weights: result,
-        tied: eigen.tied,
+        eigenvalues: eigen.values,
+        tied: blocks.tied,
+        candidates: blocks.ends,
+        cutoff_tied: blocks.cutoff_tied,
+        more_positive: blocks.more_positive,
     })
 }
 
@@ -112,45 +139,82 @@ pub struct SymmetricEigen {
     pub values: Vec<f64>,
     pub vectors: Vec<f64>,
     pub tied: bool,
+    pub next_value: Option<f64>,
 }
 
+#[cfg(test)]
 pub(crate) fn symmetric_eigenpairs(
     matrix: &[f64],
     n: usize,
     q: usize,
+) -> Result<SymmetricEigen, CoreError> {
+    symmetric_eigenpairs_with_op_size(matrix, n, q, n)
+}
+
+pub(crate) fn symmetric_eigenpairs_with_op_size(
+    matrix: &[f64],
+    n: usize,
+    q: usize,
+    m_op: usize,
 ) -> Result<SymmetricEigen, CoreError> {
     if n == 0 || q == 0 || q > n || matrix.len() != checked_len(&[n, n])? {
         return Err(CoreError::invalid_input(
             "symmetric eigenproblem dimensions do not match",
         ));
     }
-    leading_eigenpairs(Cow::Borrowed(matrix), n, q)
+    leading_eigenpairs(Cow::Borrowed(matrix), n, q, m_op)
 }
 
 fn leading_eigenpairs(
     mut covariance: Cow<'_, [f64]>,
     n: usize,
     q: usize,
+    m_op: usize,
 ) -> Result<SymmetricEigen, CoreError> {
     let steps = (2 * q + 16).max(64);
     if n >= 256 && steps < n / 2 {
-        if let Some(pairs) = partial_eigenvectors(&covariance, n, q, steps)? {
+        if let Some(mut pairs) = partial_eigenvectors(&covariance, n, q, steps, m_op)? {
             return Ok(SymmetricEigen {
+                next_value: pairs.values.pop(),
                 values: pairs.values,
                 vectors: pairs.vectors,
                 tied: false,
             });
         }
     }
-    let mut pairs = dense_eigenpairs(covariance.to_mut(), n, (q + 1).min(n))?;
-    let tied = has_tied_values(&pairs.values);
+    let mut pairs = dense_eigen(covariance.to_mut(), n, (q + 1).min(n))?;
+    let tied = has_tied_values(&pairs.values, m_op);
+    let next_value = pairs.values.get(q).copied();
     pairs.values.truncate(q);
     pairs.vectors.truncate(q * n);
     Ok(SymmetricEigen {
         values: pairs.values,
         vectors: pairs.vectors,
         tied,
+        next_value,
     })
+}
+
+fn fill_centered_kernel_slice(distances: &[f64], scale: f64, out: &mut [f64]) {
+    if scale == 0.0 {
+        for (o, &d) in out.iter_mut().zip(distances) {
+            *o = -0.5 * d;
+        }
+    } else if scale < 0.01 {
+        // Constant-annihilating projected representative: -0.5 * d * phi(scale * d) = expm1(-scale * d) / (2 * scale),
+        // wait: H_0 = C_m K(c0) C_m has unscaled eigenvalues, so expm1(-scale * d) = K(c0) - 1 has IDENTICAL
+        // C_m (...) C_m matrix without the 1.0 - ... cancellation!
+        for (o, &d) in out.iter_mut().zip(distances) {
+            let x = scale * d;
+            *o = if x == 0.0 {
+                0.0
+            } else {
+                -d * scale * phi_neg_exp(x)
+            };
+        }
+    } else {
+        linalg::exp_scaled(distances, -scale, out);
+    }
 }
 
 fn contrast_covariance(distances: &[f64], n: usize, scale: f64) -> Vec<f64> {
@@ -159,16 +223,16 @@ fn contrast_covariance(distances: &[f64], n: usize, scale: f64) -> Vec<f64> {
     let m = n - 1;
     let root_n = (n as f64).sqrt();
     let mut last_row = vec![0.0; n];
-    linalg::exp_scaled(&distances[m * n..], -scale, &mut last_row);
+    fill_centered_kernel_slice(&distances[m * n..], scale, &mut last_row);
     let projection = |row_sum: f64, last: f64| (row_sum / root_n + last) / (root_n + 1.0);
     let mut projected = vec![0.0; n];
     let mut covariance = vec![0.0; m * m];
     let fill_row = |i, (row, result): (&mut [f64], &mut f64)| {
         let start = i * n;
-        linalg::exp_scaled(&distances[start..start + m], -scale, row);
+        fill_centered_kernel_slice(&distances[start..start + m], scale, row);
         *result = projection(row.iter().sum::<f64>() + last_row[i], last_row[i]);
     };
-    let parallel = !crate::threads::is_serial() && m >= 256;
+    let parallel = crate::threads::use_parallel() && m >= 256;
     if parallel {
         covariance
             .par_chunks_exact_mut(m)
@@ -209,151 +273,214 @@ pub(crate) struct Eigenpairs {
     pub(crate) vectors: Vec<f64>,
 }
 
-fn eigen_tolerance(leading: f64) -> f64 {
-    2e-12 * leading.abs().max(1.0)
+pub(crate) struct PositiveBlocks {
+    pub ends: Vec<usize>,
+    pub tied: bool,
+    pub cutoff_tied: bool,
+    pub more_positive: bool,
 }
 
-fn has_tied_values(values: &[f64]) -> bool {
-    let tolerance = 8.0 * eigen_tolerance(values[0]);
+impl PositiveBlocks {
+    pub(crate) fn retained_rank(&self) -> usize {
+        self.ends.last().copied().unwrap_or(0)
+    }
+}
+
+/// Partition leading eigenvalues under `spec/0.6.0/numerics.md#21-rank-and-eigenvalue-blocks`:
+/// - positive predicate: `lambda > max(64 * eps * m_op, 1e-12 * lmax)`
+/// - block-gap predicate: `lambda_k - lambda_{k+1} > max(64 * eps * m_op, 1e-11 * lmax)`
+pub(crate) fn positive_blocks(values: &[f64], next: Option<f64>, m_op: usize) -> PositiveBlocks {
+    if values.is_empty() {
+        return PositiveBlocks {
+            ends: Vec::new(),
+            tied: false,
+            cutoff_tied: false,
+            more_positive: false,
+        };
+    }
+    let leading = values[0];
+    let threshold = positive_eigen_threshold(leading, m_op);
+    if !leading.is_finite() || leading <= threshold {
+        return PositiveBlocks {
+            ends: Vec::new(),
+            tied: false,
+            cutoff_tied: false,
+            more_positive: false,
+        };
+    }
+    let tolerance = eigen_gap_tolerance(leading, m_op);
+    let mut ends = Vec::new();
+    let mut tied = false;
+    let mut cutoff_tied = false;
+    for (i, &value) in values.iter().take_while(|&&v| v > threshold).enumerate() {
+        let following = values.get(i + 1).copied().or(next);
+        if following.is_none_or(|f| value - f > tolerance) {
+            ends.push(i + 1);
+        } else {
+            tied = true;
+            if i + 1 == values.len() {
+                cutoff_tied = true;
+            }
+        }
+    }
+    PositiveBlocks {
+        ends,
+        tied,
+        cutoff_tied,
+        more_positive: next.is_some_and(|v| v > threshold),
+    }
+}
+
+fn has_tied_values(values: &[f64], m_op: usize) -> bool {
+    if values.len() < 2 {
+        return false;
+    }
+    let tolerance = eigen_gap_tolerance(values[0], m_op);
     values.windows(2).any(|pair| pair[0] - pair[1] <= tolerance)
 }
 
-#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
-    let mut values = vec![0.0; n];
-    let n_i32 = n as i32;
-    let mut status = 0;
-
-    if q == n {
-        let mut work_query = 0.0_f64;
-        let mut iwork_query = 0_i32;
-        let neg1 = -1_i32;
-        unsafe {
-            dsyevd_(
-                b"V".as_ptr(),
-                b"L".as_ptr(),
-                &n_i32,
-                a.as_mut_ptr(),
-                &n_i32,
-                values.as_mut_ptr(),
-                &mut work_query,
-                &neg1,
-                &mut iwork_query,
-                &neg1,
-                &mut status,
-            );
-        }
-        if status != 0 {
-            return Err(CoreError::internal(
-                "SCPC basis eigensolver workspace query failed",
-            ));
-        }
-        let lwork = (work_query as usize).max(1 + 6 * n + 2 * n * n);
-        let liwork = (iwork_query as usize).max(3 + 5 * n);
-        let mut work = vec![0.0; lwork];
-        let mut iwork = vec![0; liwork];
-        let lwork_i32 = lwork as i32;
-        let liwork_i32 = liwork as i32;
-        unsafe {
-            dsyevd_(
-                b"V".as_ptr(),
-                b"L".as_ptr(),
-                &n_i32,
-                a.as_mut_ptr(),
-                &n_i32,
-                values.as_mut_ptr(),
-                work.as_mut_ptr(),
-                &lwork_i32,
-                iwork.as_mut_ptr(),
-                &liwork_i32,
-                &mut status,
-            );
-        }
-        if status != 0 {
-            return Err(CoreError::internal(
-                "SCPC basis eigensolver failed to converge",
-            ));
-        }
-        values.reverse();
-        let mut vectors = vec![0.0; n * n];
-        for j in 0..n {
-            vectors[(n - 1 - j) * n..(n - j) * n].copy_from_slice(&a[j * n..(j + 1) * n]);
-        }
-        return Ok(Eigenpairs { values, vectors });
+/// Diagonalize a square matrix. A full solve takes the buffer for its eigenvectors.
+pub(crate) fn dense_eigen(a: &mut Vec<f64>, n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
+    if q > n || a.len() != checked_len(&[n, n])? {
+        return Err(CoreError::invalid_input(
+            "symmetric eigenproblem dimensions do not match",
+        ));
     }
+    if n == 0 || q == 0 {
+        return Ok(Eigenpairs {
+            values: Vec::new(),
+            vectors: Vec::new(),
+        });
+    }
+    if n == 1 {
+        return Ok(Eigenpairs {
+            values: vec![a[0]],
+            vectors: vec![1.0],
+        });
+    }
+    dense_eigenpairs_backend(a, n, q)
+}
 
-    let mut vectors = vec![0.0; n * q];
-    let mut support = vec![0; 2 * q];
+#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
+fn dense_eigenpairs_backend(a: &mut Vec<f64>, n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
+    let n_i32 = i32::try_from(n)
+        .map_err(|_| CoreError::invalid_input("matrix dimension exceeds LAPACK i32 range"))?;
+    let mut values = crate::zeroed(&[n], "eigenvalues")?;
+    let alloc_ints = |len: usize, msg: &'static str| -> Result<Vec<i32>, CoreError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| CoreError::resource_limit(msg))?;
+        buf.resize(len, 0);
+        Ok(buf)
+    };
+    let full = q == n;
+    let (mut vectors, mut support) = if full {
+        (Vec::new(), Vec::new())
+    } else {
+        let vectors = crate::zeroed(&[q, n], "eigenvectors")?;
+        let support_len = q.checked_mul(2).ok_or(CoreError::invalid_input(
+            "matrix dimension exceeds LAPACK i32 range",
+        ))?;
+        let support = alloc_ints(support_len, "eigensolver support allocation failed")?;
+        (vectors, support)
+    };
     let lower = n_i32 - q as i32 + 1;
     let mut found = 0;
-    let mut work_query = 0.0_f64;
-    let mut iwork_query = 0_i32;
-    let neg1 = -1_i32;
-    unsafe {
-        dsyevr_(
-            b"V".as_ptr(),
-            b"I".as_ptr(),
-            b"L".as_ptr(),
-            &n_i32,
-            a.as_mut_ptr(),
-            &n_i32,
-            &0.0,
-            &0.0,
-            &lower,
-            &n_i32,
-            &0.0,
-            &mut found,
-            values.as_mut_ptr(),
-            vectors.as_mut_ptr(),
-            &n_i32,
-            support.as_mut_ptr(),
-            &mut work_query,
-            &neg1,
-            &mut iwork_query,
-            &neg1,
-            &mut status,
-        );
-    }
-    if status != 0 {
+    let mut decompose = |work: &mut [f64], lwork: i32, iwork: &mut [i32], liwork: i32| {
+        let mut status = 0;
+        // The input and output buffers cover the driver dimensions. Both work
+        // buffers have one element for a query (-1) and the checked sizes for a solve.
+        unsafe {
+            if full {
+                dsyevd_(
+                    c"V".as_ptr(),
+                    c"L".as_ptr(),
+                    &n_i32,
+                    a.as_mut_ptr(),
+                    &n_i32,
+                    values.as_mut_ptr(),
+                    work.as_mut_ptr(),
+                    &lwork,
+                    iwork.as_mut_ptr(),
+                    &liwork,
+                    &mut status,
+                );
+            } else {
+                dsyevr_(
+                    c"V".as_ptr(),
+                    c"I".as_ptr(),
+                    c"L".as_ptr(),
+                    &n_i32,
+                    a.as_mut_ptr(),
+                    &n_i32,
+                    &0.0,
+                    &0.0,
+                    &lower,
+                    &n_i32,
+                    &0.0,
+                    &mut found,
+                    values.as_mut_ptr(),
+                    vectors.as_mut_ptr(),
+                    &n_i32,
+                    support.as_mut_ptr(),
+                    work.as_mut_ptr(),
+                    &lwork,
+                    iwork.as_mut_ptr(),
+                    &liwork,
+                    &mut status,
+                );
+            }
+        }
+        status
+    };
+    let mut work_query = [0.0];
+    let mut iwork_query = [0];
+    if decompose(&mut work_query, -1, &mut iwork_query, -1) != 0 || iwork_query[0] < 1 {
         return Err(CoreError::internal(
             "SCPC basis eigensolver workspace query failed",
         ));
     }
-    let lwork = (work_query as usize).max(26 * n);
-    let liwork = (iwork_query as usize).max(10 * n);
-    let mut work = vec![0.0; lwork];
-    let mut iwork = vec![0; liwork];
-    let lwork_i32 = lwork as i32;
-    let liwork_i32 = liwork as i32;
-    unsafe {
-        dsyevr_(
-            b"V".as_ptr(),
-            b"I".as_ptr(),
-            b"L".as_ptr(),
-            &n_i32,
-            a.as_mut_ptr(),
-            &n_i32,
-            &0.0,
-            &0.0,
-            &lower,
-            &n_i32,
-            &0.0,
-            &mut found,
-            values.as_mut_ptr(),
-            vectors.as_mut_ptr(),
-            &n_i32,
-            support.as_mut_ptr(),
-            work.as_mut_ptr(),
-            &lwork_i32,
-            iwork.as_mut_ptr(),
-            &liwork_i32,
-            &mut status,
-        );
+    if !work_query[0].is_finite() || !(1.0..=i32::MAX as f64).contains(&work_query[0]) {
+        return Err(CoreError::invalid_input(
+            "eigensolver workspace exceeds LAPACK i32 limit",
+        ));
     }
-    if status != 0 || found as usize != q {
+    let (min_work, min_iwork) = if full {
+        let min_work = n
+            .checked_mul(n)
+            .and_then(|nn| nn.checked_mul(2))
+            .and_then(|w| {
+                n.checked_mul(6)
+                    .and_then(|s| s.checked_add(1)?.checked_add(w))
+            });
+        (min_work, n.checked_mul(5).and_then(|s| s.checked_add(3)))
+    } else {
+        (n.checked_mul(26), n.checked_mul(10))
+    };
+    let min_work = min_work.ok_or(CoreError::invalid_input(
+        "eigensolver workspace exceeds LAPACK i32 limit",
+    ))?;
+    let min_iwork = min_iwork.ok_or(CoreError::invalid_input(
+        "eigensolver integer workspace exceeds LAPACK i32 limit",
+    ))?;
+    let lwork = (work_query[0].ceil() as usize).max(min_work);
+    let liwork = (iwork_query[0] as usize).max(min_iwork);
+    let lwork_i32 = i32::try_from(lwork)
+        .map_err(|_| CoreError::invalid_input("eigensolver workspace exceeds LAPACK i32 limit"))?;
+    let liwork_i32 = i32::try_from(liwork).map_err(|_| {
+        CoreError::invalid_input("eigensolver integer workspace exceeds LAPACK i32 limit")
+    })?;
+    let mut work = crate::zeroed(&[lwork], "eigensolver workspace")?;
+    let mut iwork = alloc_ints(liwork, "eigensolver integer workspace allocation failed")?;
+    let status = decompose(&mut work, lwork_i32, &mut iwork, liwork_i32);
+    if status != 0 || (!full && found as usize != q) {
         return Err(CoreError::internal(
             "SCPC basis eigensolver failed to converge",
         ));
+    }
+    if full {
+        // DSYEVD writes column-major eigenvectors into the input, one contiguous vector each.
+        vectors = std::mem::take(a);
     }
     values.truncate(q);
     values.reverse();
@@ -365,39 +492,86 @@ pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eige
 }
 
 #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
-pub(crate) fn dense_eigenpairs(a: &mut [f64], n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
-    let mut values = vec![0.0; n];
-    let mut vectors = vec![0.0; n * n];
-    linalg::symmetric_eigen(a, &mut values, Some(&mut vectors))?;
-    let mut order: Vec<_> = (0..n).collect();
-    order.sort_unstable_by(|&i, &j| values[j].total_cmp(&values[i]));
-    Ok(Eigenpairs {
-        values: order[..q].iter().map(|&i| values[i]).collect(),
-        vectors: order[..q]
-            .iter()
-            .flat_map(|&i| vectors[i * n..(i + 1) * n].iter().copied())
-            .collect(),
-    })
+fn dense_eigenpairs_backend(a: &mut Vec<f64>, n: usize, q: usize) -> Result<Eigenpairs, CoreError> {
+    let par = linalg::faer_par();
+    let a_view = faer::MatRef::from_row_major_slice(&a[..n * n], n, n);
+    let mut u = faer::Mat::<f64>::zeros(n, n);
+    let mut s = faer::diag::Diag::<f64>::zeros(n);
+    let req = faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
+        n,
+        faer::linalg::evd::ComputeEigenvectors::Yes,
+        par,
+        faer::prelude::default(),
+    );
+    let mut mem = faer::dyn_stack::MemBuffer::new(req);
+    faer::linalg::evd::self_adjoint_evd(
+        a_view,
+        s.as_mut(),
+        Some(u.as_mut()),
+        par,
+        faer::dyn_stack::MemStack::new(&mut mem),
+        faer::prelude::default(),
+    )
+    .map_err(|_| CoreError::internal("SCPC basis eigensolver failed to converge"))?;
+
+    let diag = s.column_vector();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&i, &j| diag[j].total_cmp(&diag[i]));
+    let values: Vec<f64> = order[..q].iter().map(|&idx| diag[idx]).collect();
+    let mut vectors = if q == n {
+        std::mem::take(a)
+    } else {
+        Vec::new()
+    };
+    vectors.clear();
+    vectors.reserve_exact(q * n);
+    for &idx in &order[..q] {
+        vectors.extend_from_slice(u.col_as_slice(idx));
+    }
+    Ok(Eigenpairs { values, vectors })
+}
+
+#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
+#[inline]
+// The caller validates matrix and vector lengths for the requested orientation.
+unsafe fn accelerate_gemv(
+    matrix: &[f64],
+    [rows, cols]: [i32; 2],
+    x: &[f64],
+    y: &mut [f64],
+    transpose: bool,
+    alpha: f64,
+    beta: f64,
+) {
+    cblas_dgemv(
+        CblasRowMajor,
+        if transpose { CblasTrans } else { CblasNoTrans },
+        rows,
+        cols,
+        alpha,
+        matrix.as_ptr(),
+        cols,
+        x.as_ptr(),
+        1,
+        beta,
+        y.as_mut_ptr(),
+        1,
+    );
 }
 
 fn multiply_vector(a: &[f64], x: &[f64], y: &mut [f64]) {
     let n = x.len();
+    assert!(
+        n.checked_mul(n).is_some_and(|nn| a.len() >= nn) && y.len() == n,
+        "matrix-vector multiply dimension mismatch"
+    );
     #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-    unsafe {
-        cblas_dgemv(
-            101,
-            111,
-            n as i32,
-            n as i32,
-            1.0,
-            a.as_ptr(),
-            n as i32,
-            x.as_ptr(),
-            1,
-            0.0,
-            y.as_mut_ptr(),
-            1,
-        );
+    {
+        if n == 0 {
+            return;
+        }
+        let n_i32 = i32::try_from(n).expect("vector length exceeds CBLAS i32 range");
+        unsafe { accelerate_gemv(a, [n_i32, n_i32], x, y, false, 1.0, 0.0) };
     }
     #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
     linalg::multiply(a, x, y, n, n, 1, false);
@@ -410,39 +584,24 @@ fn orthogonalize(
     coefficients: &mut [f64],
     correction: &mut [f64],
 ) -> f64 {
-    let n = work.len() as i32;
-    let count = (vectors.len() / work.len()) as i32;
+    assert!(!work.is_empty(), "work vector must be non-empty");
+    assert_eq!(
+        vectors.len() % work.len(),
+        0,
+        "basis vectors length must be a multiple of work length"
+    );
+    let count_usize = vectors.len() / work.len();
+    assert!(
+        coefficients.len() >= count_usize && correction.len() >= count_usize,
+        "orthogonalize buffer length mismatch"
+    );
+    let n = i32::try_from(work.len()).expect("vector length exceeds CBLAS i32 range");
+    let count = i32::try_from(count_usize).expect("basis vector count exceeds CBLAS i32 range");
     if count > 0 {
         for projection in [&mut *coefficients, &mut *correction] {
             unsafe {
-                cblas_dgemv(
-                    101,
-                    111,
-                    count,
-                    n,
-                    1.0,
-                    vectors.as_ptr(),
-                    n,
-                    work.as_ptr(),
-                    1,
-                    0.0,
-                    projection.as_mut_ptr(),
-                    1,
-                );
-                cblas_dgemv(
-                    101,
-                    112,
-                    count,
-                    n,
-                    -1.0,
-                    vectors.as_ptr(),
-                    n,
-                    projection.as_ptr(),
-                    1,
-                    1.0,
-                    work.as_mut_ptr(),
-                    1,
-                );
+                accelerate_gemv(vectors, [count, n], work, projection, false, 1.0, 0.0);
+                accelerate_gemv(vectors, [count, n], projection, work, true, -1.0, 1.0);
             }
         }
         for (h, &delta) in coefficients[..count as usize]
@@ -462,6 +621,17 @@ fn orthogonalize(
     coefficients: &mut [f64],
     _correction: &mut [f64],
 ) -> f64 {
+    assert!(!work.is_empty(), "work vector must be non-empty");
+    assert_eq!(
+        vectors.len() % work.len(),
+        0,
+        "basis vectors length must be a multiple of work length"
+    );
+    let count = vectors.len() / work.len();
+    assert!(
+        coefficients.len() >= count,
+        "orthogonalize coefficient buffer length mismatch"
+    );
     coefficients.fill(0.0);
     for _ in 0..2 {
         for (vector, coefficient) in vectors.chunks_exact(work.len()).zip(&mut *coefficients) {
@@ -489,6 +659,7 @@ fn partial_eigenvectors(
     n: usize,
     q: usize,
     steps: usize,
+    m_op: usize,
 ) -> Result<Option<Eigenpairs>, CoreError> {
     const STARTS: usize = 2;
     let capacity = steps + STARTS;
@@ -499,6 +670,7 @@ fn partial_eigenvectors(
     let mut work = vec![0.0; n];
     let mut coefficients = vec![0.0; capacity];
     let mut correction = vec![0.0; capacity];
+    let mut row_major_coefficients = vec![0.0; steps * retained];
     let mut basis = vec![0.0; n * retained];
     let mut product = vec![0.0; n * retained];
     let mut state = 0xa0761d6478bd642f_u64;
@@ -555,14 +727,8 @@ fn partial_eigenvectors(
             }
         }
 
-        let ritz = dense_eigenpairs(&mut projected, steps, retained)?;
-        let row_major_coefficients: Vec<_> = (0..steps)
-            .flat_map(|i| {
-                ritz.vectors
-                    .chunks_exact(steps)
-                    .map(move |vector| vector[i])
-            })
-            .collect();
+        let mut ritz = dense_eigen(&mut projected, steps, retained)?;
+        transpose::transpose(&ritz.vectors, &mut row_major_coefficients, steps, retained);
         linalg::multiply(
             &vectors[..n * steps],
             &row_major_coefficients,
@@ -572,7 +738,7 @@ fn partial_eigenvectors(
             retained,
             true,
         );
-        let tolerance = eigen_tolerance(ritz.values[0]);
+        let tolerance = eigen_gap_tolerance(ritz.values[0], m_op) / 8.0;
         let residuals_small = ritz.vectors.chunks_exact(steps).take(q + 1).all(|vector| {
             coupling
                 .chunks_exact(steps)
@@ -587,7 +753,6 @@ fn partial_eigenvectors(
                 .sqrt()
                 <= tolerance
         });
-        let transpose = |j| basis.chunks_exact(retained).map(move |row| row[j]);
         if residuals_small {
             linalg::multiply(a, &basis, &mut product, n, n, retained, false);
             let certified = (0..=q).all(|j| {
@@ -599,19 +764,31 @@ fn partial_eigenvectors(
                     .sqrt()
                     <= tolerance
             });
+            let ortho_tol = 64.0 * f64::EPSILON * (q as f64).max(1.0);
+            let orthonormal = certified
+                && (0..=q).all(|i| {
+                    (i..=q).all(|j| {
+                        let dot: f64 = basis
+                            .chunks_exact(retained)
+                            .map(|row| row[i] * row[j])
+                            .sum();
+                        let expected = if i == j { 1.0 } else { 0.0 };
+                        (dot - expected).abs() <= ortho_tol
+                    })
+                });
             return Ok(
-                (certified && !has_tied_values(&ritz.values[..=q])).then(|| Eigenpairs {
-                    values: ritz.values[..q].to_vec(),
-                    vectors: (0..q).flat_map(transpose).collect(),
+                (orthonormal && !has_tied_values(&ritz.values[..=q], m_op)).then(|| {
+                    ritz.values.truncate(q + 1);
+                    Eigenpairs {
+                        values: ritz.values,
+                        vectors: (0..q)
+                            .flat_map(|j| basis.chunks_exact(retained).map(move |row| row[j]))
+                            .collect(),
+                    }
                 }),
             );
         }
-        for (out, value) in vectors[..n * retained]
-            .iter_mut()
-            .zip((0..retained).flat_map(transpose))
-        {
-            *out = value;
-        }
+        transpose::transpose(&basis, &mut vectors[..n * retained], retained, n);
         vectors.copy_within(steps * n..available * n, retained * n);
         available = retained + (available - steps);
         processed = retained;
@@ -630,8 +807,6 @@ mod tests {
 
     #[test]
     fn partial_solver_checks_interior_and_cutoff_ties() {
-        // n and q enter the partial-solver branch. Well-separated low
-        // eigenvalues make its q+1 residual certification deterministic.
         let n = 260;
         let q = 2;
         let steps = (2 * q + 16).max(64);
@@ -642,16 +817,19 @@ mod tests {
         for (i, &v) in [10.0, 9.0, 8.0].iter().enumerate() {
             matrix[i * n + i] = v;
         }
-        assert!(partial_eigenvectors(&matrix, n, q, steps).unwrap().is_some());
+        assert!(partial_eigenvectors(&matrix, n, q, steps, n)
+            .unwrap()
+            .is_some());
         assert!(!symmetric_eigenpairs(&matrix, n, q).unwrap().tied);
 
-        // Ties within the retained prefix and across its cutoff both force
-        // dense fallback, which reports ambiguity to the host.
+        // Ties within the retained prefix and across its cutoff force dense fallback.
         for leading in [[10.0, 10.0, 8.0], [10.0, 9.0, 9.0]] {
             for (i, &v) in leading.iter().enumerate() {
                 matrix[i * n + i] = v;
             }
-            assert!(partial_eigenvectors(&matrix, n, q, steps).unwrap().is_none());
+            assert!(partial_eigenvectors(&matrix, n, q, steps, n)
+                .unwrap()
+                .is_none());
             assert!(symmetric_eigenpairs(&matrix, n, q).unwrap().tied);
         }
     }
@@ -669,16 +847,12 @@ mod tests {
             }
         }
         let orig = a.clone();
-        let pairs = dense_eigenpairs(&mut a, n, n).unwrap();
+        let pairs = dense_eigen(&mut a, n, n).unwrap();
         assert_eq!(pairs.values.len(), n);
         assert_eq!(pairs.vectors.len(), n * n);
-
-        // Descending eigenvalues
         for w in pairs.values.windows(2) {
             assert!(w[0] >= w[1] - 1e-14);
         }
-
-        // Orthonormality V^T V = I_n
         for i in 0..n {
             for j in 0..n {
                 let dot: f64 = (0..n)
@@ -688,14 +862,10 @@ mod tests {
                 assert!((dot - expected).abs() < 1e-12, "V'V[{i},{j}]={dot}");
             }
         }
-
-        // Reconstruction A = V diag(lambda) V^T
         for i in 0..n {
             for j in 0..n {
                 let rec: f64 = (0..n)
-                    .map(|k| {
-                        pairs.values[k] * pairs.vectors[k * n + i] * pairs.vectors[k * n + j]
-                    })
+                    .map(|k| pairs.values[k] * pairs.vectors[k * n + i] * pairs.vectors[k * n + j])
                     .sum();
                 assert!(
                     (rec - orig[i * n + j]).abs() < 1e-12,
@@ -704,5 +874,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn positive_blocks_keeps_ties_straddling_threshold_intact() {
+        let m_op = 100usize;
+        let lmax = 1.0_f64;
+        let tol = 64.0 * f64::EPSILON * (m_op as f64) * lmax;
+        // Second eigenvalue is slightly above `tol`, followed by `next_value` slightly below `tol`
+        // inside the tie tolerance: the incomplete tie straddling `tol` must not be split.
+        let blocks = positive_blocks(
+            &[lmax, tol + 5.0 * f64::EPSILON],
+            Some(tol - 5.0 * f64::EPSILON),
+            m_op,
+        );
+        assert_eq!(blocks.ends, vec![1]);
+        assert!(blocks.tied);
+        assert!(blocks.cutoff_tied);
+        assert!(!blocks.more_positive);
+
+        // When all retained eigenvalues tie across `next_value`, zero complete blocks exist and `cutoff_tied` stays true.
+        let zero_tied = positive_blocks(&[1.0], Some(1.0 - 1e-15), 10);
+        assert!(zero_tied.ends.is_empty());
+        assert!(zero_tied.cutoff_tied);
+        assert!(zero_tied.more_positive);
+    }
+
+    #[test]
+    fn dense_eigenpairs_validates_dimensions_and_base_cases() {
+        let mut empty = vec![];
+        let zero = dense_eigen(&mut empty, 0, 0).unwrap();
+        assert!(zero.values.is_empty() && zero.vectors.is_empty());
+
+        let mut single = vec![3.5];
+        let one = dense_eigen(&mut single, 1, 1).unwrap();
+        assert_eq!(one.values, vec![3.5]);
+        assert_eq!(one.vectors, vec![1.0]);
+
+        let mut small = vec![1.0, 0.0, 0.0, 1.0];
+        assert!(dense_eigen(&mut small, 2, 3).is_err());
+        small.truncate(3);
+        assert!(dense_eigen(&mut small, 2, 1).is_err());
     }
 }

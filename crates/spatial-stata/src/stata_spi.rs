@@ -1,22 +1,24 @@
 //! Safe Rust wrappers over Stata SPI v3 C shims (`c/stata_bridge.c`).
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::os::raw::{c_char, c_double, c_int, c_uchar};
 
 pub const STATA_OK: c_int = 0;
 pub const STATA_ERR: c_int = 198;
 
+fn storable(value: f64) -> bool {
+    value.is_finite() && unsafe { st_is_missing(value) } == 0
+}
+
 #[cfg(not(test))]
-#[allow(dead_code)]
 extern "C" {
     fn st_error(message: *const c_char) -> c_int;
     fn st_display(message: *const c_char) -> c_int;
+    fn st_macro_save(name: *const c_char, value: *const c_char) -> c_int;
     fn st_in1() -> c_int;
     fn st_in2() -> c_int;
-    fn st_nobs() -> c_int;
-    fn st_nvar() -> c_int;
     fn st_nvars() -> c_int;
     fn st_ifobs(obs: c_int) -> c_uchar;
     fn st_is_missing(z: c_double) -> c_uchar;
@@ -31,10 +33,12 @@ extern "C" {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 mod test_stubs {
     use super::*;
 
+    pub(super) unsafe fn st_macro_save(_: *const c_char, _: *const c_char) -> c_int {
+        STATA_OK
+    }
     pub(super) unsafe fn st_error(_message: *const c_char) -> c_int {
         0
     }
@@ -45,12 +49,6 @@ mod test_stubs {
         1
     }
     pub(super) unsafe fn st_in2() -> c_int {
-        0
-    }
-    pub(super) unsafe fn st_nobs() -> c_int {
-        0
-    }
-    pub(super) unsafe fn st_nvar() -> c_int {
         0
     }
     pub(super) unsafe fn st_nvars() -> c_int {
@@ -116,7 +114,6 @@ fn ensure_newline_cstring(message: &str) -> CString {
 }
 
 /// Print an informational message to the Stata console.
-#[allow(dead_code)]
 pub fn display(message: &str) {
     let cstr = ensure_newline_cstring(message);
     unsafe {
@@ -130,18 +127,6 @@ pub fn error(message: &str) {
     unsafe {
         let _ = st_error(cstr.as_ptr());
     }
-}
-
-/// Return total dataset observation count (`SF_nobs`).
-#[allow(dead_code)]
-pub fn total_obs() -> usize {
-    usize::try_from(unsafe { st_nobs() }).unwrap_or(0)
-}
-
-/// Return total dataset variable count (`SF_nvar`).
-#[allow(dead_code)]
-pub fn dataset_var_count() -> usize {
-    usize::try_from(unsafe { st_nvar() }).unwrap_or(0)
 }
 
 /// Return number of variables in the `plugin call` varlist (`SF_nvars`).
@@ -166,6 +151,27 @@ pub fn active_obs() -> Vec<c_int> {
     obs
 }
 
+fn plugin_var_indices(
+    start: usize,
+    ncols: usize,
+    label: &str,
+    output: bool,
+) -> Result<std::ops::RangeInclusive<c_int>, String> {
+    let output = if output { " output" } else { "" };
+    let nvars = plugin_var_count();
+    let last = start
+        .checked_add(ncols)
+        .and_then(|end| end.checked_sub(1))
+        .ok_or_else(|| format!("{label}{output} variable index overflow"))?;
+    if start == 0 || last > nvars {
+        return Err(format!(
+            "{label} requires plugin{output} varlist indices {start}..={last}, but only {nvars} variables were passed"
+        ));
+    }
+    // Nonempty column ranges fit c_int because SF_nvars reports a c_int.
+    Ok(start as c_int..=last as c_int)
+}
+
 /// Read `ncols` contiguous variables from the `plugin call` varlist starting at
 /// 1-based `var_1based_start` across `obs`, returning row-major `obs.len() x ncols`.
 pub fn read_var_matrix(
@@ -177,30 +183,16 @@ pub fn read_var_matrix(
     if ncols == 0 {
         return Ok(Vec::new());
     }
-    let nvars = plugin_var_count();
-    let last_var = var_1based_start
-        .checked_add(ncols)
-        .and_then(|end| end.checked_sub(1))
-        .ok_or_else(|| format!("{label} variable index overflow"))?;
-    if var_1based_start == 0 || last_var > nvars {
-        return Err(format!(
-            "{label} requires plugin varlist indices {var_1based_start}..={last_var}, but only {nvars} variables were passed"
-        ));
-    }
-    if c_int::try_from(last_var).is_err() {
-        return Err(format!("{label} variable index {last_var} exceeds c_int range"));
-    }
+    let vars = plugin_var_indices(var_1based_start, ncols, label, false)?;
 
-    let n = obs.len();
-    let total = n
+    let total = obs
+        .len()
         .checked_mul(ncols)
         .ok_or_else(|| format!("{label} buffer size overflow"))?;
-    let mut out = vec![0.0; total];
+    let mut out = Vec::with_capacity(total);
 
-    for (row_idx, &st_obs) in obs.iter().enumerate() {
-        for col_idx in 0..ncols {
-            let var_idx = c_int::try_from(var_1based_start + col_idx)
-                .map_err(|_| format!("{label} variable index exceeds c_int range"))?;
+    for &st_obs in obs {
+        for (col_idx, var_idx) in vars.clone().enumerate() {
             let mut val: c_double = 0.0;
             let rc = unsafe { st_vdata(var_idx, st_obs, &mut val) };
             if rc != STATA_OK {
@@ -214,76 +206,48 @@ pub fn read_var_matrix(
                     col_idx + 1
                 ));
             }
-            out[row_idx * ncols + col_idx] = val;
+            out.push(val);
         }
     }
     Ok(out)
 }
 
-fn matrix_dims_cstr(name: &str, c_name: &CStr) -> Result<(c_int, c_int), String> {
-    let rows = unsafe { st_row(c_name.as_ptr()) };
-    let cols = unsafe { st_col(c_name.as_ptr()) };
-    if rows <= 0 || cols <= 0 {
+fn checked_matrix(name: &str, [rows, cols]: [c_int; 2], prefix: &str) -> Result<CString, String> {
+    let c_name = to_cstring(name, "matrix name")?;
+    let mat_rows = unsafe { st_row(c_name.as_ptr()) };
+    let mat_cols = unsafe { st_col(c_name.as_ptr()) };
+    if mat_rows <= 0 || mat_cols <= 0 {
         return Err(format!(
-            "Stata matrix '{name}' is missing or empty ({rows}x{cols})"
+            "Stata matrix '{name}' is missing or empty ({mat_rows}x{mat_cols})"
         ));
     }
-    Ok((rows, cols))
-}
-
-/// Query Stata matrix dimensions `(rows, cols)`.
-#[allow(dead_code)]
-pub fn matrix_dims(name: &str) -> Result<(usize, usize), String> {
-    let c_name = to_cstring(name, "matrix name")?;
-    let (rows, cols) = matrix_dims_cstr(name, &c_name)?;
-    let rows_u = usize::try_from(rows).map_err(|_| format!("invalid row count {rows} for '{name}'"))?;
-    let cols_u = usize::try_from(cols).map_err(|_| format!("invalid col count {cols} for '{name}'"))?;
-    Ok((rows_u, cols_u))
-}
-
-/// Read a Stata matrix into a row-major `expected_rows x expected_cols` `Vec<f64>`.
-///
-/// Stata SPI v3 `SF_mat_el` uses 1-based row/col indices (`1..=rows`, `1..=cols`).
-pub fn read_matrix(
-    name: &str,
-    expected_rows: usize,
-    expected_cols: usize,
-) -> Result<Vec<f64>, String> {
-    let expected_rows_i32 = c_int::try_from(expected_rows)
-        .map_err(|_| format!("Stata matrix '{name}' expected rows {expected_rows} exceeds i32::MAX"))?;
-    let expected_cols_i32 = c_int::try_from(expected_cols)
-        .map_err(|_| format!("Stata matrix '{name}' expected cols {expected_cols} exceeds i32::MAX"))?;
-    let c_name = to_cstring(name, "matrix name")?;
-    let (mat_rows, mat_cols) = matrix_dims_cstr(name, &c_name)?;
-    if mat_rows != expected_rows_i32 || mat_cols != expected_cols_i32 {
+    if mat_rows != rows || mat_cols != cols {
         return Err(format!(
-            "Stata matrix '{name}' has dimensions {mat_rows}x{mat_cols}, expected {expected_rows_i32}x{expected_cols_i32}"
+            "{prefix}Stata matrix '{name}' has dimensions {mat_rows}x{mat_cols}, expected {rows}x{cols}"
         ));
     }
-    let total = expected_rows
-        .checked_mul(expected_cols)
-        .ok_or_else(|| format!("Stata matrix '{name}' size overflow"))?;
-    let mut out = vec![0.0; total];
-    for r in 0..expected_rows {
-        let r_i32 = c_int::try_from(r + 1)
-            .map_err(|_| format!("Stata matrix '{name}' row index overflow"))?;
-        for c in 0..expected_cols {
-            let c_i32 = c_int::try_from(c + 1)
-                .map_err(|_| format!("Stata matrix '{name}' col index overflow"))?;
-            let mut val: c_double = 0.0;
-            let rc = unsafe { st_mat_el(c_name.as_ptr(), r_i32, c_i32, &mut val) };
-            if rc != STATA_OK {
-                return Err(format!(
-                    "SF_mat_el failed for '{name}'[{r_i32},{c_i32}] (rc={rc})"
-                ));
-            }
-            if unsafe { st_is_missing(val) } != 0 || !val.is_finite() {
-                return Err(format!(
-                    "missing or non-finite entry in matrix '{name}'[{r_i32},{c_i32}]"
-                ));
-            }
-            out[r * expected_cols + c] = val;
+    Ok(c_name)
+}
+
+/// Read a fitted coefficient row from a Stata matrix.
+pub fn read_matrix_row(name: &str, expected_cols: usize) -> Result<Vec<f64>, String> {
+    let cols = c_int::try_from(expected_cols).map_err(|_| {
+        format!("Stata matrix '{name}' expected cols {expected_cols} exceeds i32::MAX")
+    })?;
+    let c_name = checked_matrix(name, [1, cols], "")?;
+    let mut out = Vec::with_capacity(expected_cols);
+    for c in 1..=cols {
+        let mut value = 0.0;
+        let rc = unsafe { st_mat_el(c_name.as_ptr(), 1, c, &mut value) };
+        if rc != STATA_OK {
+            return Err(format!("SF_mat_el failed for '{name}'[1,{c}] (rc={rc})"));
         }
+        if unsafe { st_is_missing(value) } != 0 || !value.is_finite() {
+            return Err(format!(
+                "missing or non-finite entry in matrix '{name}'[1,{c}]"
+            ));
+        }
+        out.push(value);
     }
     Ok(out)
 }
@@ -300,16 +264,7 @@ pub fn write_var_matrix(
     if ncols == 0 {
         return Ok(());
     }
-    let nvars = plugin_var_count();
-    let last_var = var_1based_start
-        .checked_add(ncols)
-        .and_then(|end| end.checked_sub(1))
-        .ok_or_else(|| format!("{label} output variable index overflow"))?;
-    if var_1based_start == 0 || last_var > nvars {
-        return Err(format!(
-            "{label} requires plugin output varlist indices {var_1based_start}..={last_var}, but only {nvars} variables were passed"
-        ));
-    }
+    let vars = plugin_var_indices(var_1based_start, ncols, label, true)?;
     let expected = obs
         .len()
         .checked_mul(ncols)
@@ -321,17 +276,20 @@ pub fn write_var_matrix(
             obs.len()
         ));
     }
-    for (row_idx, &st_obs) in obs.iter().enumerate() {
-        for col_idx in 0..ncols {
-            let var_idx = c_int::try_from(var_1based_start + col_idx)
-                .map_err(|_| format!("{label} output variable index exceeds c_int range"))?;
-            let val = data[row_idx * ncols + col_idx];
-            if !val.is_finite() {
-                return Err(format!(
-                    "non-finite output value in {label} at obs {st_obs}, col {}",
-                    col_idx + 1
-                ));
-            }
+    if obs.iter().any(|&row| row <= 0) {
+        return Err(format!(
+            "{label} output observation indices must be positive"
+        ));
+    }
+    if let Some(index) = data.iter().position(|&value| !storable(value)) {
+        return Err(format!(
+            "invalid Stata output value in {label} at obs {}, col {}",
+            obs[index / ncols],
+            index % ncols + 1
+        ));
+    }
+    for (&st_obs, row) in obs.iter().zip(data.chunks_exact(ncols)) {
+        for (var_idx, &val) in vars.clone().zip(row) {
             let rc = unsafe { st_vstore(var_idx, st_obs, val) };
             if rc != STATA_OK {
                 return Err(format!(
@@ -348,33 +306,96 @@ pub fn read_f64_bin_file(path: &str, expected_len: usize, label: &str) -> Result
     let expected_bytes = expected_len
         .checked_mul(8)
         .ok_or_else(|| format!("{label} byte length overflow"))?;
-    let mut file = File::open(path).map_err(|e| format!("failed to open {label} file '{path}': {e}"))?;
-    let mut buf = Vec::with_capacity(expected_bytes);
-    file.read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read {label} file '{path}': {e}"))?;
-    if buf.len() != expected_bytes {
+    let file =
+        File::open(path).map_err(|e| format!("failed to open {label} file '{path}': {e}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect {label} file '{path}': {e}"))?;
+    if !metadata.is_file() || metadata.len() != expected_bytes as u64 {
         return Err(format!(
             "{label} binary file length {} bytes does not match expected {expected_bytes} bytes",
-            buf.len()
+            metadata.len()
         ));
     }
-    let mut out = Vec::with_capacity(expected_len);
-    for (idx, chunk) in buf.chunks_exact(8).enumerate() {
-        let val = f64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
-        if !val.is_finite() {
+    let mut reader = BufReader::new(file);
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected_len)
+        .map_err(|e| format!("failed to allocate {label} inputs: {e}"))?;
+    let mut chunk = [0; 8];
+    for idx in 0..expected_len {
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|e| format!("failed to read {label} file '{path}': {e}"))?;
+        let val = f64::from_le_bytes(chunk);
+        if !storable(val) {
             return Err(format!(
-                "non-finite entry in {label} file at index {idx}"
+                "invalid Stata numeric entry in {label} file at index {idx}"
             ));
         }
         out.push(val);
     }
+    if reader
+        .read(&mut chunk[..1])
+        .map_err(|e| format!("failed to read {label} file '{path}': {e}"))?
+        != 0
+    {
+        return Err(format!(
+            "unexpected trailing bytes in {label} file '{path}'"
+        ));
+    }
     Ok(out)
+}
+
+/// Write a row-major matrix to `path` as `[rows_f64, cols_f64, data...]` LE binary64,
+/// mapping non-storable entries (`inf`/`NaN`) to Stata's missing value (`SV_missval`).
+pub fn write_f64_bin_file<const COLS: usize>(
+    path: &str,
+    rows: impl ExactSizeIterator<Item = [f64; COLS]>,
+) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+    let file = File::create(path).map_err(|e| format!("failed to create '{path}': {e}"))?;
+    let mut writer = BufWriter::new(file);
+    for hdr in [rows.len() as f64, COLS as f64] {
+        writer
+            .write_all(&hdr.to_le_bytes())
+            .map_err(|e| format!("failed to write header to '{path}': {e}"))?;
+    }
+    let miss = unsafe { st_missval() };
+    for row in rows {
+        let bytes = row.map(|val| if storable(val) { val } else { miss }.to_le_bytes());
+        writer
+            .write_all(bytes.as_flattened())
+            .map_err(|e| format!("failed to write matrix to '{path}': {e}"))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("failed to flush '{path}': {e}"))
 }
 
 /// Store a row-major `rows x cols` slice into an existing Stata matrix.
 ///
 /// Stata SPI v3 `SF_mat_store` uses 1-based row/col indices (`1..=rows`, `1..=cols`).
 pub fn write_matrix(name: &str, rows: usize, cols: usize, data: &[f64]) -> Result<(), String> {
+    write_matrix_values(name, rows, cols, data, false)
+}
+
+/// Stata represents an unbounded endpoint or unreachable cutoff with a missing value.
+pub fn write_matrix_with_infinity(
+    name: &str,
+    rows: usize,
+    cols: usize,
+    data: &[f64],
+) -> Result<(), String> {
+    write_matrix_values(name, rows, cols, data, true)
+}
+
+fn write_matrix_values(
+    name: &str,
+    rows: usize,
+    cols: usize,
+    data: &[f64],
+    allow_infinity: bool,
+) -> Result<(), String> {
     if rows == 0 || cols == 0 {
         return Err(format!(
             "target Stata matrix '{name}' dimensions must be positive (got {rows}x{cols})"
@@ -394,38 +415,26 @@ pub fn write_matrix(name: &str, rows: usize, cols: usize, data: &[f64]) -> Resul
         ));
     }
     for (idx, &val) in data.iter().enumerate() {
-        if !val.is_finite() {
+        if !storable(val) && !(allow_infinity && val == f64::INFINITY) {
             return Err(format!(
-                "cannot store non-finite value into matrix '{name}'[{},{}]",
+                "cannot store non-finite or missing value into matrix '{name}'[{},{}]",
                 idx / cols + 1,
                 idx % cols + 1
             ));
         }
     }
-    let c_name = to_cstring(name, "matrix name")?;
-    let mat_rows = unsafe { st_row(c_name.as_ptr()) };
-    let mat_cols = unsafe { st_col(c_name.as_ptr()) };
-    if mat_rows <= 0 || mat_cols <= 0 {
-        return Err(format!(
-            "Stata matrix '{name}' is missing or empty ({mat_rows}x{mat_cols})"
-        ));
-    }
-    if mat_rows != rows_i32 || mat_cols != cols_i32 {
-        return Err(format!(
-            "target Stata matrix '{name}' has dimensions {mat_rows}x{mat_cols}, expected {rows_i32}x{cols_i32}"
-        ));
-    }
-    for r in 0..rows {
-        let r_i32 = c_int::try_from(r + 1)
-            .map_err(|_| format!("Stata matrix '{name}' row index overflow"))?;
-        for c in 0..cols {
-            let c_i32 = c_int::try_from(c + 1)
-                .map_err(|_| format!("Stata matrix '{name}' col index overflow"))?;
-            let val = data[r * cols + c];
-            let rc = unsafe { st_mat_store(c_name.as_ptr(), r_i32, c_i32, val) };
+    let c_name = checked_matrix(name, [rows_i32, cols_i32], "target ")?;
+    for (r, row) in (1..=rows_i32).zip(data.chunks_exact(cols)) {
+        for (c, &val) in (1..=cols_i32).zip(row) {
+            let val = if val == f64::INFINITY {
+                unsafe { st_missval() }
+            } else {
+                val
+            };
+            let rc = unsafe { st_mat_store(c_name.as_ptr(), r, c, val) };
             if rc != STATA_OK {
                 return Err(format!(
-                    "SF_mat_store failed for '{name}'[{r_i32},{c_i32}] (rc={rc})"
+                    "SF_mat_store failed for '{name}'[{r},{c}] (rc={rc})"
                 ));
             }
         }
@@ -435,23 +444,17 @@ pub fn write_matrix(name: &str, rows: usize, cols: usize, data: &[f64]) -> Resul
 
 /// Save a finite scalar value into a Stata scalar.
 pub fn save_scalar(name: &str, value: f64) -> Result<(), String> {
-    if !value.is_finite() {
-        return Err(format!("cannot store non-finite scalar '{name}'"));
-    }
-    let c_name = to_cstring(name, "scalar name")?;
-    let rc = unsafe { st_scal_save(c_name.as_ptr(), value) };
-    if rc != STATA_OK {
-        return Err(format!("SF_scal_save failed for '{name}' (rc={rc})"));
-    }
-    Ok(())
+    save_scalar_or_missing(name, Some(value))
 }
 
 /// Save a finite scalar value, or Stata's missing value (`SV_missval`) when `None`.
 pub fn save_scalar_or_missing(name: &str, value: Option<f64>) -> Result<(), String> {
     let raw = match value {
         Some(v) => {
-            if !v.is_finite() {
-                return Err(format!("cannot store non-finite scalar '{name}'"));
+            if !storable(v) {
+                return Err(format!(
+                    "cannot store non-finite or missing scalar '{name}'"
+                ));
             }
             v
         }
@@ -479,7 +482,7 @@ mod tests {
         // test_stubs::st_row/st_col return 0, so dimension check rejects missing matrix
         let err = write_matrix("m", 2, 2, &[1.0, 2.0, 3.0, 4.0]).unwrap_err();
         assert!(err.contains("missing or empty"));
-        let err_read = read_matrix("m", usize::MAX, 1).unwrap_err();
+        let err_read = read_matrix_row("m", usize::MAX).unwrap_err();
         assert!(err_read.contains("i32::MAX"));
         assert!(save_scalar_or_missing("s", Some(f64::NAN)).is_err());
     }
@@ -520,5 +523,18 @@ mod tests {
         assert!(read_f64_bin_file(path_str, 1, "emat").is_err());
         let _ = std::fs::remove_file(&path);
         assert!(read_f64_bin_file(path_str, 1, "emat").is_err());
+    }
+}
+
+pub fn save_macro(name: &str, value: &str) -> Result<(), String> {
+    let name = CString::new(name).map_err(|_| "invalid Stata macro name")?;
+    let value = CString::new(value).map_err(|_| "invalid Stata macro value")?;
+    let code = unsafe { st_macro_save(name.as_ptr(), value.as_ptr()) };
+    if code == STATA_OK {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not write Stata build metadata (code {code})"
+        ))
     }
 }

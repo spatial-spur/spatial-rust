@@ -1,0 +1,48 @@
+"""Spatial correlation-robust inference and spatial unit root diagnostics."""
+
+from ._native import TiedEigenspaceError, build_info
+from .scpc import SCPCResult, scpc
+from .spur import (
+    HalfLifePointResult,
+    HalfLifeResult,
+    PipelineResult,
+    Simulation,
+    TestResult,
+    load_chetty_data,
+    spur,
+    spurhalflife,
+    spurhalflife_point,
+    spurtest,
+    spurtest_i0,
+    spurtest_i0resid,
+    spurtest_i1,
+    spurtest_i1resid,
+    spurtransform,
+    standardize,
+)
+
+__version__ = build_info()["package_version"]
+
+__all__ = [
+    "HalfLifePointResult",
+    "HalfLifeResult",
+    "PipelineResult",
+    "SCPCResult",
+    "Simulation",
+    "TestResult",
+    "TiedEigenspaceError",
+    "__version__",
+    "build_info",
+    "load_chetty_data",
+    "scpc",
+    "spur",
+    "spurhalflife",
+    "spurhalflife_point",
+    "spurtest",
+    "spurtest_i0",
+    "spurtest_i0resid",
+    "spurtest_i1",
+    "spurtest_i1resid",
+    "spurtransform",
+    "standardize",
+]

@@ -1,8 +1,9 @@
 [package]
 name = "spatial-spur-rust"
-version = "0.2.3"
+version = "0.6.0"
 edition = "2021"
-description = "Shared PyO3 Rust backend for scpc-python and spur-python"
+rust-version.workspace = true
+description = "Native Python bindings for Spatial SPUR"
 license = "MIT"
 
 [lib]
@@ -13,3 +14,6 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py311"] }
 numpy = "0.22"
 spatial-core = { path = "../spatial-core" }
+
+[lints]
+workspace = true

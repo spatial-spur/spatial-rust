@@ -1,0 +1,73 @@
+[build-system]
+requires = ["maturin>=1.9.3,<2"]
+build-backend = "maturin"
+
+[project]
+name = "spatial-spur"
+dynamic = ["version"]
+description = "Spatial correlation-robust inference and spatial unit root diagnostics"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [
+  { name = "Paul David Boll", email = "david.boll@warwick.ac.uk" },
+  { name = "Daniel Goettlich" },
+  { name = "Sascha O. Becker" },
+  { name = "Hans-Joachim Voth" },
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Rust",
+  "Topic :: Scientific/Engineering :: Mathematics",
+]
+keywords = ["econometrics", "spatial", "scpc", "spur", "inference"]
+dependencies = ["numpy>=1.26", "pandas>=2.2", "patsy>=1.0", "statsmodels>=0.14.6"]
+license = "MIT AND CC-BY-4.0"
+license-files = ["LICENSE", "crates/spatial-py/THIRD_PARTY_NOTICES.txt", "python/spatial_spur/data/COPYRIGHTS.txt"]
+
+[project.urls]
+Repository = "https://github.com/spatial-spur/spatial-rust"
+
+[project.optional-dependencies]
+pyfixest = [
+  "pyfixest>=0.50.1,<0.51",
+  "formulaic>=1.2.1,<1.2.2",
+  # Numba 0.62.x is the last release with Intel macOS wheels.
+  "numba<0.63; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
+test = ["pytest>=8", "ruff>=0.13", "scipy>=1.13"]
+
+[tool.maturin]
+manifest-path = "crates/spatial-py/Cargo.toml"
+module-name = "spatial_spur._native"
+python-source = "python"
+python-packages = ["spatial_spur"]
+locked = true
+sdist-generator = "git"
+exclude = [
+  "crates/spatial-stata/c/**",
+  "crates/spatial-stata/Makefile",
+  "crates/spatial-stata/build_windows.ps1",
+  "r/**",
+  "stata/**",
+  "spec/**",
+  "fixtures/**",
+  "scripts/**",
+  ".agents/**",
+  ".github/**",
+  "MILESTONE_1_HANDOFF.md",
+  "AGENTS.md",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+pythonpath = ["."]
