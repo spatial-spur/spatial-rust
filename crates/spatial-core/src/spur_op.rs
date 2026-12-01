@@ -747,30 +747,17 @@ fn center_scaled_y_column(
         return Err(zero_variation());
     }
     let anchor = min.midpoint(max);
-    let mut col = vec![0.0_f64; n];
-    let mut scale = 0.0_f64;
-    for (dst, row) in col.iter_mut().zip(y.chunks_exact(n_y)) {
-        let shifted = row[j] - anchor;
-        scale = scale.max(shifted.abs());
-        *dst = shifted;
-    }
-    if !scale.is_finite() || scale == 0.0 {
-        return Err(zero_variation());
-    }
-    let mut sum = 0.0_f64;
-    for v in &mut col {
-        *v /= scale;
-        sum += *v;
-    }
-    let mean = sum / (n as f64);
-    let mut max_abs = 0.0_f64;
+    // Centering preserves order, so both max-absolute scales occur at an endpoint.
+    let scale = (min - anchor).abs().max((max - anchor).abs());
+    let normalize = |x| (x - anchor) / scale;
+    let mut col: Vec<_> = y.chunks_exact(n_y).map(|row| normalize(row[j])).collect();
+    let mean = col.iter().fold(0.0, |sum, value| sum + value) / n as f64;
     for v in &mut col {
         *v -= mean;
-        max_abs = max_abs.max(v.abs());
     }
-    if !max_abs.is_finite() || max_abs == 0.0 {
-        return Err(zero_variation());
-    }
+    let max_abs = (normalize(min) - mean)
+        .abs()
+        .max((normalize(max) - mean).abs());
     let norm = max_abs * linalg::norm_in_scaled_units(col.iter().copied(), max_abs);
     if !norm.is_finite() || norm <= 0.0 {
         return Err(zero_variation());
