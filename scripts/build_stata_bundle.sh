@@ -12,6 +12,6 @@ cp "$root/stata/"*.ado "$root/stata/"*.pkg "$root/stata/stata.toc" "$output/"
 for help in "$root"/stata/*.sthlp; do
   if [[ -f "$help" ]]; then cp "$help" "$output/"; fi
 done
-cp "$root/LICENSE" "$output/LICENSE"
-cp "$root/crates/spatial-py/THIRD_PARTY_NOTICES.txt" "$output/THIRD_PARTY_NOTICES.txt"
-cp "$root/crates/spatial-stata/c/SPI-NOTICE" "$output/SPI-NOTICE"
+cp "$root/LICENSE" "$output/spatial_spur_LICENSE.txt"
+cp "$root/crates/spatial-py/THIRD_PARTY_NOTICES.txt" "$output/spatial_spur_THIRD_PARTY_NOTICES.txt"
+cp "$root/crates/spatial-stata/c/SPI-NOTICE" "$output/spatial_spur_SPI-NOTICE.txt"

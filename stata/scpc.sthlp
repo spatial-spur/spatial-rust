@@ -28,7 +28,7 @@
 {synopt :{opt avc(#)}}worst-case average pairwise correlation in {cmd:(0, 1)}; default is {cmd:0.03}{p_end}
 {synopt :{opt cvs}}compute and display critical values at the 68%, 90%, 95%, and 99% levels{p_end}
 {synopt :{opt unc:ond}}report unconditional (asymptotic normal / minimax) critical values rather than conditional SCPC critical values{p_end}
-{synopt :{opt lat:long}}treat {cmd:s_1} as latitude and {cmd:s_2} as longitude (degrees) using great-circle chordal distances{p_end}
+{synopt :{opt lat:long}}treat {cmd:s_1} as latitude and {cmd:s_2} as longitude (degrees) using great-circle arc distances (meters){p_end}
 {synopt :{opt cl:uster(varname)}}group observations into spatial sites indexed by {it:varname}{p_end}
 
 {syntab:Geometry and Approximation}
@@ -78,7 +78,7 @@ It takes the immediately preceding unweighted {cmd:regress}, one-way {cmd:areg} 
 {opt uncond} uses unconditional rather than regressor-conditioned critical values (required after {cmd:areg}).{p_end}
 
 {phang}
-{opt latlong} interprets {cmd:s_1} as latitude and {cmd:s_2} as longitude in degrees and uses spherical chordal distances.{p_end}
+{opt latlong} interprets {cmd:s_1} as latitude and {cmd:s_2} as longitude in degrees and uses great-circle arc distances in meters.{p_end}
 
 {phang}
 {opt cluster(varname)} treats observations sharing a value of {it:varname} as a single spatial site (with constant site coordinates).{p_end}
@@ -138,6 +138,7 @@ It takes the immediately preceding unweighted {cmd:regress}, one-way {cmd:areg} 
 {synopt:{cmd:e(calibration_residual)}}achieved minus requested average correlation{p_end}
 {synopt:{cmd:e(calibration_iterations)}}number of decay solver iterations{p_end}
 {synopt:{cmd:e(cv_tolerance)}}critical-value solver tolerance{p_end}
+{synopt:{cmd:e(nthreads_requested)}}requested Rust thread count ({cmd:-1} for default runtime policy){p_end}
 {synopt:{cmd:e(seed)}, {cmd:e(landmarks)}, {cmd:e(landmark_samples)}}Nyström settings (stored when {cmd:method(nystrom)} is used){p_end}
 
 {p2col 5 24 28 2: Macros}{p_end}
@@ -166,7 +167,7 @@ It takes the immediately preceding unweighted {cmd:regress}, one-way {cmd:areg} 
 {title:Authors}
 
 {pstd}
-Paul David Boll, Sascha O. Becker, Ulrich K. Müller, Mark W. Watson, and Hans-Joachim Voth.{break}
+Paul David Boll, Daniel Goettlich, Sascha O. Becker, Ulrich K. Müller, Mark W. Watson, and Hans-Joachim Voth.{break}
 Unified Rust architecture for Spatial SPUR.
 
 

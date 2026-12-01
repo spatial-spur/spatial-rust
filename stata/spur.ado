@@ -125,7 +125,7 @@ program spur, rclass sortpreserve
     }
     return scalar q = `q'
     return scalar nrep = `nrep'
-    return scalar tuning_draws = cond(`nrep_tune' > 0, `nrep_tune', cond(`"`drawfile'"' == "", 100000, `nrep'))
+    return scalar tuning_draws = cond(`nrep_tune' > 0, `nrep_tune', cond(`"`drawfile'"' != "" & `"`tunefile'"' == "", `nrep', 100000))
     return scalar n_obs = `n'
     return scalar n_excluded = `n_excluded'
     return scalar n_sites = `n'

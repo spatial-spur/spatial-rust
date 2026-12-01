@@ -37,7 +37,25 @@ assert "`r(calibration_status)'" != ""
 assert "`r(tuning_status)'" != ""
 assert `"`c(rngstate)'"' == `"`state'"'
 spurtest i0 y, q(4) nrep(80) nrep_tune(25) seed(3000000000) backend(rust)
+assert r(tuning_draws) == 25
 assert `"`c(rngstate)'"' == `"`state'"'
+tempfile draw_inf draw_tune
+mata:
+    _fh = fopen(st_local("draw_inf"), "w")
+    for (_i = 1; _i <= 4 * 20; _i++) fwrite(_fh, char(0) + char(0) + char(0) + char(0) + char(0) + char(0) + char(240) + char(63))
+    fclose(_fh)
+    _fh = fopen(st_local("draw_tune"), "w")
+    _blk = J(1, 1000, char(0) + char(0) + char(0) + char(0) + char(0) + char(0) + char(240) + char(63))
+    _s = ""
+    for (_j = 1; _j <= 1000; _j++) _s = _s + _blk[1, _j]
+    for (_k = 1; _k <= 400; _k++) fwrite(_fh, _s)
+    fclose(_fh)
+    rmexternal("_fh"); rmexternal("_i"); rmexternal("_blk"); rmexternal("_s"); rmexternal("_j"); rmexternal("_k")
+end
+spurtest i0 y, q(4) nrep(20) drawfile("`draw_inf'") tunefile("`draw_tune'") backend(rust) nthreads(1)
+assert r(tuning_draws) == 100000
+spur y x, q(4) nrep(20) drawfile("`draw_inf'") tunefile("`draw_tune'") replace backend(rust) nthreads(1)
+assert r(tuning_draws) == 100000
 spurhalflife y, q(4) nrep(200) h0(0.25) backend(rust) nthreads(1)
 assert inrange(r(p), 0, 1)
 assert "`r(bypass_reason)'" != ""

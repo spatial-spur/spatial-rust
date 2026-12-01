@@ -25,7 +25,7 @@
 {syntab:SPUR Diagnostics & Transformation}
 {synopt :{opt q(#)}}number of low-frequency spatial directions ({cmd:>= 2}); default is {cmd:15}{p_end}
 {synopt :{opt nr:ep(#)}}Monte Carlo draws for inference critical values; default is {cmd:100000}{p_end}
-{synopt :{opt nrep_t:une(#)}}Monte Carlo draws for alternative strength tuning; defaults to {opt nrep()}{p_end}
+{synopt :{opt nrep_tune(#)}}Monte Carlo draws for alternative strength tuning; default is {cmd:100000} (or {opt nrep()} when only {opt drawfile()} is given){p_end}
 {synopt :{opt seed(#)}}random seed in {cmd:[0, 4294967295]}; default is {cmd:42}{p_end}
 {synopt :{opt prefix(name)}}prefix for generated LBM-GLS transformed variables; default is {cmd:h_}{p_end}
 {synopt :{opt replace}}overwrite existing variables sharing {opt prefix()}{p_end}
@@ -75,7 +75,7 @@ Note that LBM-GLS transformed variables are weighted-centered rather than untran
 {synopt:{cmd:r(i0resid_p)}, {cmd:r(i0resid_teststat)}, {cmd:r(i0resid_ha_param)}}residual I(0) p-value, statistic, and alternative parameter{p_end}
 {synopt:{cmd:r(i1resid_p)}, {cmd:r(i1resid_teststat)}, {cmd:r(i1resid_ha_param)}}residual I(1) p-value, statistic, and alternative parameter{p_end}
 {synopt:{cmd:r(q)}, {cmd:r(nrep)}, {cmd:r(tuning_draws)}}SPUR diagnostic order and Monte Carlo draw counts{p_end}
-{synopt:{cmd:r(n_obs)}, {cmd:r(n_sites)}}observation and spatial site counts{p_end}
+{synopt:{cmd:r(n_obs)}, {cmd:r(n_excluded)}, {cmd:r(n_sites)}}observation, excluded-row, and spatial site counts{p_end}
 {synopt:{cmd:r(whitening_rank)}}LBM-GLS transformation whitening rank{p_end}
 {synopt:{cmd:r(levels_q)}, {cmd:r(transformed_q)}}SCPC {it:q} for levels and transformed regressions{p_end}
 {synopt:{cmd:r(seed)}}Monte Carlo seed when {opt drawfile()} is not given{p_end}
@@ -86,7 +86,7 @@ Note that LBM-GLS transformed variables are weighted-centered rather than untran
 
 {p2col 5 28 32 2: Matrices}{p_end}
 {synopt:{cmd:r(diagnostics)}}4x3 matrix ({cmd:statistic p ha_param}) for {cmd:i0 i1 i0resid i1resid}{p_end}
-{synopt:{cmd:r(diagnostic_info)}}4x3 matrix ({cmd:tied all_directions best_tuning_power}){p_end}
+{synopt:{cmd:r(diagnostic_info)}}4x8 matrix ({cmd:tied all_directions best_tuning_power advisory_flags exceedance_count reject_01 reject_05 reject_10}){p_end}
 {synopt:{cmd:r(diagnostic_cutoffs)}}4x3 matrix of 1%, 5%, 10% critical values{p_end}
 {synopt:{cmd:r(levels_scpcstats)}, {cmd:r(transformed_scpcstats)}}SCPC regression tables before and after LBM-GLS{p_end}
 {synopt:{cmd:r(levels_critical_95)}, {cmd:r(transformed_critical_95)}}95% SCPC critical values{p_end}

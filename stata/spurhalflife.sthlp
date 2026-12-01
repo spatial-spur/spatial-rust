@@ -63,7 +63,8 @@ By default, endpoints are expressed in coordinate units (or meters with {opt lat
 {synopt:{cmd:r(max_dist)}}maximum pairwise sample distance (diameter){p_end}
 {synopt:{cmd:r(n_components)}}number of connected intervals in the confidence set{p_end}
 {synopt:{cmd:r(empty)}, {cmd:r(unbounded)}}indicators for an empty or right-unbounded confidence set{p_end}
-{synopt:{cmd:r(tied)}, {cmd:r(all_directions)}}eigenspace tie and direction retention indicators{p_end}
+{synopt:{cmd:r(tied)}, {cmd:r(all_directions)}, {cmd:r(advisory_flags)}}eigenspace tie, direction retention, and advisory bitmask indicators{p_end}
+{synopt:{cmd:r(h0_norm)}, {cmd:r(h0_phys)}, {cmd:r(t0)}, {cmd:r(exceedance_count)}, {cmd:r(p)}, {cmd:r(accepted)}}point-null outputs when {opt h0()} is specified (along with {cmd:r(max_dist)}, {cmd:r(quadrature_panels)}, and {cmd:r(advisory_flags)}){p_end}
 {synopt:{cmd:r(exact_zero_evaluated)}, {cmd:r(exact_zero_accepted)}, {cmd:r(lower_bound_is_zero)}}exact zero endpoint evaluation/acceptance and boundary indicators{p_end}
 {synopt:{cmd:r(exact_inf_evaluated)}, {cmd:r(exact_inf_accepted)}, {cmd:r(upper_bound_is_inf)}}exact infinity endpoint evaluation/acceptance and boundary indicators{p_end}
 {synopt:{cmd:r(quadrature_panels)}, {cmd:r(quadrature_nodes)}}Gauss-Legendre quadrature configuration{p_end}
@@ -74,10 +75,14 @@ By default, endpoints are expressed in coordinate units (or meters with {opt lat
 {p2col 5 22 26 2: Macros}{p_end}
 {synopt:{cmd:r(status)}, {cmd:r(bypass_reason)}}half-life search status or point-null bypass label{p_end}
 {synopt:{cmd:r(distance_units)}}{cmd:meters} or {cmd:input_units}{p_end}
+{synopt:{cmd:r(normalization)}}{cmd:sample diameter} (confidence-set mode){p_end}
 {synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(profile_id)}, {cmd:r(rng_id)}, {cmd:r(provider)}}Rust runtime and 0.6.0 metadata{p_end}
 
 {p2col 5 22 26 2: Matrices}{p_end}
 {synopt:{cmd:r(components)}}{it:n_components} x 2 matrix of component bounds ({cmd:lower upper}) when non-empty{p_end}
+{synopt:{cmd:r(component_closed)}}{it:n_components} x 2 matrix ({cmd:lower_closed upper_closed}) when non-empty{p_end}
+{synopt:{cmd:r(trace)}}evaluated half-life grid and refinement trace ({cmd:t h_norm h_phys exceedance_count b_draws p accepted stage}){p_end}
+{synopt:{cmd:r(brackets)}}bisection brackets ({cmd:init_t_lo init_t_hi fin_t_lo fin_t_hi h_lo_norm h_hi_norm h_lo_phys h_hi_phys left_accepted bisection_steps}), when present{p_end}
 {p2colreset}{...}
 
 

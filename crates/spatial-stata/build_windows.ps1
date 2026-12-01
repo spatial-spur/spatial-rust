@@ -63,7 +63,7 @@ $tmpLinkDir = (New-Item -ItemType Directory -Force -Path (Join-Path $targetDir '
 
 Push-Location $tmpLinkDir
 try {
-    & cl.exe /nologo /LD /MD /O2 /DSYSTEM=STWIN32 "/I$source" "$source/stplugin.c" "$source/stata_bridge.c" $rustArchive @libraries /Fe:spatial_spur.plugin
+    & cl.exe /nologo /LD /MD /O2 /DSYSTEM=STWIN32 "/I$source" "$source/stplugin.c" "$source/stata_bridge.c" $rustArchive /Fe:spatial_spur.plugin /link @libraries
     if ($LASTEXITCODE -ne 0) {
         throw 'Linking the Stata plugin failed.'
     }
@@ -87,6 +87,6 @@ Copy-Item (Join-Path $stataDir 'stata.toc') $output -Force
 Get-ChildItem -Path $stataDir -Filter '*.sthlp' | ForEach-Object {
     Copy-Item $_.FullName $output -Force
 }
-Copy-Item (Join-Path $repoRoot 'LICENSE') (Join-Path $output 'LICENSE') -Force
-Copy-Item (Join-Path $repoRoot 'crates/spatial-py/THIRD_PARTY_NOTICES.txt') (Join-Path $output 'THIRD_PARTY_NOTICES.txt') -Force
-Copy-Item (Join-Path $source 'SPI-NOTICE') (Join-Path $output 'SPI-NOTICE') -Force
+Copy-Item (Join-Path $repoRoot 'LICENSE') (Join-Path $output 'spatial_spur_LICENSE.txt') -Force
+Copy-Item (Join-Path $repoRoot 'crates/spatial-py/THIRD_PARTY_NOTICES.txt') (Join-Path $output 'spatial_spur_THIRD_PARTY_NOTICES.txt') -Force
+Copy-Item (Join-Path $source 'SPI-NOTICE') (Join-Path $output 'spatial_spur_SPI-NOTICE.txt') -Force

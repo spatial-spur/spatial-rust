@@ -76,7 +76,7 @@ program spurtest, rclass sortpreserve
     return scalar n_sites = `n'
     return scalar q = `q'
     return scalar nrep = `nrep'
-    return scalar tuning_draws = cond(`nrep_tune' > 0, `nrep_tune', cond(`"`drawfile'"' == "", 100000, `nrep'))
+    return scalar tuning_draws = cond(`nrep_tune' > 0, `nrep_tune', cond(`"`drawfile'"' != "" & `"`tunefile'"' == "", `nrep', 100000))
     if `"`drawfile'"' == "" return scalar seed = `seed'
     return local test "`test'"
     return local normalization "sample diameter"
