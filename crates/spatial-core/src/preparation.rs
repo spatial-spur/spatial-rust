@@ -321,8 +321,7 @@ pub(crate) fn thin_svd(
         let ldu = if want_right { m } else { 1 };
         let mut decompose = |work: &mut [f64], lwork: i32| -> Result<(), CoreError> {
             let mut info = 0;
-            // All input and output buffers cover the dimensions above. A one-word
-            // work buffer is the LAPACK workspace query when lwork is -1.
+            // SAFETY: input/output buffers cover `m x n`; work has length 1 for query (-1) and `lwork` for solve.
             unsafe {
                 dgesvd_(
                     job.as_ptr(),
@@ -402,7 +401,7 @@ fn product(
     cols: usize,
     transpose_a: bool,
 ) -> Result<Vec<f64>, CoreError> {
-    let mut result = vec![0.0; checked_len(&[rows, cols])?];
+    let mut result = crate::zeroed(&[rows, cols], "matrix product")?;
     linalg::multiply(a, b, &mut result, rows, inner, cols, transpose_a);
     Ok(result)
 }
@@ -576,7 +575,7 @@ fn prepare_scpc_inputs_with_rank_warning(
     transpose::transpose(req.bread, &mut bread_t, req.n_scores, k);
     let grouped;
     let scores = if let Some(ids) = req.cluster_ids {
-        let mut sums = vec![0.0; checked_len(&[req.n_sites, req.n_scores])?];
+        let mut sums = crate::zeroed(&[req.n_sites, req.n_scores], "grouped regression scores")?;
         linalg::add_grouped_rows(req.scores, ids, req.n_scores, &mut sums);
         grouped = sums;
         grouped.as_slice()

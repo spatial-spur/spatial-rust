@@ -503,9 +503,9 @@ fn accumulate_quad_forms(
     emat: &[f64],
     q: usize,
     nrep: usize,
-) -> (Vec<f64>, Vec<f64>) {
-    let mut qa = vec![0.0_f64; nrep];
-    let mut qb = vec![0.0_f64; nrep];
+) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
+    let mut qa = crate::zeroed(&[nrep], "SPUR quadratic form numerator")?;
+    let mut qb = crate::zeroed(&[nrep], "SPUR quadratic form denominator")?;
     let tile_cols = TILE_COLS.min(nrep);
     let mut buf_a = vec![0.0_f64; q * tile_cols];
     let mut buf_b = vec![0.0_f64; q * tile_cols];
@@ -533,7 +533,7 @@ fn accumulate_quad_forms(
             }
         }
     }
-    (qa, qb)
+    Ok((qa, qb))
 }
 
 impl PreparedDraws {
@@ -562,7 +562,7 @@ impl PreparedDraws {
                 let m_null = alt.whiten_coloring(reference, q);
                 let m_alt = reference.whiten_coloring(&alt, q);
                 let (mut null_stats, q0_alt) =
-                    accumulate_quad_forms(&m_null, &m_alt, &self.tune, q, b);
+                    accumulate_quad_forms(&m_null, &m_alt, &self.tune, q, b)?;
                 for (stat, &norm) in null_stats.iter_mut().zip(&e_sq) {
                     *stat = norm / *stat;
                 }
@@ -824,14 +824,14 @@ fn eval_sim_lr_ratio(
     emat: &[f64],
     q: usize,
     nrep: usize,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, CoreError> {
     let a_ho = ho_ref.whiten_coloring(om_null, q);
     let a_ha = ha_alt.whiten_coloring(om_null, q);
-    let (mut q_ho, q_ha) = accumulate_quad_forms(&a_ho, &a_ha, emat, q, nrep);
+    let (mut q_ho, q_ha) = accumulate_quad_forms(&a_ho, &a_ha, emat, q, nrep)?;
     for (ratio, denom) in q_ho.iter_mut().zip(q_ha) {
         *ratio /= denom;
     }
-    q_ho
+    Ok(q_ho)
 }
 
 fn eval_observed_lr(
@@ -1080,7 +1080,7 @@ fn run_spur_i0_from_basis(
             .collect();
         let eval_grid_point = |&omega: &&[f64]| -> Result<_, CoreError> {
             let null_f = factor_omega_spectral(omega, q)?;
-            let mut lr_ho = eval_sim_lr_ratio(&null_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
+            let mut lr_ho = eval_sim_lr_ratio(&null_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf)?;
             Ok(summarize_sim_lr(&lr, &mut lr_ho))
         };
         let grid_results: Vec<_> =
@@ -1233,7 +1233,7 @@ fn run_spur_i1_from_basis(
         if shape_frob_distance(&ho_f.shape, &ha_f.shape) <= SHAPE_FROB_TOL {
             (vec![f64::INFINITY; 3], None)
         } else {
-            let mut lr_ho = eval_sim_lr_ratio(&ho_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf);
+            let mut lr_ho = eval_sim_lr_ratio(&ho_f, &ho_f, &ha_f, &draws.inf, q, draws.b_inf)?;
             let (cvalue, counts) = summarize_sim_lr(&lr, &mut lr_ho);
             (cvalue, Some(counts))
         };

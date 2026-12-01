@@ -182,12 +182,16 @@ pub(crate) fn project_kernels(
         evaluate(&tiles, &mut result);
     } else {
         let stride = tiles.len().div_ceil(max_shards);
-        let shards: Vec<_> = collect_mapped(0..tiles.len().div_ceil(stride), use_parallel(), |i| {
-            let start = i * stride;
-            let mut shard = vec![0.0_f64; size];
-            evaluate(&tiles[start..(start + stride).min(tiles.len())], &mut shard);
-            shard
-        });
+        let shards: Vec<_> = collect_mapped::<_, _, _, Result<_, CoreError>>(
+            0..tiles.len().div_ceil(stride),
+            use_parallel(),
+            |i| {
+                let start = i * stride;
+                let mut shard = crate::zeroed(&[size], "projected covariance shard")?;
+                evaluate(&tiles[start..(start + stride).min(tiles.len())], &mut shard);
+                Ok(shard)
+            },
+        )?;
         for shard in shards {
             for (total, value) in result.iter_mut().zip(shard) {
                 *total += value;

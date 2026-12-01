@@ -258,7 +258,7 @@ fn conditional_basis(
     let cluster_id = common.cluster_id;
     let fe_id = common.fe_id;
     let width = q + 1;
-    let mut wx = vec![0.0; checked_len(&[n, width])?];
+    let mut wx = crate::zeroed(&[n, width], "conditional SCPC weights")?;
     let m_obs = xj.len() / k_use;
     let site = |i| cluster_id.map_or(i, |ids| ids[i]);
     let mut diag_g = vec![0.0_f64; n];
@@ -309,7 +309,7 @@ fn conditional_basis(
             }
         }
     } else {
-        let mut b_q = vec![0.0_f64; checked_len(&[n, q])?];
+        let mut b_q = crate::zeroed(&[n, q], "conditional SCPC basis")?;
         for g in 0..n {
             b_q[g * q..(g + 1) * q].copy_from_slice(&wfin[g * width + 1..g * width + 1 + q]);
             for c in 0..q {
@@ -319,8 +319,8 @@ fn conditional_basis(
         pre_frob = denominator_norm(&wx, width);
 
         if let Some((u, v, proj_rank)) = common.projection {
-            let mut u_cl = vec![0.0_f64; checked_len(&[n, proj_rank])?];
-            let mut v_cl = vec![0.0_f64; checked_len(&[n, proj_rank])?];
+            let mut u_cl = crate::zeroed(&[n, proj_rank], "clustered projection left factor")?;
+            let mut v_cl = crate::zeroed(&[n, proj_rank], "clustered projection right factor")?;
             for i in 0..m_obs {
                 let g = site(i);
                 let xj_i = xj[i * k_use + col_j];
@@ -334,8 +334,8 @@ fn conditional_basis(
                     vc_row[l] += xj_i * v_row[l];
                 }
             }
-            let mut vt_bq = vec![0.0_f64; checked_len(&[proj_rank, q])?];
-            let mut corr = vec![0.0_f64; checked_len(&[n, q])?];
+            let mut vt_bq = crate::zeroed(&[proj_rank, q], "conditional score projection")?;
+            let mut corr = crate::zeroed(&[n, q], "conditional score correction")?;
             linalg::multiply(&v_cl, &b_q, &mut vt_bq, proj_rank, n, q, true);
             linalg::multiply(&u_cl, &vt_bq, &mut corr, n, proj_rank, q, false);
             for g in 0..n {
@@ -390,7 +390,7 @@ fn check_colocation_group_degeneracy(
         return Err(CoreError::numerical_accuracy(
             "conditional denominator variance at co-location limit is too small to resolve in binary64",
         ).with_message(format!(
-            "Coefficient {col_j}: co-location group denominator sums are nonzero or unresolved within binary64 tolerance (ratio {:.3e}).",
+            "Coefficient {col_j}: co-location group denominator sums are zero or unresolved within binary64 tolerance (ratio {:.3e}).",
             den_group_frob / den_raw_frob.max(f64::MIN_POSITIVE)
         )));
     }
@@ -476,7 +476,7 @@ fn compute_uncond_stats(
 ) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
     let k_use = coef.len();
     let width = q + 1;
-    let mut projected = vec![0.0; checked_len(&[width, k_use])?];
+    let mut projected = crate::zeroed(&[width, k_use], "unconditional SCPC projection")?;
     let (mut wj, scales) = normalized_columns(wj, k_use);
     linalg::center_columns(&mut wj, n, k_use);
     linalg::multiply(wfin, &wj, &mut projected, width, n, k_use, true);

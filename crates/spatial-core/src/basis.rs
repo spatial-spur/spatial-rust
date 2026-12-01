@@ -111,12 +111,13 @@ pub fn scpc_basis(
     }
 
     let dimension = n - 1;
-    let covariance = contrast_covariance(distances, n, scale);
+    let covariance = contrast_covariance(distances, n, scale)?;
     let eigen = leading_eigenpairs(Cow::Owned(covariance), dimension, q, n)?;
     let blocks = positive_blocks(&eigen.values, eigen.next_value, n);
 
     let root_n = (n as f64).sqrt();
-    let mut result = vec![root_n.recip(); checked_len(&[n, q + 1])?];
+    let mut result = crate::zeroed(&[n, q + 1], "SCPC basis")?;
+    result.fill(root_n.recip());
     for (j, vector) in eigen.vectors.chunks_exact(dimension).enumerate() {
         let sum = vector.iter().sum::<f64>();
         let correction = sum / (root_n * (root_n + 1.0));
@@ -217,7 +218,7 @@ fn fill_centered_kernel_slice(distances: &[f64], scale: f64, out: &mut [f64]) {
     }
 }
 
-fn contrast_covariance(distances: &[f64], n: usize, scale: f64) -> Vec<f64> {
+fn contrast_covariance(distances: &[f64], n: usize, scale: f64) -> Result<Vec<f64>, CoreError> {
     // The first n-1 columns of the Householder reflection taking the last
     // coordinate vector to -1/sqrt(n) span the centered subspace.
     let m = n - 1;
@@ -226,7 +227,7 @@ fn contrast_covariance(distances: &[f64], n: usize, scale: f64) -> Vec<f64> {
     fill_centered_kernel_slice(&distances[m * n..], scale, &mut last_row);
     let projection = |row_sum: f64, last: f64| (row_sum / root_n + last) / (root_n + 1.0);
     let mut projected = vec![0.0; n];
-    let mut covariance = vec![0.0; m * m];
+    let mut covariance = crate::zeroed(&[m, m], "contrast covariance")?;
     let fill_row = |i, (row, result): (&mut [f64], &mut f64)| {
         let start = i * n;
         fill_centered_kernel_slice(&distances[start..start + m], scale, row);
@@ -265,7 +266,7 @@ fn contrast_covariance(distances: &[f64], n: usize, scale: f64) -> Vec<f64> {
             center_row(i, row);
         }
     }
-    covariance
+    Ok(covariance)
 }
 
 pub(crate) struct Eigenpairs {
@@ -388,8 +389,7 @@ fn dense_eigenpairs_backend(a: &mut Vec<f64>, n: usize, q: usize) -> Result<Eige
     let mut found = 0;
     let mut decompose = |work: &mut [f64], lwork: i32, iwork: &mut [i32], liwork: i32| {
         let mut status = 0;
-        // The input and output buffers cover the driver dimensions. Both work
-        // buffers have one element for a query (-1) and the checked sizes for a solve.
+        // SAFETY: input/output buffers cover `n_i32`; work buffers have length 1 for queries (-1) and checked sizes for solves.
         unsafe {
             if full {
                 dsyevd_(
@@ -533,7 +533,8 @@ fn dense_eigenpairs_backend(a: &mut Vec<f64>, n: usize, q: usize) -> Result<Eige
 
 #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
 #[inline]
-// The caller validates matrix and vector lengths for the requested orientation.
+/// # Safety
+/// Caller validates matrix and vector lengths for the requested orientation.
 unsafe fn accelerate_gemv(
     matrix: &[f64],
     [rows, cols]: [i32; 2],
@@ -571,6 +572,7 @@ fn multiply_vector(a: &[f64], x: &[f64], y: &mut [f64]) {
             return;
         }
         let n_i32 = i32::try_from(n).expect("vector length exceeds CBLAS i32 range");
+        // SAFETY: `a.len() >= n * n` and `x.len() == y.len() == n` are asserted above.
         unsafe { accelerate_gemv(a, [n_i32, n_i32], x, y, false, 1.0, 0.0) };
     }
     #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
@@ -599,6 +601,7 @@ fn orthogonalize(
     let count = i32::try_from(count_usize).expect("basis vector count exceeds CBLAS i32 range");
     if count > 0 {
         for projection in [&mut *coefficients, &mut *correction] {
+            // SAFETY: `vectors.len() == count * n`, `work.len() == n`, and `projection.len() >= count` are asserted above.
             unsafe {
                 accelerate_gemv(vectors, [count, n], work, projection, false, 1.0, 0.0);
                 accelerate_gemv(vectors, [count, n], projection, work, true, -1.0, 1.0);
@@ -664,15 +667,15 @@ fn partial_eigenvectors(
     const STARTS: usize = 2;
     let capacity = steps + STARTS;
     let retained = q + 4;
-    let mut vectors = vec![0.0; n * capacity];
+    let mut vectors = crate::zeroed(&[n, capacity], "partial eigensolver vectors")?;
     let mut projected = vec![0.0; steps * steps];
     let mut coupling = vec![0.0; STARTS * steps];
     let mut work = vec![0.0; n];
     let mut coefficients = vec![0.0; capacity];
     let mut correction = vec![0.0; capacity];
     let mut row_major_coefficients = vec![0.0; steps * retained];
-    let mut basis = vec![0.0; n * retained];
-    let mut product = vec![0.0; n * retained];
+    let mut basis = crate::zeroed(&[n, retained], "partial eigensolver basis")?;
+    let mut product = crate::zeroed(&[n, retained], "partial eigensolver product")?;
     let mut state = 0xa0761d6478bd642f_u64;
     let mut available = 0;
     let mut processed = 0;

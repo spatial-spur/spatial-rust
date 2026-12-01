@@ -673,7 +673,7 @@ fn v02_four_site_colocation_cancellation_fails_upfront() {
     assert_eq!(err.kind(), ErrorKind::NumericalAccuracy);
     assert!(err
         .to_string()
-        .contains("co-location group denominator sums"));
+        .contains("co-location group denominator sums are zero or unresolved"));
 
     // A perturbation gives nonzero group sums close to the precision threshold.
     let mut x_pert = x;
@@ -824,7 +824,7 @@ fn v02_small_positive_colocation_variance_has_an_accuracy_error() {
     assert_eq!(err.kind(), ErrorKind::NumericalAccuracy, "{err}");
     assert!(err
         .to_string()
-        .contains("co-location group denominator sums"));
+        .contains("co-location group denominator sums are zero or unresolved"));
 }
 
 #[test]

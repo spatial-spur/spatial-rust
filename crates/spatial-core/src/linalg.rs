@@ -102,15 +102,21 @@ pub(crate) fn exp_scaled(input: &[f64], scale: f64, output: &mut [f64]) {
     }
     #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
     {
-        for (out_chunk, in_chunk) in output
-            .chunks_mut(i32::MAX as usize)
-            .zip(input.chunks(i32::MAX as usize))
-        {
-            for (value, distance) in out_chunk.iter_mut().zip(in_chunk) {
-                *value = scale * distance;
+        const CHUNK: usize = 1024;
+        let mut scaled = [std::mem::MaybeUninit::<f64>::uninit(); CHUNK];
+        for (out_chunk, in_chunk) in output.chunks_mut(CHUNK).zip(input.chunks(CHUNK)) {
+            for (dst, &distance) in scaled[..in_chunk.len()].iter_mut().zip(in_chunk) {
+                dst.write(scale * distance);
             }
             let count = out_chunk.len() as i32;
-            unsafe { vvexp(out_chunk.as_mut_ptr(), out_chunk.as_ptr(), &count) };
+            // SAFETY: `scaled[..count]` is fully initialized above and distinct from `out_chunk`.
+            unsafe {
+                vvexp(
+                    out_chunk.as_mut_ptr(),
+                    scaled.as_ptr().cast::<f64>(),
+                    &count,
+                )
+            };
         }
     }
     #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
@@ -167,6 +173,7 @@ pub(crate) fn multiply(
             i32::try_from(k),
             i32::try_from(lda),
         ) {
+            // SAFETY: `a`, `b`, and `c` cover the `m x k`, `k x n`, and `m x n` matrices as asserted above.
             unsafe {
                 cblas_dgemm(
                     CblasRowMajor,
