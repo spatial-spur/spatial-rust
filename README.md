@@ -6,63 +6,60 @@ implements methods version 0.6.0. Python, R, and Stata fit models in their own r
 
 ## Installation
 
-Download the package for your runtime from the [0.6.0 GitHub release][release].
-
 ### Python
 
-Use CPython 3.11 or newer. The wheels include the native library.
-
-| Platform | Download |
-| --- | --- |
-| macOS, Apple Silicon | [ARM64 wheel][wheel-mac-arm] |
-| macOS, Intel | [x86-64 wheel][wheel-mac-intel] |
-| Linux, glibc 2.28 or newer | [ARM64 wheel][wheel-linux-arm] or [x86-64 wheel][wheel-linux-x64] |
-| Windows, x64 | [x86-64 wheel][wheel-windows-x64] |
-
-In your Python environment, run `python -m pip install` with the path to the
-downloaded wheel. For example, on Apple Silicon run these commands from the
-download directory.
+Use CPython 3.11 or newer. The prebuilt wheels include the native library—no Rust
+toolchain is needed.
 
 ```sh
-python -m pip install ./spatial_spur-0.6.0-cp311-abi3-macosx_11_0_arm64.whl
+python -m pip install spatial-spur --extra-index-url https://spatial-spur.github.io/wheels/
 python -c "from spatial_spur import scpc, spur"
 ```
 
-To install the optional PyFixest dependencies, add `[pyfixest]` to the wheel
-path and quote the whole argument. On Intel Macs, that extra requires Python
-3.11–3.13. The [Python source archive][python-source] builds with pip and
-requires Cargo and Rust 1.93 or newer.
+To install the optional PyFixest support, run
+`python -m pip install "spatial-spur[pyfixest]" --extra-index-url https://spatial-spur.github.io/wheels/`.
+On Intel Macs, that extra requires Python 3.11–3.13. You can also download a
+platform wheel or source archive directly from the [0.6.0 GitHub release][release]:
+[macOS ARM64][wheel-mac-arm], [macOS Intel][wheel-mac-intel],
+[Linux ARM64][wheel-linux-arm], [Linux x86-64][wheel-linux-x64],
+[Windows x64][wheel-windows-x64], or [Python source][python-source] (source builds
+require Cargo and Rust 1.93 or newer).
 
 ### R
 
-Download [the R source archive][r-source]. You need R 4.2 or newer, Cargo and
-Rust 1.93 or newer, and R's platform compilation tools. The archive includes
-the locked Rust dependencies for offline compilation. On Windows, use
-[Rtools](https://cran.r-project.org/bin/windows/Rtools/) for your R version and
-install the matching Rust target with `rustup target add x86_64-pc-windows-gnu`
-for x64 or `rustup target add aarch64-pc-windows-gnullvm` for ARM64.
+Use R 4.2 or newer. Install prebuilt macOS and Windows binaries from R-universe
+(no Rust toolchain needed):
+
+```r
+install.packages("spatialSpur", repos = c("https://spatial-spur.r-universe.dev", "https://cloud.r-project.org"))
+library(spatialSpur)
+```
+
+Or compile offline from [the vendored R source archive][r-source] (requires Cargo,
+Rust 1.93 or newer, and R's compilation tools; on Windows use
+[Rtools](https://cran.r-project.org/bin/windows/Rtools/) and
+`rustup target add x86_64-pc-windows-gnu` for x64 or `aarch64-pc-windows-gnullvm`
+for ARM64):
 
 ```sh
 R CMD INSTALL spatialSpur_0.6.0.tar.gz
 ```
 
-Then run `library(spatialSpur)` in R.
-
 ### Stata
 
-Use Stata 16 or newer. Download the [Apple Silicon bundle][stata-arm] or
-[Intel Mac bundle][stata-intel] for the architecture of your Stata executable.
-Run `display c(machine_type)` in Stata if you need to check. Unzip the download
-and point `from()` to the directory containing `spatial_spur.pkg`.
+Use Stata 16 or newer on macOS (Apple Silicon or Intel). Stata selects the matching
+native plugin automatically:
 
 ```stata
-net install spatial_spur, from("/absolute/path/to/the/unzipped/bundle")
+net install spatial_spur, from("https://spatial-spur.github.io/stata") replace
 which spur
 ```
 
-The release ships Stata binaries for macOS. To build from a checkout, use the
-[macOS and Linux build script][stata-unix-build] or the [Windows build
-script][stata-windows-build]. See the [release checklist][build] for validation.
+For offline installation, download the [Apple Silicon bundle][stata-arm] or
+[Intel Mac bundle][stata-intel], unzip it, and point `from()` to the unzipped
+directory. To build from a checkout on macOS, Linux, or Windows, use the
+[Unix build script][stata-unix-build] or [Windows build script][stata-windows-build].
+See the [release checklist][build] for validation.
 
 ## Fit once and supply the locations
 

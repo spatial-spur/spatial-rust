@@ -48,3 +48,36 @@ Nyström results with recorded landmarks and seeds, especially on designs
 with sparse regressors. Use representative local timing and peak memory
 measurements for exact SCPC, approximate SCPC, local transforms, the
 combined workflow, and half-life.
+
+## Automated tag release & one-line install channels
+
+Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yaml`, which:
+
+1. Verifies the tag matches all four crate `Cargo.toml` files and
+   `r/spatialSpur/DESCRIPTION`.
+2. Builds all five Python ABI3 wheels, the Python sdist, the vendored offline R
+   source tarball (`< 5 MB`, `R CMD check --as-cran`), and the macOS Stata
+   bundles.
+3. Publishes all assets plus `manifest.json` (from `scripts/release_manifest.py`)
+   to the GitHub Release.
+4. Updates the `r-dist` branch with the self-contained vendored `spatialSpur`
+   package so R-universe can build macOS and Windows binaries without needing
+   the parent Rust workspace.
+5. Generates the static PEP 503 Python wheel index (`scripts/build_python_index.py`)
+   and the multi-platform Stata `net install` site (`scripts/build_stata_site.py`,
+   using `G MACARM64`/`G OSX.ARM64`/`G MACINTEL64`/`G OSX.X8664` + `h spatial_spur.plugin`),
+   uploads them as the `pages-bundle` workflow artifact, and pushes them to
+   `spatial-spur/spatial-spur.github.io` (`wheels/` and `stata/`) when the
+   `PAGES_DEPLOY_TOKEN` repository secret is configured.
+
+One-time external setup:
+
+- **R-universe**: install the R-universe GitHub App on `spatial-spur` and create
+  `spatial-spur/spatial-spur.r-universe.dev` with a `packages.json` entry:
+  `[{"package": "spatialSpur", "url": "https://github.com/spatial-spur/spatial-rust", "branch": "r-dist"}]`.
+- **GitHub Pages auto-deploy**: add a fine-grained PAT with `Contents: Write` on
+  `spatial-spur/spatial-spur.github.io` as repository secret `PAGES_DEPLOY_TOKEN`
+  (or copy `.nojekyll`, `wheels/`, and `stata/` from the `pages-bundle` artifact
+  into `spatial-spur.github.io` manually—`.nojekyll` is required so GitHub Pages
+  serves `_spatial_spur.ado`). Note that `wheels/` indexes the latest published
+  release tag.
