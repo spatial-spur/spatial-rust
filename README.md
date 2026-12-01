@@ -4,37 +4,65 @@ Spatial SPUR provides spatial correlation-robust inference (SCPC), spatial unit 
 diagnostics, half-life confidence sets, and spatial transformations. One Rust engine
 implements methods version 0.6.0. Python, R, and Stata fit models in their own runtimes.
 
-## Install from a matching build
+## Installation
 
-| Frontend | Installation | Public entry points |
-| --- | --- | --- |
-| Python | install the `spatial_spur` wheel with `python -m pip install PATH_TO_WHEEL` | `from spatial_spur import scpc, spur` |
-| R | `R CMD INSTALL spatialSpur_0.6.0.tar.gz` | `library(spatialSpur)` |
-| Stata | `net install spatial_spur, from("/path/to/your/platform/bundle")` | `scpc`, `spur`, `spurtest`, `spurtransform`, `spurhalflife` |
+Download the package for your runtime from the [0.6.0 GitHub release][release].
 
-Python wheels include the native library. Install the source checkout as
-`pip install ".[pyfixest]"` if you use PyFixest. On Intel Macs, the PyFixest
-extra requires Python 3.11–3.13. R installs need Cargo, Rust 1.93 or newer, and
-R’s normal compilation tools. On Windows, install the Rust target that matches
-Rtools (`x86_64-pc-windows-gnu` for x64 or `aarch64-pc-windows-gnullvm` for Arm64).
-The R release archive includes locked Rust dependencies for offline compilation.
-Stata bundles contain one platform-specific plugin shared by every command.
+### Python
 
-Build all three distributions from the repository root.
+Use CPython 3.11 or newer. The wheels include the native library.
+
+| Platform | Download |
+| --- | --- |
+| macOS, Apple Silicon | [ARM64 wheel][wheel-mac-arm] |
+| macOS, Intel | [x86-64 wheel][wheel-mac-intel] |
+| Linux, glibc 2.28 or newer | [ARM64 wheel][wheel-linux-arm] or [x86-64 wheel][wheel-linux-x64] |
+| Windows, x64 | [x86-64 wheel][wheel-windows-x64] |
+
+In your Python environment, run `python -m pip install` with the path to the
+downloaded wheel. For example, on Apple Silicon run these commands from the
+download directory.
 
 ```sh
-python -m pip install maturin
-maturin build --release --locked
-maturin sdist
-scripts/build_r_source.sh dist/r
-scripts/build_stata_bundle.sh dist/stata
+python -m pip install ./spatial_spur-0.6.0-cp311-abi3-macosx_11_0_arm64.whl
+python -c "from spatial_spur import scpc, spur"
 ```
 
-The Stata link script supports macOS and Linux. The Windows linker is
-`crates/spatial-stata/build_windows.ps1`. Use the Stata bundle tested for
-your runtime and architecture. CI builds Python ABI3 wheels for CPython 3.11
-and later on macOS, manylinux x86-64, and Windows x86-64. The runtime validation
-in this branch uses Apple Silicon. See [release validation](https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md).
+To install the optional PyFixest dependencies, add `[pyfixest]` to the wheel
+path and quote the whole argument. On Intel Macs, that extra requires Python
+3.11–3.13. The [Python source archive][python-source] builds with pip and
+requires Cargo and Rust 1.93 or newer.
+
+### R
+
+Download [the R source archive][r-source]. You need R 4.2 or newer, Cargo and
+Rust 1.93 or newer, and R's platform compilation tools. The archive includes
+the locked Rust dependencies for offline compilation. On Windows, use
+[Rtools](https://cran.r-project.org/bin/windows/Rtools/) for your R version and
+install the matching Rust target with `rustup target add x86_64-pc-windows-gnu`
+for x64 or `rustup target add aarch64-pc-windows-gnullvm` for ARM64.
+
+```sh
+R CMD INSTALL spatialSpur_0.6.0.tar.gz
+```
+
+Then run `library(spatialSpur)` in R.
+
+### Stata
+
+Use Stata 16 or newer. Download the [Apple Silicon bundle][stata-arm] or
+[Intel Mac bundle][stata-intel] for the architecture of your Stata executable.
+Run `display c(machine_type)` in Stata if you need to check. Unzip the download
+and point `from()` to the directory containing `spatial_spur.pkg`.
+
+```stata
+net install spatial_spur, from("/absolute/path/to/the/unzipped/bundle")
+which spur
+```
+
+The release ships Stata binaries for macOS. To build from a checkout, use the
+[macOS and Linux build script][stata-unix-build] or the [Windows build
+script][stata-windows-build]. See the [release checklist][build] for validation.
 
 ## Fit once and supply the locations
 
@@ -99,7 +127,106 @@ The full geometry and Nyström approximation are explicit choices. Approximate
 results include the seed and landmark settings. An exact run has no
 approximation seed.
 
-The [current methods and support matrix](https://github.com/spatial-spur/spatial-rust/blob/main/spec/0.6.0/README.md) describe the
-statistical scope, model requirements, geometry, and randomization. The
-[release instructions](https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md) cover clean installations and
-cross-language verification.
+The [methods specification and support matrix][methods] describe the statistical
+scope, model requirements, geometry, and randomization.
+
+## Performance compared with the original packages
+
+The table shows median wall-clock seconds for the original package and the
+0.6.0 release candidate, with the speedup in parentheses. Both ran on the same
+Apple Silicon Mac with CPython 3.11, R 4.4.3, and StataNow/SE 19.5. We requested
+one BLAS thread for both versions and used one Rust worker for the candidate.
+Each case had one warmup and three timed calls, excluding imports, data loading,
+and the initial regression for standalone SCPC.
+
+| Workload | Python old → new | R old → new | Stata old → new |
+| --- | ---: | ---: | ---: |
+| Exact SCPC, 200 sites | 0.126 → 0.079 (1.60×) | 0.191 → 0.084 (2.27×) | 0.199 → 0.079 (2.52×) |
+| Exact SCPC, 1,000 sites | 0.568 → 0.329 (1.73×) | 1.246 → 0.326 (3.82×) | 1.180 → 0.332 (3.55×) |
+| Approximate SCPC, 4,500 sites | 8.764 → 5.999 (1.46×) | 57.880 → 6.246 (9.27×) | 43.534 → 5.998 (7.26×) |
+| Full SPUR workflow | 1.583 → 0.349 (4.54×) | 10.247 → 0.354 (28.95×) | 11.132 → 0.365 (30.50×) |
+| Half-life confidence set | 0.400 → 0.419 (0.96×) | 1.519 → 0.427 (3.56×) | 1.891 → 0.421 (4.49×) |
+| LBM GLS transformation | 0.0323 → 0.0339 (0.95×) | 0.461 → 0.031 (14.87×) | 0.778 → 0.029 (26.83×) |
+
+The SCPC cases used `avc = 0.03`. The 4,500-site case used 20 landmark samples
+of 1,000 sites with seed 1. The SPUR cases used 693 contiguous-US commuting
+zones, with `q = 10`, seed 42, and 500 inference draws for the simulations. The 0.6.0
+workflow also used 500 independent tuning draws. Each version ran its own
+statistical methods. The two ratios below 1 reflect small slowdowns on the
+short Python workloads. At the Python defaults of 100,000 draws and `q = 15`,
+the half-life confidence set on 200 sites took 18.58 → 5.05 seconds (3.68×).
+
+The original versions are pinned here. The [candidate revision][benchmark-candidate]
+and the [0.6.0 release][release] share the same numerical and adapter code.
+
+| Runtime | SCPC baseline | SPUR baseline |
+| --- | --- | --- |
+| Python | [scpc-python `83716a8`][old-scpc-python] | [spur-python `8c1a3b7`][old-spur-python] |
+| R | [scpcR `e6e451c`][old-scpcr] | [spuR `ca70e08`][old-spur-r] |
+| Stata | [scpc-stata `064a622`][old-scpc-stata] | [spur-stata `faaac27`][old-spur-stata] |
+
+In a separate local rerun based on [spuR issue #2][spur-issue], the 1,000-site
+workload used `q = 15` and 100,000 inference draws. The 0.6.0 SPUR workflow and
+residual test also used 100,000 tuning draws. With four Rust workers, the full
+workflow took 0.739 seconds versus 33.253 seconds in public spuR (45.0×) and
+9.223 seconds in the issue's Rcpp fork (12.5×). The `i0resid` test took 0.227
+seconds versus 20.708 seconds in public spuR (91.2×). These are local timings
+on the same machine after warmup. [Rcpp fork revision][issue-fork]
+
+## Citation and data attribution
+
+If you use Spatial SPUR, cite Becker, Boll and Voth (2026). For SCPC, also cite
+Müller and Watson (2022, 2023). For SPUR diagnostics, transformations or
+half-life confidence sets, also cite Müller and Watson (2024).
+
+- Becker, Sascha O., P. David Boll, and Hans-Joachim Voth (2026). “Testing and correcting for spatial unit roots in regression analysis.” *The Stata Journal* 26(2), 177–202. [DOI](https://doi.org/10.1177/1536867X261449932)
+- Müller, Ulrich K., and Mark W. Watson (2022). “Spatial Correlation Robust Inference.” *Econometrica* 90(6), 2901–2935. [DOI](https://doi.org/10.3982/ECTA19465)
+- Müller, Ulrich K., and Mark W. Watson (2023). “Spatial Correlation Robust Inference in Linear Regression and Panel Models.” *Journal of Business & Economic Statistics* 41(4), 1050–1064. [DOI](https://doi.org/10.1080/07350015.2022.2127737)
+- Müller, Ulrich K., and Mark W. Watson (2024). “Spatial Unit Roots and Spurious Regression.” *Econometrica* 92(5), 1661–1695. [DOI](https://doi.org/10.3982/ECTA21654)
+
+The original packages provide BibTeX entries. [SCPC BibTeX][scpc-bib] ·
+[SPUR BibTeX][spur-bib]
+
+Software authors are P. David Boll, Daniel Goettlich, Sascha O. Becker, and
+Hans-Joachim Voth. Ulrich K. Müller and Mark W. Watson developed the original
+methods and reference implementations.
+
+The commuting-zone example uses data from Raj Chetty, Nathaniel Hendren,
+Patrick Kline, and Emmanuel Saez (2014), “Where Is the Land of Opportunity?
+The Geography of Intergenerational Mobility in the United States,” *The
+Quarterly Journal of Economics* 129(4), 1553–1623. The bundled CSV was converted
+from the workbook in the Müller and Watson (2024) replication materials.
+[Article](https://doi.org/10.1093/qje/qju022) ·
+[Original data](https://doi.org/10.7910/DVN/NALG3E) ·
+[Replication files](https://zenodo.org/records/11199509)
+
+The software is [MIT licensed][license]. The bundled example data carry
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Data notices][data-notices]
+
+[release]: https://github.com/spatial-spur/spatial-rust/releases/tag/v0.6.0
+[wheel-mac-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-macosx_11_0_arm64.whl
+[wheel-mac-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-macosx_10_12_x86_64.whl
+[wheel-linux-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-manylinux_2_28_aarch64.whl
+[wheel-linux-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-manylinux_2_28_x86_64.whl
+[wheel-windows-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-win_amd64.whl
+[python-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0.tar.gz
+[r-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatialSpur_0.6.0.tar.gz
+[stata-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial-spur-stata-macos-arm64.zip
+[stata-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial-spur-stata-macos-x86_64.zip
+[stata-unix-build]: https://github.com/spatial-spur/spatial-rust/blob/main/scripts/build_stata_bundle.sh
+[stata-windows-build]: https://github.com/spatial-spur/spatial-rust/blob/main/crates/spatial-stata/build_windows.ps1
+[build]: https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md
+[methods]: https://github.com/spatial-spur/spatial-rust/tree/v0.6.0/spec/0.6.0
+[benchmark-candidate]: https://github.com/spatial-spur/spatial-rust/commit/b311b2bc252a50bbd3d2b7fa48739577825f1f13
+[old-scpc-python]: https://github.com/spatial-spur/scpc-python/tree/83716a88de329d834b7b981d9bab7d58791b1633
+[old-spur-python]: https://github.com/spatial-spur/spur-python/tree/8c1a3b7b4f0151299f57d1283c2692cf92318ac5
+[old-scpcr]: https://github.com/spatial-spur/scpcR/tree/e6e451cafacdfc6337e3ba398efc3eaecdf9b350
+[old-spur-r]: https://github.com/spatial-spur/spuR/tree/ca70e08d1b80d2dc04205e654da6f7485e8af442
+[old-scpc-stata]: https://github.com/spatial-spur/scpc-stata/tree/064a6227558cdbf9b206232378bd98e1f570524b
+[old-spur-stata]: https://github.com/spatial-spur/spur-stata/tree/faaac276080e6bf389705ac00742db5841bb93d8
+[spur-issue]: https://github.com/spatial-spur/spuR/issues/2
+[issue-fork]: https://github.com/rariariari/spuR/tree/3904af4953633e08af2d2dd70b3042fa05a632b3
+[scpc-bib]: https://github.com/spatial-spur/scpcR/blob/e6e451cafacdfc6337e3ba398efc3eaecdf9b350/CITATION.bib
+[spur-bib]: https://github.com/spatial-spur/spuR/blob/ca70e08d1b80d2dc04205e654da6f7485e8af442/CITATION.bib
+[license]: https://github.com/spatial-spur/spatial-rust/blob/v0.6.0/LICENSE
+[data-notices]: https://github.com/spatial-spur/spatial-rust/blob/v0.6.0/python/spatial_spur/data/COPYRIGHTS.txt
