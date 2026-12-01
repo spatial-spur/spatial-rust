@@ -71,15 +71,24 @@ EOF
     rm -rf vendor
     cargo vendor-filterer vendor > vendor-config.toml
   fi
+  notices_start="$(grep -n '^Preserved upstream notices$' "$package/inst/COPYRIGHTS" | head -n 1 | cut -d: -f1)"
+  if [[ -z "$notices_start" ]]; then
+    echo "r/spatialSpur/inst/COPYRIGHTS is missing the 'Preserved upstream notices' section." >&2
+    exit 1
+  fi
   for crate_dir in vendor/*/; do
     crate="${crate_dir#vendor/}"
     crate="${crate%/}"
     name="${crate%%-[0-9]*}"
     ver="${crate#"${name}"}"
     ver="${ver#-}"
-    pat="${name} ${ver:-[0-9]}"
-    if ! grep -Eq "^${pat}" "$package/inst/COPYRIGHTS"; then
-      echo "Vendored crate '$crate' is missing from r/spatialSpur/inst/COPYRIGHTS." >&2
+    prefix="${name} ${ver:+${ver} | }"
+    if ! head -n "$notices_start" "$package/inst/COPYRIGHTS" | awk -v p="$prefix" 'index($0, p) == 1 { found = 1 } END { exit !found }'; then
+      echo "Vendored crate '$crate' is missing from r/spatialSpur/inst/COPYRIGHTS summary." >&2
+      exit 1
+    fi
+    if ! tail -n +"$notices_start" "$package/inst/COPYRIGHTS" | awk -v p="$prefix" 'index($0, p) == 1 { found = 1 } END { exit !found }'; then
+      echo "Vendored crate '$crate' is missing from r/spatialSpur/inst/COPYRIGHTS preserved notices." >&2
       exit 1
     fi
   done
@@ -88,7 +97,7 @@ EOF
       echo "r/spatialSpur/inst/COPYRIGHTS lists '$listed', which is not in vendor/." >&2
       exit 1
     fi
-  done < <(grep -E '^[A-Za-z0-9_-]+ [0-9][^ ]* \| ' "$package/inst/COPYRIGHTS" | sed 's/ | .*//' | sort -u)
+  done < <(head -n "$notices_start" "$package/inst/COPYRIGHTS" | grep -E '^[A-Za-z0-9_-]+ [0-9][^ ]* \| ' | sed 's/ | .*//' | sort -u)
   if [[ "$(tar --version)" == bsdtar* ]]; then
     COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - vendor | xz -9e > vendor.tar.xz
   else
