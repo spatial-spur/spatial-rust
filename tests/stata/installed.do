@@ -195,6 +195,18 @@ mata: spatial_spur_test_weights()
 drop `epsilon'
 
 preserve
+replace s_1 = g / 8
+replace s_2 = g^2 / 64
+quietly regress y x if _n > 2
+quietly scpc, cluster(g) uncond weights nthreads(1)
+assert rowsof(e(W)) == 8
+assert colsof(e(W)) == e(q) + 1
+tempname representatives
+matrix `representatives' = e(site_rows)
+mata: assert(all(st_matrix("`representatives'") :== (8, 9, 10, 3, 4, 5, 6, 7)))
+restore
+
+preserve
 clear
 set obs 17
 gen double s_1 = 0

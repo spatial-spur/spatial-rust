@@ -269,9 +269,15 @@ program scpc, eclass sortpreserve
             di as error "weights matrix dimensions (`w_n' x `w_q') exceed max_matsize (`c(max_matsize)')"
             exit 198
         }
-        tempname m_fd m_fmt m_rows m_ids m_rep m_i
-        mata: `m_fd' = -1
+        local occupied 1
+        while `occupied' {
+            tempname m_fd m_fmt m_rows m_ids m_rep m_i
+            mata: st_local("occupied", strofreal(findexternal("`m_fd'") != NULL | ///
+                findexternal("`m_fmt'") != NULL | findexternal("`m_rows'") != NULL | ///
+                findexternal("`m_ids'") != NULL | findexternal("`m_rep'") != NULL | findexternal("`m_i'") != NULL))
+        }
         capture noisily {
+            mata: `m_fd' = -1
             mata: `m_rows' = selectindex(st_data(., "`esample'"))
             if "`groups'" == "" {
                 mata: `m_rep' = `m_rows''
@@ -279,14 +285,15 @@ program scpc, eclass sortpreserve
             else {
                 mata: `m_ids' = st_data(`m_rows', "`groups'")
                 mata: `m_rep' = J(1, `w_n', .)
-                mata: for (`m_i' = 1; `m_i' <= rows(`m_rows'); `m_i'++) if (missing(`m_rep'[`m_ids'[`m_i']])) `m_rep'[`m_ids'[`m_i']] = `m_rows'[`m_i']
+                mata: for (`m_i' = 1; `m_i' <= rows(`m_rows'); `m_i'++) { if (missing(`m_rep'[`m_ids'[`m_i']])) `m_rep'[`m_ids'[`m_i']] = `m_rows'[`m_i']; }
             }
             mata: `m_fd' = fopen(st_local("weights_path"), "r"); `m_fmt' = bufio(); bufbyteorder(`m_fmt', 2); st_matrix("`w'", rowshape(fbufget(`m_fmt', `m_fd', "%8z", 1, `w_n' * `w_q'), `w_n')); fclose(`m_fd'); `m_fd' = -1
             mata: st_matrix("`site_rows'", `m_rep')
         }
         local rc = _rc
-        capture mata: if (`m_fd' >= 0) fclose(`m_fd')
-        capture mata: mata drop `m_fd' `m_fmt' `m_rows' `m_ids' `m_rep' `m_i'
+        if `rc' capture mata: fclose(`m_fd')
+        mata: rmexternal("`m_fd'"); rmexternal("`m_fmt'"); rmexternal("`m_rows'"); ///
+            rmexternal("`m_ids'"); rmexternal("`m_rep'"); rmexternal("`m_i'")
         if `rc' exit `rc'
         ereturn matrix W = `w'
         ereturn matrix site_rows = `site_rows'
