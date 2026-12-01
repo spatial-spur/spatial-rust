@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import tomllib
 from pathlib import Path
@@ -14,16 +15,36 @@ def git(*args):
     return subprocess.check_output(["git", "-C", str(ROOT), *args], text=True).strip()
 
 
+def verified_versions(parser: argparse.ArgumentParser) -> tuple[str, str]:
+    crate_versions = {
+        crate: tomllib.loads((ROOT / "crates" / crate / "Cargo.toml").read_text())["package"][
+            "version"
+        ]
+        for crate in ("spatial-core", "spatial-py", "spatial-r", "spatial-stata")
+    }
+    r_desc = (ROOT / "r" / "spatialSpur" / "DESCRIPTION").read_text()
+    r_match = re.search(r"^Version:\s*(\S+)", r_desc, re.MULTILINE)
+    if not r_match:
+        parser.error("could not parse Version from r/spatialSpur/DESCRIPTION")
+    spec = (ROOT / "spec" / "VERSION").read_text().strip()
+    stata_ado = (ROOT / "stata" / "_spatial_spur.ado").read_text()
+    stata_match = re.search(r"require_spec\s+(\S+)", stata_ado)
+    if not stata_match or stata_match.group(1) != spec:
+        parser.error("stata/_spatial_spur.ado require_spec does not match spec/VERSION")
+    versions = {**crate_versions, "r/spatialSpur": r_match.group(1)}
+    unique = set(versions.values())
+    if len(unique) != 1:
+        parser.error(f"mismatched package versions: {versions}")
+    return crate_versions["spatial-py"], spec
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", nargs="+", type=Path)
     args = parser.parse_args()
     if git("status", "--porcelain"):
         parser.error("commit the source tree before recording release artifacts")
-    version = tomllib.loads((ROOT / "crates" / "spatial-py" / "Cargo.toml").read_text())[
-        "package"
-    ]["version"]
-    spec = (ROOT / "spec" / "VERSION").read_text().strip()
+    version, spec = verified_versions(parser)
     manifest = {
         "source_revision": git("rev-parse", "HEAD"),
         "distribution_version": version,

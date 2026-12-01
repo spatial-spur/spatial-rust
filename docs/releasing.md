@@ -6,7 +6,7 @@ methods version and provider. Record release filenames, SHA-256 hashes,
 and the revision with the manifest script.
 
 ```sh
-python scripts/release_manifest.py dist/*.whl dist/*.tar.gz dist/r/*.tar.gz
+python scripts/release_manifest.py dist/*.whl dist/*.tar.gz dist/r/*.tar.gz dist/stata/*.zip
 ```
 
 The ordinary Python wheel installs the native extension with the frontend.
