@@ -4,7 +4,7 @@ use spatial_core::rng::{OwnedHalfLifeDraws, OwnedSpurDraws};
 use spatial_core::spur_op::halflife::OwnedSpurHalfLifeRequest;
 use spatial_core::{
     run_fitted_scpc, run_spur_i0, run_spur_i0_resid, run_spur_i1, run_spur_i1_resid,
-    run_spur_pipeline, run_spur_transform_detailed, BasisMetadata, DecayMeshSummary, DistanceUnits,
+    run_spur_pipeline, run_spur_transform_detailed, BasisMetadata, DecayMeshSummary,
     DrawProvenance, HalfLifeBracket, HalfLifeComponent, HalfLifeEndpointState, Metric,
     ScpcGeometry, ScpcInference, ScpcOptions, ScpcOutput, ScpcPreparation, SpurHalfLifeOutput,
     SpurHalfLifePointOutput, SpurI0Output, SpurI1Output, SpurPipelineRequest, SpurRequest,
@@ -39,15 +39,6 @@ fn metric_from_latlong(latlong: bool) -> Metric {
     } else {
         Metric::Euclidean
     }
-}
-
-fn distance_units_from_latlong(latlong: bool) -> &'static str {
-    if latlong {
-        DistanceUnits::Meters
-    } else {
-        DistanceUnits::InputUnits
-    }
-    .as_str()
 }
 
 fn usize_to_i32(v: usize, label: &str) -> Result<i32, String> {
@@ -960,7 +951,10 @@ pub unsafe extern "C" fn wrap__rust_run_spur_transform(
             "isolated_rows",
             &usize_slice_to_i32(&out.isolated_rows, "isolated_rows", true)?,
         )?;
-        b.str("distance_units", distance_units_from_latlong(latlong))?;
+        b.str(
+            "distance_units",
+            metric_from_latlong(latlong).distance_units().as_str(),
+        )?;
         Ok(b.finish()?)
     })
 }
@@ -1162,11 +1156,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             model,
             &coord_data,
             d,
-            if latlong {
-                Metric::GreatCircleLonLat
-            } else {
-                Metric::Euclidean
-            },
+            metric_from_latlong(latlong),
             ScpcOptions {
                 avc,
                 cvs,
