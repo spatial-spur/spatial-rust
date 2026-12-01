@@ -55,13 +55,14 @@ fn resolve_stata_spur_draws(
     emat_path: &str,
     tune_path: &str,
 ) -> Result<OwnedSpurDraws, String> {
+    let min_tune = spatial_core::rng::MIN_TUNING_DRAWS;
     let b_tune = if nrep_tune_raw == -1 {
         100_000
-    } else if nrep_tune_raw >= 19 {
+    } else if nrep_tune_raw >= 0 && (nrep_tune_raw as usize) >= min_tune {
         nrep_tune_raw as usize
     } else {
         return Err(format!(
-            "nrep_tune must be -1 or >= 19, got {nrep_tune_raw}"
+            "nrep_tune must be -1 or >= {min_tune}, got {nrep_tune_raw}"
         ));
     };
     if emat_path == "_" {
@@ -482,11 +483,6 @@ fn parse_hl_common(
     let d = parse_usize(d_s, "d")?;
     let latlong = parse_bool_flag(ll_s, "latlong")?;
     let q = parse_usize(q_s, "q")?;
-    if q > 100 {
-        return Err(format!(
-            "q={q} exceeds the validated half-life quadrature limit of 100"
-        ));
-    }
     let nrep = parse_usize(nrep_s, "nrep")?;
     let level_pct = level_s
         .parse::<f64>()

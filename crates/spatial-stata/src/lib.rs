@@ -203,25 +203,6 @@ impl LoadedStataScpc {
     }
 }
 
-fn handle_build_info(args: &[&str]) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err("build_info takes no arguments".to_string());
-    }
-    stata_spi::display(&format!(
-        "spatial-core {} (spec {}, profile {}, rng {}, {}, {}-{}, SCPC API {}, SPUR API {})",
-        spatial_core::VERSION,
-        spatial_core::SPEC_VERSION,
-        spatial_core::PROFILE_ID,
-        spatial_core::RNG_ID,
-        spatial_core::linalg_provider(),
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-        spatial_core::SCPC_API_VERSION,
-        spatial_core::SPUR_API_VERSION,
-    ));
-    Ok(())
-}
-
 fn dispatch(args: &[&str]) -> Result<(), String> {
     let subcmd = *args
         .first()
@@ -248,7 +229,6 @@ fn dispatch(args: &[&str]) -> Result<(), String> {
             stata_spi::save_macro("_native_profile", spatial_core::PROFILE_ID)?;
             stata_spi::save_macro("_native_rng", spatial_core::RNG_ID)
         }
-        "build_info" => handle_build_info(&args[1..]),
         "spur_i0" | "spur_i1" | "spur_i0_resid" | "spur_i1_resid" | "spur_pipeline" => {
             spur_stata::handle_spur_simulation(&args[1..], subcmd)
         }

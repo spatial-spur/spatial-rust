@@ -443,7 +443,8 @@ pub unsafe fn make_str_vec(items: &[&str]) -> Result<SEXP, String> {
     let mut guard = ProtectGuard::new();
     let vec = guard.protect(guard_call(|j| sp_r_alloc_vector(STRSXP, len, j))?)?;
     for (idx, item) in items.iter().enumerate() {
-        let ch = mk_charsxp(item)?;
+        let mut elt_guard = ProtectGuard::new();
+        let ch = elt_guard.protect(mk_charsxp(item)?)?;
         guard_call(|j| sp_r_set_string_elt(vec, idx as R_xlen_t, ch, j))?;
     }
     Ok(vec)
@@ -466,7 +467,8 @@ pub unsafe fn make_named_list(entries: &[(&str, SEXP)]) -> Result<SEXP, String> 
     let names = guard.protect(guard_call(|j| sp_r_alloc_vector(STRSXP, len, j))?)?;
     for (idx, &(key, val)) in entries.iter().enumerate() {
         SET_VECTOR_ELT(list, idx as R_xlen_t, val);
-        let ch = guard.protect(mk_charsxp(key)?)?;
+        let mut elt_guard = ProtectGuard::new();
+        let ch = elt_guard.protect(mk_charsxp(key)?)?;
         guard_call(|j| sp_r_set_string_elt(names, idx as R_xlen_t, ch, j))?;
     }
     guard_call(|j| sp_r_set_attrib(list, sp_r_names_sym(), names, j))?;

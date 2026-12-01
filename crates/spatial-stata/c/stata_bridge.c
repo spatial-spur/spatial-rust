@@ -16,7 +16,6 @@ STDLL stata_call(int argc, char *argv[])
     }
 
 STATA_FORWARD(int, st_error, (const char *message), SF_error((char *)message))
-STATA_FORWARD(int, st_display, (const char *message), SF_display((char *)message))
 STATA_FORWARD(ST_int, st_in1, (void), SF_in1())
 STATA_FORWARD(ST_int, st_in2, (void), SF_in2())
 STATA_FORWARD(ST_int, st_nvars, (void), SF_nvars())

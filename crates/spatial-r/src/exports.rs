@@ -552,10 +552,13 @@ unsafe fn resolve_r_spur_draws(
         (Some(_), None) => Err("Diagnostics require a separate tuning draw block".to_string()),
         (None, None) => {
             let (seed, b_inf) = seeded_r_draw_settings(seed, nrep)?;
+            let min_tune = spatial_core::rng::MIN_TUNING_DRAWS;
             let b_tune = match nrep_tune {
                 None => 100_000,
-                Some(nt) if nt >= 19 => nt as usize,
-                Some(_) => return Err("nrep_tune must be an integer >= 19".to_string()),
+                Some(nt) if nt >= 0 && (nt as usize) >= min_tune => nt as usize,
+                Some(_) => {
+                    return Err(format!("nrep_tune must be an integer >= {min_tune}"));
+                }
             };
             Ok(OwnedSpurDraws::Seeded {
                 seed,
@@ -569,7 +572,10 @@ unsafe fn resolve_r_spur_draws(
                 return Err("Tuning draws must have q rows".to_string());
             }
             if let Some(nt) = nrep_tune {
-                if nt < 19 || nt as usize != t_m.ncols {
+                if nt < 0
+                    || (nt as usize) < spatial_core::rng::MIN_TUNING_DRAWS
+                    || nt as usize != t_m.ncols
+                {
                     return Err(
                         "nrep_tune does not match supplied tuning_draws columns".to_string()
                     );

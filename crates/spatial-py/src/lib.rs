@@ -1284,9 +1284,6 @@ fn build_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("API_VERSION", spatial_core::SCPC_API_VERSION)?;
-    m.add("SPUR_API_VERSION", spatial_core::SPUR_API_VERSION)?;
-    m.add("LINALG_PROVIDER", spatial_core::linalg_provider())?;
     m.add(
         "TiedEigenspaceError",
         m.py().get_type_bound::<TiedEigenspaceError>(),

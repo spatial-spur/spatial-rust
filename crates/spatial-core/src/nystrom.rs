@@ -2,6 +2,7 @@
 //! and actual symmetric `A_r^{-1/2}` weighting (`spec/0.6.0/scpc.md` §7).
 
 use crate::basis::{self, positive_blocks, PositiveBlocks};
+#[cfg(test)]
 use crate::contract::{BasisKind, BasisMetadata};
 use crate::distance::{symmetric_distances, Distances, Metric, UnitDiameterGeometry};
 use crate::rng::{rng_for_stream, sample_without_replacement, RngStream};
@@ -12,7 +13,7 @@ const ROW_TILE: usize = 128;
 
 /// Put sites in canonical order before seeded landmark sampling while preserving exact
 /// coordinate identities so distinct sites never collapse.
-pub fn normalize_coords(
+pub(crate) fn normalize_coords(
     coords: &[f64],
     n: usize,
     d: usize,
@@ -56,30 +57,27 @@ pub(crate) fn generate_landmarks(
     Ok(out)
 }
 
-/// Controls the landmark Nyström approximation.
-pub struct LandmarkRequest {
-    pub avc: f64,
-    pub components: usize,
-    pub landmarks: usize,
-    pub samples: usize,
-    pub seed: u32,
+#[cfg(test)]
+struct LandmarkRequest {
+    avc: f64,
+    components: usize,
+    landmarks: usize,
+    samples: usize,
+    seed: u32,
 }
 
-/// Row-major Nyström basis (`n x (q + 1)`), and normalized/physical c0 & rank metadata.
-pub struct LandmarkBasis {
-    pub weights: Vec<f64>,
-    pub c0_norm: f64,
-    pub c0_phys: f64,
-    pub candidates: Vec<usize>,
-    pub tied: bool,
-    pub cutoff_tied: bool,
-    pub more_positive: bool,
-    pub metadata: BasisMetadata,
+#[cfg(test)]
+struct LandmarkBasis {
+    weights: Vec<f64>,
+    c0_phys: f64,
+    candidates: Vec<usize>,
+    cutoff_tied: bool,
+    more_positive: bool,
+    metadata: BasisMetadata,
 }
 
-/// Embed complete local eigenspaces via actual symmetric `A_r^{-1/2}`, then extract the
-/// leading eigenspace of the pooled operator using unified `0.6.0` rank/gap rules.
-pub fn landmark_basis(
+#[cfg(test)]
+fn landmark_basis(
     coords: &[f64],
     n: usize,
     width: usize,
@@ -96,16 +94,15 @@ pub fn landmark_basis(
     let metadata = landmark_metadata(request.components, l == n, &blocks);
     Ok(LandmarkBasis {
         weights,
-        c0_norm: cal.c_norm,
         c0_phys: cal.c_phys,
         candidates: blocks.ends,
-        tied: blocks.tied,
         cutoff_tied: blocks.cutoff_tied,
         more_positive: blocks.more_positive,
         metadata,
     })
 }
 
+#[cfg(test)]
 fn landmark_metadata(q: usize, full_sample: bool, blocks: &PositiveBlocks) -> BasisMetadata {
     let rank = blocks.retained_rank();
     // A full sample exposes the exact prefix width. An unfinished pooled leading

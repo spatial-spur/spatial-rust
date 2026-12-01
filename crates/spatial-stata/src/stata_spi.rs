@@ -15,7 +15,6 @@ fn storable(value: f64) -> bool {
 #[cfg(not(test))]
 extern "C" {
     fn st_error(message: *const c_char) -> c_int;
-    fn st_display(message: *const c_char) -> c_int;
     fn st_macro_save(name: *const c_char, value: *const c_char) -> c_int;
     fn st_in1() -> c_int;
     fn st_in2() -> c_int;
@@ -40,9 +39,6 @@ mod test_stubs {
         STATA_OK
     }
     pub(super) unsafe fn st_error(_message: *const c_char) -> c_int {
-        0
-    }
-    pub(super) unsafe fn st_display(_message: *const c_char) -> c_int {
         0
     }
     pub(super) unsafe fn st_in1() -> c_int {
@@ -113,14 +109,6 @@ fn ensure_newline_cstring(message: &str) -> CString {
     CString::new(with_newline).expect("sanitized message contains no interior NUL")
 }
 
-/// Print an informational message to the Stata console.
-pub fn display(message: &str) {
-    let cstr = ensure_newline_cstring(message);
-    unsafe {
-        let _ = st_display(cstr.as_ptr());
-    }
-}
-
 /// Print an error message to the Stata console.
 pub fn error(message: &str) {
     let cstr = ensure_newline_cstring(message);
@@ -141,7 +129,9 @@ pub fn active_obs() -> Vec<c_int> {
     if in1 < 1 || in2 < in1 {
         return Vec::new();
     }
-    let cap = usize::try_from(i64::from(in2) - i64::from(in1) + 1).unwrap_or(0);
+    let cap = usize::try_from(i64::from(in2) - i64::from(in1) + 1)
+        .unwrap_or(0)
+        .min(65_536);
     let mut obs = Vec::with_capacity(cap);
     for row in in1..=in2 {
         if unsafe { st_ifobs(row) } != 0 {
