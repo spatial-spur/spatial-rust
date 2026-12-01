@@ -13,10 +13,12 @@ implements methods version 0.6.0. Python, R, and Stata fit models in their own r
 | Stata | `net install spatial_spur, from("/path/to/your/platform/bundle")` | `scpc`, `spur`, `spurtest`, `spurtransform`, `spurhalflife` |
 
 Python wheels include the native library. Install the source checkout as
-`pip install ".[pyfixest]"` if you use PyFixest. R installs need Cargo, Rust
-1.93 or newer, and R’s normal compilation tools. The R release archive includes
-locked Rust dependencies for offline compilation. Stata bundles contain one
-platform-specific plugin shared by every command.
+`pip install ".[pyfixest]"` if you use PyFixest. On Intel Macs, the PyFixest
+extra requires Python 3.11–3.13. R installs need Cargo, Rust 1.93 or newer, and
+R’s normal compilation tools. On Windows, install the Rust target that matches
+Rtools (`x86_64-pc-windows-gnu` for x64 or `aarch64-pc-windows-gnullvm` for Arm64).
+The R release archive includes locked Rust dependencies for offline compilation.
+Stata bundles contain one platform-specific plugin shared by every command.
 
 Build all three distributions from the repository root.
 
