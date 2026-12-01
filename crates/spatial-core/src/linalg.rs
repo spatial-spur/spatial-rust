@@ -337,7 +337,7 @@ impl ScaledVariances {
 
 /// Certify zero 2x2 minors exactly. Comparing only the rounded products can
 /// misclassify a genuinely positive but tiny variance as an atom.
-pub(crate) fn equal_products(a: f64, b: f64, c: f64, d: f64) -> bool {
+fn equal_products(a: f64, b: f64, c: f64, d: f64) -> bool {
     let p = a * b;
     if !p.is_finite() || p != c * d {
         return false;

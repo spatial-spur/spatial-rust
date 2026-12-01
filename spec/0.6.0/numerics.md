@@ -164,12 +164,17 @@ rescaling consistently before comparing norms. A materially unresolved
 construction error is a precision error. A constant outcome in a supported
 no-intercept SCPC regression is not rejected merely for being constant.
 
-The weight-norm check does not replace covariance-specific checks. If a required
-SCPC covariance has exactly positive numerator variance and an identically
-zero denominator block, follow scpc.md's calibration-degeneracy error before
-starting a finite-cutoff solve. Co-location group cancellation can cause this
-even when the weight-norm check passes. Distinguish algebraically established
-zero from a numerically unresolved small variance.
+Conditional SCPC also checks the sums of the weights within each co-location
+group before projecting the conditional covariance family. If the grouped
+numerator has nonzero norm and the grouped denominator's Frobenius norm is at
+most `64 * eps * sqrt(n)` times its norm before grouping, return a
+numerical-accuracy error for the coefficient. Here `n` is the number of sites
+before grouping. The same error covers exact and unresolved cancellation at
+this check.
+
+After projection, a required covariance with positive numerator variance and
+an identically zero denominator block has a calibration-degeneracy error
+before the finite-cutoff solve, as specified in [scpc.md](scpc.md).
 
 ### 2.2 Basis conventions and invariance
 

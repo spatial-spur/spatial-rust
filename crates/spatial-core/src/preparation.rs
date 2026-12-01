@@ -777,13 +777,6 @@ pub fn run_fitted_scpc(
     if within_design {
         prep.fixed_effects = None;
     }
-    let raw_ols = (prep.instruments.is_none()
-        && fe_id.is_none()
-        && residualize.is_none()
-        && prep.direction_design.is_none()
-        && prep.cluster_ids.is_none())
-    .then(|| prep.design.map(|x| (x, prep.design_cols, prep.bread)))
-    .flatten();
     let (inputs, near_rank_cutoff) = prepare_scpc_inputs_with_rank_warning(prep)?;
     let add_rank_advisory = |mut out: ScpcOutput| {
         if near_rank_cutoff {
@@ -807,7 +800,6 @@ pub fn run_fitted_scpc(
             .proj_u
             .as_deref()
             .map(|u| (u, inputs.proj_v.as_deref().unwrap_or(u), inputs.proj_rank)),
-        raw_ols,
         options,
     };
     if options.geometry == ScpcGeometry::Exact {

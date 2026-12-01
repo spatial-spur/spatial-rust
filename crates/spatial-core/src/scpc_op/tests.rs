@@ -562,7 +562,6 @@ fn identity_covariance_probability_matches_student_t_and_near_zero_tail() {
         xj: None,
         xjs: None,
         projection: None,
-        raw_ols: None,
     })
     .unwrap();
     assert_eq!(out.q, 1);
@@ -655,7 +654,6 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&q_mat, &q_mat, proj_rank)),
-        raw_ols: None,
     })
     .unwrap();
 
@@ -719,7 +717,6 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&q_mat, &q_mat, proj_rank)),
-        raw_ols: None,
     })
     .unwrap();
     assert_eq!(out_one.q, out_euclid.q);
@@ -748,7 +745,6 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&q_mat, &q_mat, proj_rank)),
-        raw_ols: None,
     })
     .unwrap();
     assert_eq!(out_ys.q, out_euclid.q);
@@ -786,7 +782,6 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&q_mat, &q_mat, proj_rank)),
-        raw_ols: None,
     })
     .unwrap();
     assert_eq!(out_cs.q, out_euclid.q);
@@ -810,7 +805,6 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         xj: None,
         xjs: None,
         projection: None,
-        raw_ols: None,
     })
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::DegenerateVariance);
@@ -834,7 +828,6 @@ fn exact_scpc_matches_release_score_statistics_and_is_scale_invariant() {
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&q_mat, &q_mat, proj_rank)),
-        raw_ols: None,
     })
     .unwrap();
     assert_eq!(out_geo.q, 18);
@@ -864,7 +857,6 @@ fn exact_scpc_matches_release_score_statistics_bench_1000() {
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&q_mat, &q_mat, proj_rank)),
-        raw_ols: None,
     })
     .unwrap();
 
@@ -986,7 +978,6 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         xj: Some(&xj_int),
         xjs: Some(&xjs_int),
         projection: Some((&q_int, &q_int, 2)),
-        raw_ols: None,
     })
     .unwrap();
     let cv5_int = out_int.scpccvs.as_ref().unwrap()[2];
@@ -1049,7 +1040,6 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         xj: Some(&xj_no),
         xjs: Some(&xjs_no),
         projection: Some((&q_no, &q_no, 1)),
-        raw_ols: None,
     })
     .unwrap();
     let cv5_no = out_no.scpccvs.as_ref().unwrap()[2];
@@ -1080,7 +1070,6 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&q_mat, &q_mat, proj_rank)),
-        raw_ols: None,
     })
     .unwrap();
     let out_sing = run_scpc(ScpcRequest {
@@ -1100,7 +1089,6 @@ fn cluster_id_five_site_cutoffs_and_singleton_equivalence() {
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&q_mat, &q_mat, proj_rank)),
-        raw_ols: None,
     })
     .unwrap();
     for (a, b) in out_none.scpcstats.iter().zip(out_sing.scpcstats.iter()) {
@@ -1235,7 +1223,6 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         xj: Some(&xj_ols),
         xjs: Some(&xjs_ols_u),
         projection: Some((&q_dm, &q_dm, 2)),
-        raw_ols: None,
     })
     .unwrap();
     let out_dum_ols = run_scpc(ScpcRequest {
@@ -1256,7 +1243,6 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         xj: Some(&xj_ols),
         xjs: Some(&xjs_ols_u),
         projection: Some((&q_dum, &q_dum, 2 + n_fe)),
-        raw_ols: None,
     })
     .unwrap();
     assert_eq!(out_fe_ols.q, out_dum_ols.q);
@@ -1347,7 +1333,6 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         xj: Some(&xj_ols_c),
         xjs: Some(&xjs_ols_c),
         projection: Some((&q_dm, &q_dm, 2)),
-        raw_ols: None,
     })
     .unwrap();
     let out_dum_ols_c = run_scpc(ScpcRequest {
@@ -1369,7 +1354,6 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         xj: Some(&xj_ols_c),
         xjs: Some(&xjs_ols_c),
         projection: Some((&q_dum, &q_dum, 2 + n_fe)),
-        raw_ols: None,
     })
     .unwrap();
     for (a, b) in out_fe_ols_c
@@ -1493,7 +1477,6 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         xj: Some(&xj_iv_c),
         xjs: Some(&xjs_iv_c),
         projection: Some((&v_iv_dm, &u_iv_dm, 2)),
-        raw_ols: None,
     })
     .unwrap();
     let out_dum_iv_c = run_scpc(ScpcRequest {
@@ -1515,7 +1498,6 @@ fn exact_scpc_iv_and_one_way_fe_match_explicit_dummies() {
         xj: Some(&xj_iv_c),
         xjs: Some(&xjs_iv_c),
         projection: Some((&v_iv_dum, &u_iv_dum, 2 + n_fe)),
-        raw_ols: None,
     })
     .unwrap();
     assert_eq!(out_fe_iv_c.q, out_dum_iv_c.q);
@@ -1582,7 +1564,6 @@ fn nystrom_conditional_results_follow_the_coefficient_across_subsets_and_order()
             xj: Some(&select(&xj)),
             xjs: Some(&select(&signs)),
             projection: Some((&projection, &projection, rank)),
-            raw_ols: None,
         })
         .unwrap()
     };
@@ -1649,7 +1630,6 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
             xj: Some(&xj_p),
             xjs: Some(&xjs_p),
             projection: Some((&q_p, &q_p, proj_rank)),
-            raw_ols: None,
         })
         .unwrap();
 
@@ -1676,7 +1656,6 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
             xj: Some(&xj_p),
             xjs: Some(&xjs_p),
             projection: Some((&q_p, &q_p, proj_rank)),
-            raw_ols: None,
         })
         .unwrap();
 
@@ -1754,7 +1733,6 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
         xj: None,
         xjs: None,
         projection: None,
-        raw_ols: None,
     })
     .unwrap();
     let out_u4 = run_scpc(ScpcRequest {
@@ -1779,7 +1757,6 @@ fn approx_scpc_matches_release_and_is_thread_count_invariant() {
         xj: None,
         xjs: None,
         projection: None,
-        raw_ols: None,
     })
     .unwrap();
     assert_eq!(out_u1.q, out_u4.q);
@@ -1868,7 +1845,6 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&q_mat, &q_mat, 2)),
-        raw_ols: None,
     })
     .unwrap();
 
@@ -1896,7 +1872,6 @@ fn iv_conditional_weights_use_transposed_residual_maker_and_match_ols_when_z_equ
         xj: Some(&xj),
         xjs: Some(&xjs),
         projection: Some((&v_iv, &x_full, 2)),
-        raw_ols: None,
     })
     .unwrap();
 
@@ -2185,7 +2160,6 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         xj: None,
         xjs: None,
         projection: None,
-        raw_ols: None,
     })
     .unwrap();
     assert!(
@@ -2231,7 +2205,6 @@ fn near_colocation_keeps_cmax_above_c0_and_six_site_offgrid_size_holds() {
         xj: None,
         xjs: None,
         projection: None,
-        raw_ols: None,
     })
     .unwrap();
     let dm = distance_matrix(&sites, 6, 2, Metric::Euclidean).unwrap();
@@ -2303,7 +2276,6 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
         xj: None,
         xjs: None,
         projection: None,
-        raw_ols: None,
     })
     .unwrap();
     assert!(
@@ -2336,7 +2308,6 @@ fn v11_q_expansion_reuses_geometry_and_decay_calibration_once() {
         xj: None,
         xjs: None,
         projection: None,
-        raw_ols: None,
     })
     .unwrap();
     assert!(

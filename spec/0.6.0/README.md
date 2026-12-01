@@ -317,7 +317,8 @@ do not dump matrices or suggest arbitrary jitter.
 | q exceeds positive rank or cuts a tied block | Error with requested q, available rank and eligible block boundaries |
 | Zero/invalid response projection | Degeneracy error; a directional statistic is undefined |
 | Zero SCPC estimated variance | Return explicit degenerate inference status and no ordinary t/p/CI claim, or fail that coefficient explicitly; do not manufacture significance |
-| Required SCPC benchmark with positive numerator variance and identically zero denominator variance | Calibration-degeneracy error for that coefficient; the mathematical cutoff is infinite, so finite-root retries cannot help |
+| Conditional SCPC co-location check finds nonzero grouped numerator weights and zero or unresolved grouped denominator weights | Numerical-accuracy error for that coefficient before projecting its covariance family |
+| Projected SCPC benchmark covariance with positive numerator variance and identically zero denominator variance | Calibration-degeneracy error identifying the covariance point. The mathematical cutoff is infinite. |
 | Valid nonzero response but no discrimination within the profile/tolerance | Conservative p=1, unbounded cutoffs/full half-life domain, and uninformative_within_profile status as defined by the method chapter |
 | Materially indefinite covariance or failed factorization | Numerical/model error; no diagonal jitter or uninformative substitution |
 | Unsatisfied integration/root accuracy at budget | Accuracy error or explicit incomplete diagnostic result without finalized inference |

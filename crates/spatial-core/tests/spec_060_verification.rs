@@ -665,19 +665,21 @@ fn v01_calibration_40_duplicates_equidistant_collapse_and_inverse_meters() {
 }
 
 #[test]
-fn v02_four_site_conditional_degeneracy_fails_upfront_with_calibration_failed() {
+fn v02_four_site_colocation_cancellation_fails_upfront() {
     let coords = [0.0, 0.0, 1.0, 1.0];
     let x = [1.0, 1.0, 1.0, 3.0, 1.0, -3.0, 1.0, -1.0];
     let y = [1.0, 7.0, -5.0, -3.0];
     let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::CalibrationFailed);
+    assert_eq!(err.kind(), ErrorKind::NumericalAccuracy);
+    assert!(err
+        .to_string()
+        .contains("co-location group denominator sums"));
 
-    // Perturbing x_0 by 2^-45 gives provably nonzero group sums (~2.84e-16): must NOT report CalibrationFailed.
+    // A perturbation gives nonzero group sums close to the precision threshold.
     let mut x_pert = x;
     x_pert[1] = 1.0 + 2.0_f64.powi(-45);
     let res_pert = scpc_exact_ols(&coords, 1, &x_pert, &y, 0.5, false);
     if let Err(ref e) = res_pert {
-        assert_ne!(e.kind(), ErrorKind::CalibrationFailed, "got {e:?}");
         assert_eq!(e.kind(), ErrorKind::NumericalAccuracy);
     }
 
@@ -713,7 +715,7 @@ fn v02_four_site_conditional_degeneracy_fails_upfront_with_calibration_failed() 
 }
 
 #[test]
-fn v02_colocation_classification_is_invariant_to_site_order() {
+fn v02_colocation_preflight_error_is_invariant_to_site_order() {
     let coords = [0.0, 0.0, 1.0, 1.0];
     let x = [1.0, 3.0, -3.0, -1.0];
     let y = [1.0, 0.0, 0.0, 0.0];
@@ -746,7 +748,7 @@ fn v02_colocation_classification_is_invariant_to_site_order() {
                     .unwrap_err();
                     assert_eq!(
                         err.kind(),
-                        ErrorKind::CalibrationFailed,
+                        ErrorKind::NumericalAccuracy,
                         "{geometry:?} {order:?}: {err}"
                     );
                 }
@@ -756,7 +758,7 @@ fn v02_colocation_classification_is_invariant_to_site_order() {
 }
 
 #[test]
-fn v02_colocation_certifies_shifted_and_balanced_moment_groups() {
+fn v02_colocation_rejects_shifted_and_balanced_moment_groups() {
     for (x, y, left_size, avc) in [
         (
             [5.0, 7.0, 1.0, 3.0].as_slice(),
@@ -804,7 +806,7 @@ fn v02_colocation_certifies_shifted_and_balanced_moment_groups() {
             .unwrap_err();
             assert_eq!(
                 err.kind(),
-                ErrorKind::CalibrationFailed,
+                ErrorKind::NumericalAccuracy,
                 "{geometry:?} {x:?}: {err}"
             );
         }
@@ -820,10 +822,13 @@ fn v02_small_positive_colocation_variance_has_an_accuracy_error() {
     let y = [1.0, 0.0, 0.0, 0.0];
     let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NumericalAccuracy, "{err}");
+    assert!(err
+        .to_string()
+        .contains("co-location group denominator sums"));
 }
 
 #[test]
-fn v02_does_not_certify_a_perturbed_score_direction() {
+fn v02_colocation_rejects_an_unresolved_perturbed_score_direction() {
     let coords = [0.0, 0.0, 1.0, 1.0];
     let x = [1.0, 1.0, 1.0, 3.0, 1.0, -3.0, 1.0, -1.0];
     let (coef, mut bread, scores) = ols_scores_and_bread(&x, &[1.0, 7.0, -5.0, -3.0], 4, 2);
@@ -864,7 +869,7 @@ fn v02_reflected_colocation_groups_can_have_more_than_two_sites() {
     ];
     let y = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let err = scpc_exact_ols(&coords, 1, &x, &y, 0.5, false).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::CalibrationFailed, "{err}");
+    assert_eq!(err.kind(), ErrorKind::NumericalAccuracy, "{err}");
 }
 
 #[test]

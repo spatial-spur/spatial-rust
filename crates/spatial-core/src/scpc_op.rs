@@ -40,7 +40,6 @@ pub(crate) struct ScpcRequest<'a> {
     pub(crate) xj: Option<&'a [f64]>,
     pub(crate) xjs: Option<&'a [f64]>,
     pub(crate) projection: Option<ProjectionFactors<'a>>,
-    pub(crate) raw_ols: Option<(&'a [f64], usize, &'a [f64])>,
     pub(crate) options: ScpcOptions,
 }
 
@@ -240,7 +239,6 @@ fn build_conditional_basis(
         xj: Some(xj),
         xjs: Some(xjs),
         projection,
-        raw_ols: None,
     };
     conditional_basis(wfin, q, &common, xj, xjs, col_j, None)
 }
@@ -367,123 +365,15 @@ fn conditional_basis(
     Ok(wx)
 }
 
-/// Return the sum only when the FastTwoSum residual is exactly zero.
-fn exact_sum(a: f64, b: f64) -> Option<f64> {
-    let (larger, smaller) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
-    let sum = larger + smaller;
-    (sum - larger == smaller).then_some(sum)
-}
-
-/// Certify cancellation for an OLS slope with an intercept and two location groups.
-fn certify_two_group_ols_zero(
-    common: &ScpcRequest<'_>,
-    locations: &Locations,
-    col_j: usize,
-) -> Option<()> {
-    let Some((x, 2, bread)) = common.raw_ols else {
-        return None;
-    };
-    if locations.distinct_count() != 2 {
-        return None;
-    }
-    let (rows, _) = x.as_chunks::<2>();
-    let constant = (0..2).find(|&j| x[j] != 0.0 && rows.iter().all(|row| row[j] == x[j]))?;
-    let slope = 1 - constant;
-    let constant_bread = bread[2 * col_j + constant];
-    let slope_bread = bread[2 * col_j + slope];
-    if slope_bread == 0.0 {
-        return None;
-    }
-    let mut groups = [Vec::new(), Vec::new()];
-    for (i, row) in rows.iter().enumerate() {
-        let site = common.cluster_id.map_or(i, |ids| ids[i]);
-        groups[locations.ids[site]].push(row[slope]);
-    }
-    let [left, right] = &mut groups;
-    left.sort_unstable_by(f64::total_cmp);
-    right.sort_unstable_by(f64::total_cmp);
-    if left[0] > right[0] {
-        std::mem::swap(left, right);
-    }
-    let total = left
-        .iter()
-        .zip(right.iter().rev())
-        .try_fold(0.0, |s, (&a, &b)| exact_sum(s, exact_sum(a, b)?))?;
-    let paired = left.len().min(right.len());
-    let total = left[paired..]
-        .iter()
-        .chain(&right[..right.len() - paired])
-        .try_fold(total, |s, &x| exact_sum(s, x))?;
-    let n = common.n as f64;
-    let mean = total / n;
-    if !linalg::equal_products(mean, n, total, 1.0) {
-        return None;
-    }
-    if ![(left[0], *left.last()?), (right[0], *right.last()?)]
-        .iter()
-        .all(|&(min, max)| max < mean || min > mean)
-    {
-        return None;
-    }
-    for value in left.iter_mut().chain(right.iter_mut()) {
-        *value = exact_sum(*value, -mean)?;
-    }
-
-    // Identify the selected OLS slope row by its centered normal equations.
-    // A centered regressor needs no intercept correction; a nonzero supplied
-    // weight in that case is evidence against the certificate.
-    let matches_slope = if mean == 0.0 {
-        constant_bread == 0.0
-    } else {
-        let offset_error = constant_bread
-            .mul_add(x[constant], slope_bread * mean)
-            .abs();
-        let norm = scaled_norm(left.iter().chain(right.iter()).copied());
-        let slope_at_norm = slope_bread * norm;
-        let dual_slope = slope_at_norm * norm;
-        let tolerance = 64.0 * f64::EPSILON;
-        offset_error <= tolerance * slope_at_norm / n.sqrt()
-            && (dual_slope - 1.0).abs() <= tolerance * n.sqrt()
-    };
-    if !matches_slope {
-        return None;
-    }
-
-    // The spatial direction R is proportional to (n_right, -n_left) on the
-    // two groups. With centered x, projecting diag(x) R off [1, x] gives
-    // zero group sums when n_left * sum_left(x^2) == n_right * sum_right(x^2).
-    // The score signs are constant within each group and preserve those sums.
-    if left.len() == right.len() && left.iter().zip(right.iter().rev()).all(|(&a, &b)| a == -b) {
-        return Some(());
-    }
-    let sum_squares = |group: &[f64]| {
-        group.iter().try_fold(0.0, |sum, &value| {
-            let squared = value * value;
-            if !linalg::equal_products(value, value, squared, 1.0) {
-                return None;
-            }
-            exact_sum(sum, squared)
-        })
-    };
-    linalg::equal_products(
-        left.len() as f64,
-        sum_squares(left)?,
-        right.len() as f64,
-        sum_squares(right)?,
-    )
-    .then_some(())
-}
-
-/// Detect algebraic co-location group cancellation in conditional weights before root finding
-/// or covariance projection (`spec/0.6.0/scpc.md` §5, `verification.md` V02).
+/// Reject zero or unresolved co-location group denominator sums before
+/// projecting the conditional covariance family (`spec/0.6.0/numerics.md`).
 fn check_colocation_group_degeneracy(
     wx: &[f64],
-    common: &ScpcRequest<'_>,
-    col_j: usize,
     locations: &Locations,
     width: usize,
+    col_j: usize,
 ) -> Result<(), CoreError> {
-    let n = common.n;
+    let n = locations.ids.len();
     let d_loc = locations.distinct_count();
     // Distinct sites retain the same denominator norm after grouping.
     if d_loc == n {
@@ -497,11 +387,6 @@ fn check_colocation_group_degeneracy(
     if num_group_norm > 0.0
         && den_group_frob <= 64.0 * f64::EPSILON * (n as f64).sqrt() * den_raw_frob
     {
-        if width == 2 && certify_two_group_ols_zero(common, locations, col_j).is_some() {
-            return Err(CoreError::calibration("SCPC conditional benchmark has zero denominator variance and positive numerator variance").with_message(format!(
-                "Coefficient {col_j}: conditional denominator weights sum to zero within every co-location group (positive numerator variance, zero denominator variance across all decays)."
-            )));
-        }
         return Err(CoreError::numerical_accuracy(
             "conditional denominator variance at co-location limit is too small to resolve in binary64",
         ).with_message(format!(
@@ -777,7 +662,7 @@ fn project_conditional_weights(
     let width = q + 1;
     let project_col = |j, host: Option<&Residualize<'_>>| {
         let wx = conditional_basis(wfin, q, common, &xj, xjs, j, host)?;
-        check_colocation_group_degeneracy(&wx, common, j, geom.locations(), width)?;
+        check_colocation_group_degeneracy(&wx, geom.locations(), width, j)?;
         Ok(normalize_covariance_basis(wx))
     };
     if residualize.is_some() {

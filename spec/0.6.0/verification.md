@@ -92,8 +92,11 @@ observed SE is 1/5 and observed t is 10. Conditional numerator and denominator
 weights are respectively (1,3,3,1)'/40 and (-1,1,-1,1)'/40. The denominator
 sums to zero within each co-location group at every decay while numerator
 variance is positive. The ordinary weight-collapse check passes. Require the
-specific calibration-degeneracy error, with no bracket retries, q reselection
-or removed covariance. This fixture needs no simulation.
+co-location numerical-accuracy error before projecting the conditional family,
+with no bracket retries, q reselection or removed covariance. A nearly
+cancelling case below the binary64 tolerance must report the same error.
+Separately verify the calibration-degeneracy error for an already projected
+covariance with a positive numerator and an identically zero denominator.
 
 An error-aware critical bracket must have satisfied the same complete family
 on both sides. Ordinary continuous-law p/CI differences must be explainable
