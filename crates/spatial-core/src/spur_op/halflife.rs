@@ -1,7 +1,7 @@
 //! 0.6.0 SPUR half-life point-null test, uniform log-h grid, and 20-step t-bisection.
 
 use super::{
-    center_columns, factor_omega_spectral, prepare_y_projections, select_leading_basis,
+    center_columns, factor_omega_spectral, prepare_y_projections, select_lbm_leading_basis,
     shape_frob_distance, squared_column_norms, SpectralFactor, UnitDiameterGeometry,
     SHAPE_FROB_TOL, TILE_COLS,
 };
@@ -777,8 +777,7 @@ fn validate_halflife_eligibility<'a>(
 
     let geom = UnitDiameterGeometry::for_spur(coords, n, d, metric)?;
     half_life_quadrature_preflight(geom.d_min_norm, geom.diameter)?;
-    let sigdm_bm = geom.sigma_lbm_dm()?;
-    let (basis_r, basis_metadata) = select_leading_basis(&sigdm_bm, &geom, q)?;
+    let (basis_r, basis_metadata) = select_lbm_leading_basis(&geom, q)?;
     let p_vec = prepare_y_projections(y, n, 1, &basis_r, q, None)?;
     Ok(ValidatedHalfLife {
         geom,

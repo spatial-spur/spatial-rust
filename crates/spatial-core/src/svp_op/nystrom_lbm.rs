@@ -106,10 +106,15 @@ fn exact_lbm_basis(
     kind: BasisKind,
 ) -> Result<LbmBasis, CoreError> {
     let m = geom.n();
-    let mut sigdm = geom.dense_brownian()?;
-    double_demean(&mut sigdm, m);
-
-    let eigen = basis::symmetric_eigenpairs_with_op_size(&sigdm, m, q_target, m)?;
+    let eigen = if m <= basis::DENSE_EIGEN_LIMIT {
+        let mut sigdm = geom.dense_brownian()?;
+        double_demean(&mut sigdm, m);
+        basis::symmetric_eigenpairs_with_op_size(&sigdm, m, q_target, m)?
+    } else {
+        crate::spur_op::tiled_lbm_eigenpairs(geom, q_target, |block, k| {
+            linalg::center_columns(block, m, k);
+        })?
+    };
     let blocks = positive_blocks(&eigen.values, eigen.next_value, m);
     let q_avail = finalize_q_selection(q_fixed, &eigen.values, eigen.next_value, &blocks, m)?;
 
@@ -120,7 +125,7 @@ fn exact_lbm_basis(
         }
     }
     // Re-center and MGS-orthonormalize retained columns to eliminate O(sqrt(m)*eps) drift.
-    let kept = orthonormalize_centered(&mut vectors, m, q_avail);
+    let kept = basis::orthonormalize_centered(&mut vectors, m, q_avail);
     if kept < q_avail {
         return Err(CoreError::numerical_accuracy(
             "LBM eigenvector orthonormalization lost rank",
@@ -284,7 +289,7 @@ fn nystrom_lbm_basis(
     drop(psi);
     drop(right);
 
-    let kept = orthonormalize_centered(&mut u_canon, m, q_avail);
+    let kept = basis::orthonormalize_centered(&mut u_canon, m, q_avail);
     if kept < q_avail {
         return Err(CoreError::calibration(
             "pooled Nyström LBM basis lost orthogonality",
@@ -359,42 +364,4 @@ fn finalize_q_selection(
         }
         Ok(rank)
     }
-}
-
-/// Center each column and run two-pass Modified Gram–Schmidt on row-major `m x width` matrix.
-fn orthonormalize_centered(mat: &mut [f64], m: usize, width: usize) -> usize {
-    let mut cols: Vec<Vec<f64>> = (0..width)
-        .map(|c| mat.chunks_exact(width).map(|row| row[c]).collect())
-        .collect();
-    let mut kept = width;
-    for c in 0..width {
-        let (prevs, rest) = cols.split_at_mut(c);
-        let col = &mut rest[0];
-        for _ in 0..2 {
-            let mean = col.iter().sum::<f64>() / m as f64;
-            for v in col.iter_mut() {
-                *v -= mean;
-            }
-            for prev in &*prevs {
-                let dot: f64 = prev.iter().zip(col.iter()).map(|(a, b)| a * b).sum();
-                for (v, &p) in col.iter_mut().zip(prev) {
-                    *v -= dot * p;
-                }
-            }
-        }
-        let norm = col.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if !norm.is_finite() || norm <= 1e-12 {
-            kept = c;
-            break;
-        }
-        for v in col.iter_mut() {
-            *v /= norm;
-        }
-    }
-    for (i, row) in mat.chunks_exact_mut(width).enumerate() {
-        for (c, col) in cols[..kept].iter().enumerate() {
-            row[c] = col[i];
-        }
-    }
-    kept
 }

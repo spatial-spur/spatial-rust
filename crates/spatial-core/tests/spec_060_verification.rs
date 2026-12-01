@@ -3,12 +3,12 @@ use rand_chacha::ChaCha8Rng;
 use spatial_core::{
     calibration, contract, distance, rng, run_fitted_scpc, run_spur_halflife,
     run_spur_halflife_point, run_spur_halflife_point_in_units, run_spur_i0, run_spur_i0_resid,
-    run_spur_i1, run_spur_i1_resid, run_spur_transform_detailed, AdvisoryFlags, BasisKind,
-    BypassReason, CalibrationStatus, DistanceUnits, ErrorKind, HalfLifeDraws, HalfLifeStatus,
-    HalfLifeTraceStage, Metric, PreparedHalfLife, RateUnits, RngStream, ScpcGeometry,
-    ScpcInference, ScpcOptions, ScpcPreparation, SpurDraws, SpurHalfLifePointRequest,
-    SpurHalfLifeRequest, SpurRequest, SpurTransformKind, SpurTransformRequest, TuningStatus,
-    SPEC_VERSION,
+    run_spur_i1, run_spur_i1_resid, run_spur_transform_detailed, run_svp_test, AdvisoryFlags,
+    BasisKind, BypassReason, CalibrationStatus, DistanceUnits, ErrorKind, HalfLifeDraws,
+    HalfLifeStatus, HalfLifeTraceStage, Metric, PreparedHalfLife, RateUnits, RngStream,
+    ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation, SpurDraws, SpurHalfLifePointRequest,
+    SpurHalfLifeRequest, SpurRequest, SpurTransformKind, SpurTransformRequest, SvpGeometry,
+    SvpTestRequest, TuningStatus, SPEC_VERSION,
 };
 
 fn jacobi_sym(mat: &mut [f64], n: usize, mut vecs: Option<&mut [f64]>) -> Vec<f64> {
@@ -1815,4 +1815,114 @@ fn regression_fixes_version_short_halflife_point_null_cache_and_unconditional_fe
     )
     .unwrap();
     assert_eq!(scpc_no_fe.scpcstats, scpc_with_fe.scpcstats);
+}
+
+#[test]
+#[ignore]
+fn tiled_large_n_5000_spur_svp_and_scpc_exact() {
+    use std::time::Instant;
+
+    let n = 5_000usize;
+    let mut rng = ChaCha8Rng::seed_from_u64(5000);
+    let coords: Vec<f64> = (0..n * 2).map(|_| rng.gen_range(-10.0..10.0)).collect();
+    let x: Vec<f64> = coords
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|c| [1.0, c[0] + 0.1 * rng.gen_range(-1.0..1.0)])
+        .collect();
+    let y: Vec<f64> = coords
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, c)| 1.0 + 0.5 * x[i * 2 + 1] + (0.2 * c[0]).sin() + rng.gen_range(-0.5..0.5))
+        .collect();
+
+    let t0 = Instant::now();
+    let i1 = run_spur_i1(&spur_req(
+        &coords,
+        n,
+        2,
+        &y,
+        1,
+        None,
+        SpurDraws::Seeded {
+            seed: 11,
+            b_inf: 99,
+            b_tune: 49,
+        },
+        15,
+        None,
+    ))
+    .unwrap();
+    let t_i1 = t0.elapsed().as_secs_f64();
+    assert_eq!(i1.basis_metadata.kind, BasisKind::Exact);
+    assert!(i1.pvalue[0].is_finite() && (0.0..=1.0).contains(&i1.pvalue[0]));
+
+    let t1 = Instant::now();
+    let i0r = run_spur_i0_resid(&spur_req(
+        &coords,
+        n,
+        2,
+        &y,
+        1,
+        Some((&x, 2)),
+        SpurDraws::Seeded {
+            seed: 12,
+            b_inf: 99,
+            b_tune: 49,
+        },
+        15,
+        None,
+    ))
+    .unwrap();
+    let t_i0r = t1.elapsed().as_secs_f64();
+    assert_eq!(i0r.basis_metadata.kind, BasisKind::Exact);
+    assert!(i0r.pvalue[0].is_finite() && (0.0..=1.0).contains(&i0r.pvalue[0]));
+
+    let site_scores: Vec<f64> = (0..n).map(|i| y[i] * x[i * 2 + 1]).collect();
+    let t2 = Instant::now();
+    let svp = run_svp_test(&SvpTestRequest {
+        coords: &coords,
+        n_sites: n,
+        d: 2,
+        metric: Metric::Euclidean,
+        site_scores: &site_scores,
+        k_coef: 1,
+        avc: 0.01,
+        q: Some(15),
+        alpha: 0.05,
+        cv_tolerance: 1e-4,
+        geometry: SvpGeometry::Exact,
+        nthreads: None,
+    })
+    .unwrap();
+    let t_svp = t2.elapsed().as_secs_f64();
+    assert_eq!(svp.basis_metadata.kind, BasisKind::Exact);
+    assert_eq!(svp.q, 15);
+    assert!(svp.pvalue[0].is_finite() && (0.0..=1.0).contains(&svp.pvalue[0]));
+
+    let t3 = Instant::now();
+    let scpc = scpc_ols(
+        &coords,
+        2,
+        Metric::Euclidean,
+        &x,
+        &y,
+        0.03,
+        ScpcGeometry::Exact,
+        ScpcInference::Unconditional,
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let t_scpc = t3.elapsed().as_secs_f64();
+    assert_eq!(scpc.basis_metadata.kind, BasisKind::Exact);
+    assert!(scpc.scpcstats[3].is_finite() && (0.0..=1.0).contains(&scpc.scpcstats[3]));
+
+    eprintln!(
+        "n={n} tiled timings: spur_i1={t_i1:.2}s, spur_i0_resid={t_i0r:.2}s, svptest_exact={t_svp:.2}s, scpc_exact={t_scpc:.2}s"
+    );
 }

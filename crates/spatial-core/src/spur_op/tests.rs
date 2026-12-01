@@ -2199,3 +2199,95 @@ fn seeded_diagnostics_use_the_design_only_for_residual_tests() {
         assert_eq!(pipeline.i1resid.exceedance_count, i1resid.exceedance_count);
     }
 }
+
+#[test]
+fn tiled_residual_and_levels_lbm_match_dense() {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha20Rng;
+
+    let n = 300usize;
+    let q = 12usize;
+    let mut rng = ChaCha20Rng::seed_from_u64(9001);
+    let coords: Vec<f64> = (0..n * 2).map(|_| rng.gen_range(-3.0..3.0)).collect();
+    let x_in: Vec<f64> = coords
+        .chunks_exact(2)
+        .flat_map(|c| [1.0, c[0], c[1]])
+        .collect();
+    let geom = UnitDiameterGeometry::for_spur(&coords, n, 2, Metric::Euclidean).unwrap();
+    let qx = orthonormal_design_basis(&x_in, n, 3).unwrap();
+
+    // Dense residual basis
+    let sig_res = geom.residual_sigma_bm(&qx, 3).unwrap();
+    let (r_dense, _) = select_leading_basis(&sig_res, &geom, q).unwrap();
+    let mr_dense = residual_project_matrix(&r_dense, &qx, n, 3, q);
+    let mut sig_r = vec![0.0_f64; n * q];
+    linalg::multiply(&sig_res, &r_dense, &mut sig_r, n, n, q, false);
+    let mut om_dense = vec![0.0_f64; q * q];
+    linalg::multiply(&r_dense, &sig_r, &mut om_dense, q, n, q, true);
+    linalg::symmetrize(&mut om_dense, q, |a, b| 0.5 * (a + b));
+
+    // Tiled residual basis
+    let proj_scratch = std::cell::RefCell::new((Vec::new(), Vec::new()));
+    let eigen = tiled_lbm_eigenpairs(&geom, q, |block, cols| {
+        residual_project_twice_in_place(block, &qx, n, 3, cols, &proj_scratch);
+    })
+    .unwrap();
+    let (r_tiled, _) =
+        select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, &geom, q).unwrap();
+    let mr_tiled = residual_project_matrix(&r_tiled, &qx, n, 3, q);
+    let mut om_tiled = geom
+        .projected_kernels(&[Kernel::Brownian], &mr_tiled, q)
+        .unwrap();
+    linalg::symmetrize(&mut om_tiled, q, |a, b| 0.5 * (a + b));
+
+    // Verify residualized subspaces agree up to orthogonal basis rotation `O = mr_dense^T mr_tiled`.
+    let mut o_mat = vec![0.0_f64; q * q];
+    linalg::multiply(&mr_dense, &mr_tiled, &mut o_mat, q, n, q, true);
+    let mut gram = vec![0.0_f64; q * q];
+    linalg::multiply(&o_mat, &o_mat, &mut gram, q, q, q, true);
+    for i in 0..q {
+        for j in 0..q {
+            let expected = if i == j { 1.0 } else { 0.0 };
+            assert!(
+                (gram[i * q + j] - expected).abs() < 1e-10,
+                "residual subspace orthogonality diff at ({i},{j}): {}",
+                gram[i * q + j] - expected
+            );
+        }
+    }
+
+    // Verify O^T om_dense O matches om_tiled.
+    let mut om_o = vec![0.0_f64; q * q];
+    let mut ot_om_o = vec![0.0_f64; q * q];
+    linalg::multiply(&om_dense, &o_mat, &mut om_o, q, q, q, false);
+    linalg::multiply(&o_mat, &om_o, &mut ot_om_o, q, q, q, true);
+    let max_om_diff = ot_om_o
+        .iter()
+        .zip(&om_tiled)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(max_om_diff < 1e-10, "residual Omega diff={max_om_diff}");
+
+    // Verify levels tiled_lbm_eigenpairs also matches dense sigma_lbm_dm.
+    let (r_lvl_dense, _) = select_leading_basis(&geom.sigma_lbm_dm().unwrap(), &geom, q).unwrap();
+    let lvl_eigen = tiled_lbm_eigenpairs(&geom, q, |block, k| center_columns(block, n, k)).unwrap();
+    let (r_lvl_tiled, _) = select_leading_subspace(
+        &lvl_eigen.values,
+        &lvl_eigen.vectors,
+        lvl_eigen.next_value,
+        &geom,
+        q,
+    )
+    .unwrap();
+    linalg::multiply(&r_lvl_dense, &r_lvl_tiled, &mut o_mat, q, n, q, true);
+    linalg::multiply(&o_mat, &o_mat, &mut gram, q, q, q, true);
+    for i in 0..q {
+        for j in 0..q {
+            let expected = if i == j { 1.0 } else { 0.0 };
+            assert!(
+                (gram[i * q + j] - expected).abs() < 1e-10,
+                "levels subspace diff at ({i},{j})"
+            );
+        }
+    }
+}

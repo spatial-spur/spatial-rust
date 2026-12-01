@@ -303,6 +303,69 @@ fn residual_project_matrix(src: &[f64], qx: &[f64], n: usize, k_x: usize, q: usi
     src.iter().zip(&q_qt_src).map(|(&s, &p)| s - p).collect()
 }
 
+fn residual_project_twice_in_place(
+    buf: &mut [f64],
+    qx: &[f64],
+    n: usize,
+    k_x: usize,
+    cols: usize,
+    scratch: &std::cell::RefCell<(Vec<f64>, Vec<f64>)>,
+) {
+    let mut guard = scratch.borrow_mut();
+    let (qt_buf, q_qt_buf) = &mut *guard;
+    qt_buf.resize(k_x * cols, 0.0);
+    q_qt_buf.resize(n * cols, 0.0);
+    for _ in 0..2 {
+        linalg::multiply(qx, buf, qt_buf, k_x, n, cols, true);
+        linalg::multiply(qx, qt_buf, q_qt_buf, n, k_x, cols, false);
+        for (dst, &proj) in buf.iter_mut().zip(q_qt_buf.iter()) {
+            *dst -= proj;
+        }
+    }
+}
+
+pub(crate) fn tiled_lbm_eigenpairs(
+    geom: &UnitDiameterGeometry<'_>,
+    q: usize,
+    project: impl Fn(&mut [f64], usize),
+) -> Result<basis::SymmetricEigen, CoreError> {
+    let n = geom.n();
+    let mut scratch = Vec::new();
+    basis::symmetric_eigenpairs_tiled(
+        n,
+        q,
+        n,
+        |block, k| project(block, k),
+        |rhs, k, out| {
+            scratch.clear();
+            scratch.extend_from_slice(rhs);
+            project(&mut scratch, k);
+            covariance::multiply_kernel_tiles(
+                n,
+                Kernel::Brownian,
+                &scratch,
+                k,
+                |i, j, ni, nj, tile| geom.fill_tile_norm(i, j, ni, nj, tile),
+                out,
+            )?;
+            project(out, k);
+            Ok(())
+        },
+    )
+}
+
+pub(super) fn select_lbm_leading_basis(
+    geom: &UnitDiameterGeometry<'_>,
+    q: usize,
+) -> Result<(Vec<f64>, BasisMetadata), CoreError> {
+    let n = geom.n();
+    if n <= basis::DENSE_EIGEN_LIMIT {
+        return select_leading_basis(&geom.sigma_lbm_dm()?, geom, q);
+    }
+    let eigen = tiled_lbm_eigenpairs(geom, q, |block, k| center_columns(block, n, k))?;
+    select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)
+}
+
 /// Validate residual design via column-equilibrated thin SVD (`1e-10 * sigma_max`).
 fn orthonormal_design_basis(x_in: &[f64], n: usize, k_x: usize) -> Result<Vec<f64>, CoreError> {
     if k_x == 0 || k_x >= n || x_in.len() != checked_len(&[n, k_x])? {
@@ -1330,20 +1393,38 @@ fn prepare_resid_basis(
 ) -> Result<SpurBasis, CoreError> {
     let n = geom.n();
     let k_x = qx.len() / n;
-    let sigdm_bm = geom.residual_sigma_bm(qx, k_x)?;
-    let (basis_r, meta) = select_leading_basis(&sigdm_bm, geom, q)?;
-    let mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
-    let mut sig_r = vec![0.0_f64; n * q];
-    linalg::multiply(&sigdm_bm, &basis_r, &mut sig_r, n, n, q, false);
-    let mut om_bm = vec![0.0_f64; q * q];
-    linalg::multiply(&basis_r, &sig_r, &mut om_bm, q, n, q, true);
-    linalg::symmetrize(&mut om_bm, q, |a, b| 0.5 * (a + b));
-    Ok(SpurBasis {
-        basis_r,
-        meta,
-        mr,
-        om_bm,
-    })
+    if n <= basis::DENSE_EIGEN_LIMIT {
+        let sigdm_bm = geom.residual_sigma_bm(qx, k_x)?;
+        let (basis_r, meta) = select_leading_basis(&sigdm_bm, geom, q)?;
+        let mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
+        let mut sig_r = vec![0.0_f64; n * q];
+        linalg::multiply(&sigdm_bm, &basis_r, &mut sig_r, n, n, q, false);
+        let mut om_bm = vec![0.0_f64; q * q];
+        linalg::multiply(&basis_r, &sig_r, &mut om_bm, q, n, q, true);
+        linalg::symmetrize(&mut om_bm, q, |a, b| 0.5 * (a + b));
+        Ok(SpurBasis {
+            basis_r,
+            meta,
+            mr,
+            om_bm,
+        })
+    } else {
+        let proj_scratch = std::cell::RefCell::new((Vec::new(), Vec::new()));
+        let eigen = tiled_lbm_eigenpairs(geom, q, |block, cols| {
+            residual_project_twice_in_place(block, qx, n, k_x, cols, &proj_scratch);
+        })?;
+        let (basis_r, meta) =
+            select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)?;
+        let mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
+        let mut om_bm = geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
+        linalg::symmetrize(&mut om_bm, q, |a, b| 0.5 * (a + b));
+        Ok(SpurBasis {
+            basis_r,
+            meta,
+            mr,
+            om_bm,
+        })
+    }
 }
 
 fn run_spur<T: Send>(
@@ -1374,10 +1455,7 @@ fn run_spur<T: Send>(
         let geom = UnitDiameterGeometry::for_spur(req.coords, req.n, req.d, req.metric)?;
         let basis = match design.as_deref() {
             Some(qx) => prepare_resid_basis(&geom, qx, req.q)?,
-            None => prepare_lbm_basis(
-                &geom,
-                select_leading_basis(&geom.sigma_lbm_dm()?, &geom, req.q)?,
-            )?,
+            None => prepare_lbm_basis(&geom, select_lbm_leading_basis(&geom, req.q)?)?,
         };
         let p = prepare_y_projections(
             req.y,

@@ -61,6 +61,9 @@ struct GeographicPoint {
     lat: f64,
     lon: f64,
     cos_lat: f64,
+    x: f64,
+    y: f64,
+    z: f64,
 }
 
 impl GeographicPoint {
@@ -75,14 +78,37 @@ impl GeographicPoint {
             canonical_longitude(lon),
             lat.abs() == 90.0,
         );
+        let (cos_lat, x, y, z) = if pole {
+            (0.0, 0.0, 0.0, lat.signum())
+        } else {
+            let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
+            let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
+            (cos_lat, cos_lat * cos_lon, cos_lat * sin_lon, sin_lat)
+        };
         Ok(Self {
             lat,
             lon: if pole { 0.0 } else { lon },
-            cos_lat: if pole { 0.0 } else { lat.to_radians().cos() },
+            cos_lat,
+            x,
+            y,
+            z,
         })
     }
 
+    #[inline]
     fn half_angle(self, other: Self) -> f64 {
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        let dz = self.z - other.z;
+        let sq = dx * dx + dy * dy + dz * dz;
+        if (1e-4..=2.0).contains(&sq) {
+            (0.5 * sq.sqrt()).asin()
+        } else {
+            self.half_angle_haversine(other)
+        }
+    }
+
+    fn half_angle_haversine(self, other: Self) -> f64 {
         // Difference in degrees first. Converting positions separately breaks
         // symmetry on grids, and subtracting 360 near the seam loses precision.
         let lo = self.lon.min(other.lon);
@@ -474,11 +500,52 @@ impl<'a> UnitDiameterGeometry<'a> {
         nj: usize,
         tile: &mut [f64],
     ) {
-        for r in 0..ni {
-            let row = &mut tile[r * nj..(r + 1) * nj];
-            let gi = i + r;
-            for (c, slot) in row.iter_mut().enumerate() {
-                *slot = self.dist_norm(gi, j + c);
+        let ids = &self.locations.ids;
+        let has_coloc = self.locations.distinct_count() < self.n;
+        if let Some(cache) = &self.pair_cache {
+            for r in 0..ni {
+                let row = &mut tile[r * nj..(r + 1) * nj];
+                let gi = i + r;
+                let loc_i = ids[gi];
+                for (c, slot) in row.iter_mut().enumerate() {
+                    let gj = j + c;
+                    *slot = if gi == gj || (has_coloc && loc_i == ids[gj]) {
+                        0.0
+                    } else {
+                        let (hi, lo) = if gi > gj { (gi, gj) } else { (gj, gi) };
+                        cache[hi * (hi - 1) / 2 + lo]
+                    };
+                }
+            }
+        } else if let Some(points) = &self.distances.geographic {
+            let scale = self.distances.multiplier / self.diameter;
+            for r in 0..ni {
+                let row = &mut tile[r * nj..(r + 1) * nj];
+                let gi = i + r;
+                let loc_i = ids[gi];
+                let p_i = points[gi];
+                for (c, slot) in row.iter_mut().enumerate() {
+                    let gj = j + c;
+                    *slot = if gi == gj || (has_coloc && loc_i == ids[gj]) {
+                        0.0
+                    } else {
+                        p_i.half_angle(points[gj]) * scale
+                    };
+                }
+            }
+        } else {
+            for r in 0..ni {
+                let row = &mut tile[r * nj..(r + 1) * nj];
+                let gi = i + r;
+                let loc_i = ids[gi];
+                for (c, slot) in row.iter_mut().enumerate() {
+                    let gj = j + c;
+                    *slot = if gi == gj || (has_coloc && loc_i == ids[gj]) {
+                        0.0
+                    } else {
+                        self.distances.pair(gi, gj) / self.diameter
+                    };
+                }
             }
         }
     }
@@ -654,5 +721,91 @@ mod tests {
         nn.clear();
         index.nearest(0, &mut nn).unwrap();
         assert_eq!(nn, vec![1]);
+    }
+
+    #[test]
+    fn geographic_chord_fast_path_matches_haversine_globally() {
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha20Rng;
+
+        let special_pairs = [
+            ((0.0, 0.0), (0.0, 0.001)),
+            ((0.0, -120.0), (0.0, -120.1)),
+            ((89.99, 10.0), (90.0, 123.0)),
+            ((-90.0, 0.0), (89.9999, 170.0)),
+            ((12.345, 179.999), (12.345, -179.999)),
+            ((0.0, 0.0), (0.0, 179.9999)),
+            ((-45.0, -60.0), (45.0, 119.999)),
+            ((35.0, -110.0), (42.0, -75.0)),
+        ];
+        for &((lat1, lon1), (lat2, lon2)) in &special_pairs {
+            let p1 = GeographicPoint::new(lat1, lon1).unwrap();
+            let p2 = GeographicPoint::new(lat2, lon2).unwrap();
+            let fast = p1.half_angle(p2);
+            assert_eq!(fast, p2.half_angle(p1));
+            let exact = p1.half_angle_haversine(p2);
+            let rel = (fast - exact).abs() / exact.max(f64::MIN_POSITIVE);
+            assert!(
+                rel < 1e-13,
+                "pair ({lat1},{lon1})-({lat2},{lon2}) rel={rel}"
+            );
+        }
+
+        let mut rng = ChaCha20Rng::seed_from_u64(314159);
+        let n = 40usize;
+        let mut coords = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            if i < 4 {
+                // Include exact duplicate site coordinates to test co-location gating in tiles.
+                coords.push(35.0);
+                coords.push(-100.0);
+            } else {
+                coords.push(rng.gen_range(-89.9..89.9));
+                coords.push(rng.gen_range(-180.0..180.0));
+            }
+        }
+        let points: Vec<_> = coords
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| GeographicPoint::new(c[0], c[1]).unwrap())
+            .collect();
+        for i in 0..points.len() {
+            for j in i..points.len() {
+                let fast = points[i].half_angle(points[j]);
+                assert_eq!(fast, points[j].half_angle(points[i]));
+                let exact = points[i].half_angle_haversine(points[j]);
+                if exact > 0.0 {
+                    let rel = (fast - exact).abs() / exact;
+                    assert!(rel < 1e-13, "random pair ({i},{j}) rel={rel}");
+                } else {
+                    assert_eq!(fast, 0.0);
+                }
+            }
+        }
+
+        for allow_cache in [true, false] {
+            let geom_geo =
+                UnitDiameterGeometry::new(&coords, n, 2, Metric::GreatCircleLatLon, allow_cache)
+                    .unwrap();
+            let mut tile = vec![0.0; 15 * 17];
+            geom_geo.fill_tile_norm(5, 11, 15, 17, &mut tile);
+            for r in 0..15 {
+                for c in 0..17 {
+                    let diff = (tile[r * 17 + c] - geom_geo.dist_norm(5 + r, 11 + c)).abs();
+                    assert!(diff < 1e-15, "geo tile diff={diff}");
+                }
+            }
+
+            let geom_euc =
+                UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, allow_cache).unwrap();
+            geom_euc.fill_tile_norm(5, 11, 15, 17, &mut tile);
+            for r in 0..15 {
+                for c in 0..17 {
+                    let diff = (tile[r * 17 + c] - geom_euc.dist_norm(5 + r, 11 + c)).abs();
+                    assert!(diff < 1e-15, "euc tile diff={diff}");
+                }
+            }
+        }
     }
 }

@@ -1,14 +1,18 @@
 //! Symmetric eigensolvers and the centered SCPC working basis (0.6.0 unified tolerances).
 
 use crate::contract::{BasisKind, BasisMetadata};
-use crate::{checked_len, covariance::phi_neg_exp, linalg, CoreError};
+use crate::covariance::{self, phi_neg_exp, Kernel};
+use crate::distance::UnitDiameterGeometry;
+use crate::{checked_len, linalg, CoreError};
 use rayon::prelude::*;
 use std::borrow::Cow;
 
 #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-use cblas_sys::{cblas_dgemv, CblasNoTrans, CblasRowMajor, CblasTrans};
-#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
 use lapack_sys::{dsyevd_, dsyevr_};
+
+/// Threshold above which `scpc`, `spurtest`, `spurhalflife`, and exact `svptest`/`svpscale`
+/// switch from dense `n x n` eigensolves to matrix-free tiled block-Krylov partial eigensolves.
+pub(crate) const DENSE_EIGEN_LIMIT: usize = 4096;
 
 /// Unified numerical rank/block floor per `spec/0.6.0/numerics.md#21-rank-and-eigenvalue-blocks`:
 /// `tau_floor = 64 * epsilon * m_op`, where `m_op` is the size of the spatial operator.
@@ -136,6 +140,122 @@ pub fn scpc_basis(
     })
 }
 
+/// Matrix-free tiled `scpc_basis` using `C_n K(scale) C_n` directly without materializing `n x n`.
+pub(crate) fn scpc_basis_tiled(
+    geom: &UnitDiameterGeometry<'_>,
+    scale: f64,
+    q: usize,
+) -> Result<ScpcBasis, CoreError> {
+    let n = geom.n();
+    if q == 0 || q >= n {
+        return Err(CoreError::invalid_input(
+            "SCPC basis dimensions do not match",
+        ));
+    }
+    if !scale.is_finite() || scale < 0.0 {
+        return Err(CoreError::invalid_input(
+            "SCPC basis scale must be finite and nonnegative",
+        ));
+    }
+    let kernel = if scale == 0.0 {
+        Kernel::Brownian
+    } else if scale < 0.01 {
+        Kernel::CenteredSmallDecay(scale)
+    } else {
+        Kernel::Exponential(scale)
+    };
+    let mut scratch = Vec::new();
+    let eigen = symmetric_eigenpairs_tiled(
+        n,
+        q,
+        n,
+        |block, k| linalg::center_columns(block, n, k),
+        |rhs, k, out| {
+            scratch.clear();
+            scratch.extend_from_slice(rhs);
+            linalg::center_columns(&mut scratch, n, k);
+            covariance::multiply_kernel_tiles(
+                n,
+                kernel,
+                &scratch,
+                k,
+                |i, j, ni, nj, tile| geom.fill_tile_norm(i, j, ni, nj, tile),
+                out,
+            )?;
+            linalg::center_columns(out, n, k);
+            Ok(())
+        },
+    )?;
+    let blocks = positive_blocks(&eigen.values, eigen.next_value, n);
+    let mut eigen_rows = eigen.vectors;
+    let kept = orthonormalize_centered_rows(&mut eigen_rows, n, q);
+    if kept < q {
+        return Err(CoreError::numerical_accuracy(
+            "tiled SCPC eigenvector orthonormalization lost rank",
+        ));
+    }
+    let root_n = (n as f64).sqrt();
+    let mut result = crate::zeroed(&[n, q + 1], "SCPC basis")?;
+    let c0 = root_n.recip();
+    for (row_idx, row) in result.chunks_exact_mut(q + 1).enumerate() {
+        row[0] = c0;
+        for col in 0..q {
+            row[col + 1] = eigen_rows[col * n + row_idx];
+        }
+    }
+    Ok(ScpcBasis {
+        weights: result,
+        eigenvalues: eigen.values,
+        tied: blocks.tied,
+        candidates: blocks.ends,
+        cutoff_tied: blocks.cutoff_tied,
+        more_positive: blocks.more_positive,
+    })
+}
+
+/// Center each length-`m` vector stored as a contiguous row in `rows` (`width x m`) and
+/// orthonormalize via two-pass Modified Gram–Schmidt.
+fn orthonormalize_centered_rows(rows: &mut [f64], m: usize, width: usize) -> usize {
+    for c in 0..width {
+        let (prevs, rest) = rows.split_at_mut(c * m);
+        let col = &mut rest[..m];
+        for _ in 0..2 {
+            let mean = col.iter().sum::<f64>() / m as f64;
+            for v in col.iter_mut() {
+                *v -= mean;
+            }
+            for prev in prevs.chunks_exact(m) {
+                let dot: f64 = prev.iter().zip(&*col).map(|(a, b)| a * b).sum();
+                for (v, &p) in col.iter_mut().zip(prev) {
+                    *v -= dot * p;
+                }
+            }
+        }
+        let norm = col.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return c;
+        }
+        let inv = norm.recip();
+        for v in col.iter_mut() {
+            *v *= inv;
+        }
+    }
+    width
+}
+
+/// Center each column and run two-pass Modified Gram–Schmidt on row-major `m x width` matrix.
+pub(crate) fn orthonormalize_centered(mat: &mut [f64], m: usize, width: usize) -> usize {
+    let mut rows = vec![0.0; width * m];
+    unpack_cols_to_rows(mat, width, m, &mut rows);
+    let kept = orthonormalize_centered_rows(&mut rows, m, width);
+    for (i, row) in mat.chunks_exact_mut(width).enumerate() {
+        for c in 0..kept {
+            row[c] = rows[c * m + i];
+        }
+    }
+    kept
+}
+
 pub struct SymmetricEigen {
     pub values: Vec<f64>,
     pub vectors: Vec<f64>,
@@ -166,21 +286,75 @@ pub(crate) fn symmetric_eigenpairs_with_op_size(
     leading_eigenpairs(Cow::Borrowed(matrix), n, q, m_op)
 }
 
+/// Matrix-free partial symmetric eigensolve via thick-restart block Krylov.
+pub(crate) fn symmetric_eigenpairs_tiled(
+    n: usize,
+    q: usize,
+    m_op: usize,
+    project_block: impl FnMut(&mut [f64], usize),
+    apply_block: impl FnMut(&[f64], usize, &mut [f64]) -> Result<(), CoreError>,
+) -> Result<SymmetricEigen, CoreError> {
+    if n == 0 || q == 0 || q > n {
+        return Err(CoreError::invalid_input(
+            "symmetric eigenproblem dimensions do not match",
+        ));
+    }
+    let Some(mut pairs) = block_partial_eigenvectors(n, q, m_op, true, project_block, apply_block)?
+    else {
+        return Err(CoreError::numerical_accuracy(
+            "tiled partial eigensolver failed to certify leading eigenspace",
+        ));
+    };
+    let tied = has_tied_values(&pairs.values, m_op);
+    let next_value = (pairs.values.len() > q)
+        .then(|| pairs.values.pop())
+        .flatten();
+    Ok(SymmetricEigen {
+        values: pairs.values,
+        vectors: pairs.vectors,
+        tied,
+        next_value,
+    })
+}
+
+fn block_params(n: usize, q: usize) -> Option<(usize, usize, usize, usize)> {
+    let need = (q + 1).min(n);
+    let b = if q >= 32 { 16 } else { 8 }.min(n).max(2);
+    let retained = (q + 4).max(need + 2).min(n);
+    let steps = (2 * q + 3 * b).max(48).min(n.saturating_sub(b));
+    (steps >= retained + 2 && steps + b <= n).then_some((need, b, retained, steps))
+}
+
 fn leading_eigenpairs(
     mut covariance: Cow<'_, [f64]>,
     n: usize,
     q: usize,
     m_op: usize,
 ) -> Result<SymmetricEigen, CoreError> {
-    let steps = (2 * q + 16).max(64);
-    if n >= 256 && steps < n / 2 {
-        if let Some(mut pairs) = partial_eigenvectors(&covariance, n, q, steps, m_op)? {
-            return Ok(SymmetricEigen {
-                next_value: pairs.values.pop(),
-                values: pairs.values,
-                vectors: pairs.vectors,
-                tied: false,
-            });
+    if let Some((_, _, _, steps)) = block_params(n, q) {
+        if n >= 256 && steps < n / 2 {
+            let cov = covariance.as_ref();
+            if let Some(mut pairs) = block_partial_eigenvectors(
+                n,
+                q,
+                m_op,
+                false,
+                |_, _| {},
+                |rhs, k, out| {
+                    linalg::multiply(cov, rhs, out, n, n, k, false);
+                    Ok(())
+                },
+            )? {
+                let next_value = (pairs.values.len() > q)
+                    .then(|| pairs.values.pop())
+                    .flatten();
+                return Ok(SymmetricEigen {
+                    values: pairs.values,
+                    vectors: pairs.vectors,
+                    tied: false,
+                    next_value,
+                });
+            }
         }
     }
     let mut pairs = dense_eigen(covariance.to_mut(), n, (q + 1).min(n))?;
@@ -532,123 +706,6 @@ fn dense_eigenpairs_backend(a: &mut Vec<f64>, n: usize, q: usize) -> Result<Eige
     Ok(Eigenpairs { values, vectors })
 }
 
-#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-#[inline]
-/// # Safety
-/// Caller validates matrix and vector lengths for the requested orientation.
-unsafe fn accelerate_gemv(
-    matrix: &[f64],
-    [rows, cols]: [i32; 2],
-    x: &[f64],
-    y: &mut [f64],
-    transpose: bool,
-    alpha: f64,
-    beta: f64,
-) {
-    cblas_dgemv(
-        CblasRowMajor,
-        if transpose { CblasTrans } else { CblasNoTrans },
-        rows,
-        cols,
-        alpha,
-        matrix.as_ptr(),
-        cols,
-        x.as_ptr(),
-        1,
-        beta,
-        y.as_mut_ptr(),
-        1,
-    );
-}
-
-fn multiply_vector(a: &[f64], x: &[f64], y: &mut [f64]) {
-    let n = x.len();
-    assert!(
-        n.checked_mul(n).is_some_and(|nn| a.len() >= nn) && y.len() == n,
-        "matrix-vector multiply dimension mismatch"
-    );
-    #[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-    {
-        if n == 0 {
-            return;
-        }
-        let n_i32 = i32::try_from(n).expect("vector length exceeds CBLAS i32 range");
-        // SAFETY: `a.len() >= n * n` and `x.len() == y.len() == n` are asserted above.
-        unsafe { accelerate_gemv(a, [n_i32, n_i32], x, y, false, 1.0, 0.0) };
-    }
-    #[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
-    linalg::multiply(a, x, y, n, n, 1, false);
-}
-
-#[cfg(all(target_vendor = "apple", not(feature = "portable")))]
-fn orthogonalize(
-    vectors: &[f64],
-    work: &mut [f64],
-    coefficients: &mut [f64],
-    correction: &mut [f64],
-) -> f64 {
-    assert!(!work.is_empty(), "work vector must be non-empty");
-    assert_eq!(
-        vectors.len() % work.len(),
-        0,
-        "basis vectors length must be a multiple of work length"
-    );
-    let count_usize = vectors.len() / work.len();
-    assert!(
-        coefficients.len() >= count_usize && correction.len() >= count_usize,
-        "orthogonalize buffer length mismatch"
-    );
-    let n = i32::try_from(work.len()).expect("vector length exceeds CBLAS i32 range");
-    let count = i32::try_from(count_usize).expect("basis vector count exceeds CBLAS i32 range");
-    if count > 0 {
-        for projection in [&mut *coefficients, &mut *correction] {
-            // SAFETY: `vectors.len() == count * n`, `work.len() == n`, and `projection.len() >= count` are asserted above.
-            unsafe {
-                accelerate_gemv(vectors, [count, n], work, projection, false, 1.0, 0.0);
-                accelerate_gemv(vectors, [count, n], projection, work, true, -1.0, 1.0);
-            }
-        }
-        for (h, &delta) in coefficients[..count as usize]
-            .iter_mut()
-            .zip(correction.iter())
-        {
-            *h += delta;
-        }
-    }
-    work.iter().map(|x| x * x).sum::<f64>().sqrt()
-}
-
-#[cfg(any(not(target_vendor = "apple"), feature = "portable"))]
-fn orthogonalize(
-    vectors: &[f64],
-    work: &mut [f64],
-    coefficients: &mut [f64],
-    _correction: &mut [f64],
-) -> f64 {
-    assert!(!work.is_empty(), "work vector must be non-empty");
-    assert_eq!(
-        vectors.len() % work.len(),
-        0,
-        "basis vectors length must be a multiple of work length"
-    );
-    let count = vectors.len() / work.len();
-    assert!(
-        coefficients.len() >= count,
-        "orthogonalize coefficient buffer length mismatch"
-    );
-    coefficients.fill(0.0);
-    for _ in 0..2 {
-        for (vector, coefficient) in vectors.chunks_exact(work.len()).zip(&mut *coefficients) {
-            let dot = vector.iter().zip(&*work).map(|(x, y)| x * y).sum::<f64>();
-            for (value, &direction) in work.iter_mut().zip(vector) {
-                *value -= dot * direction;
-            }
-            *coefficient += dot;
-        }
-    }
-    work.iter().map(|x| x * x).sum::<f64>().sqrt()
-}
-
 fn seed_vector(state: &mut u64, values: &mut [f64]) {
     for value in values {
         *state ^= *state << 13;
@@ -658,149 +715,421 @@ fn seed_vector(state: &mut u64, values: &mut [f64]) {
     }
 }
 
-fn partial_eigenvectors(
-    a: &[f64],
-    n: usize,
-    q: usize,
-    steps: usize,
-    m_op: usize,
-) -> Result<Option<Eigenpairs>, CoreError> {
-    const STARTS: usize = 2;
-    let capacity = steps + STARTS;
-    let retained = q + 4;
-    let mut vectors = crate::zeroed(&[n, capacity], "partial eigensolver vectors")?;
-    let mut projected = vec![0.0; steps * steps];
-    let mut coupling = vec![0.0; STARTS * steps];
-    let mut work = vec![0.0; n];
-    let mut coefficients = vec![0.0; capacity];
-    let mut correction = vec![0.0; capacity];
-    let mut row_major_coefficients = vec![0.0; steps * retained];
-    let mut basis = crate::zeroed(&[n, retained], "partial eigensolver basis")?;
-    let mut product = crate::zeroed(&[n, retained], "partial eigensolver product")?;
-    let mut state = 0xa0761d6478bd642f_u64;
-    let mut available = 0;
-    let mut processed = 0;
-
-    for _ in 0..8 {
-        for j in processed..steps {
-            while available < STARTS || j == available {
-                seed_vector(&mut state, &mut work);
-                let length = orthogonalize(
-                    &vectors[..available * n],
-                    &mut work,
-                    &mut coefficients,
-                    &mut correction,
-                );
-                if length <= 1e-12 {
-                    return Ok(None);
-                }
-                for (out, value) in vectors[available * n..(available + 1) * n]
-                    .iter_mut()
-                    .zip(&work)
-                {
-                    *out = value / length;
-                }
-                available += 1;
-            }
-            multiply_vector(a, &vectors[j * n..(j + 1) * n], &mut work);
-            let length = orthogonalize(
-                &vectors[..available * n],
-                &mut work,
-                &mut coefficients,
-                &mut correction,
-            );
-            for (i, &value) in coefficients[..available].iter().enumerate() {
-                if i < steps {
-                    projected[j * steps + i] = value;
-                    projected[i * steps + j] = value;
-                } else {
-                    coupling[(i - steps) * steps + j] = value;
-                }
-            }
-            if available < capacity && length > 1e-13 * coefficients[j].abs().max(1.0) {
-                for (out, value) in vectors[available * n..(available + 1) * n]
-                    .iter_mut()
-                    .zip(&work)
-                {
-                    *out = value / length;
-                }
-                if available >= steps {
-                    coupling[(available - steps) * steps + j] = length;
-                }
-                available += 1;
-            }
+fn max_tie_cluster_len(values: &[f64], m_op: usize) -> usize {
+    if values.is_empty() {
+        return 0;
+    }
+    let lead = values[0];
+    let pos_thresh = positive_eigen_threshold(lead, m_op);
+    let tol = eigen_gap_tolerance(lead, m_op);
+    let mut best = 1usize;
+    let mut run = 1usize;
+    for pair in values.windows(2) {
+        if pair[0] <= pos_thresh {
+            break;
         }
+        if pair[0] - pair[1] <= tol {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 1;
+        }
+    }
+    best
+}
 
-        let mut ritz = dense_eigen(&mut projected, steps, retained)?;
-        transpose::transpose(&ritz.vectors, &mut row_major_coefficients, steps, retained);
+fn pack_cols_from_rows(rows: &[f64], k: usize, n: usize, cols_out: &mut [f64]) {
+    for col in 0..k {
+        let src = &rows[col * n..(col + 1) * n];
+        for (i, &val) in src.iter().enumerate() {
+            cols_out[i * k + col] = val;
+        }
+    }
+}
+
+fn unpack_cols_to_rows(cols: &[f64], k: usize, n: usize, rows_out: &mut [f64]) {
+    for col in 0..k {
+        let dst = &mut rows_out[col * n..(col + 1) * n];
+        for (i, out) in dst.iter_mut().enumerate() {
+            *out = cols[i * k + col];
+        }
+    }
+}
+
+struct KrylovOrthoScratch {
+    coeff: Vec<f64>,
+    coeff_pass: Vec<f64>,
+    tmp_nk: Vec<f64>,
+    dots: Vec<f64>,
+}
+
+/// Two-pass BLAS3 orthogonalization of `w_block` (`n x k` row-major) against `basis` (`avail x n` row-major).
+fn orthogonalize_against_basis(
+    basis: &[f64],
+    avail: usize,
+    n: usize,
+    k: usize,
+    w_block: &mut [f64],
+    scratch: &mut KrylovOrthoScratch,
+) {
+    if avail == 0 || k == 0 {
+        return;
+    }
+    scratch.coeff[..avail * k].fill(0.0);
+    for _ in 0..2 {
         linalg::multiply(
-            &vectors[..n * steps],
-            &row_major_coefficients,
-            &mut basis,
+            &basis[..avail * n],
+            &w_block[..n * k],
+            &mut scratch.coeff_pass[..avail * k],
+            avail,
             n,
-            steps,
-            retained,
+            k,
+            false,
+        );
+        for (acc, &delta) in scratch.coeff[..avail * k]
+            .iter_mut()
+            .zip(&scratch.coeff_pass[..avail * k])
+        {
+            *acc += delta;
+        }
+        linalg::multiply(
+            &basis[..avail * n],
+            &scratch.coeff_pass[..avail * k],
+            &mut scratch.tmp_nk[..n * k],
+            n,
+            avail,
+            k,
             true,
         );
+        for (w, &t) in w_block[..n * k].iter_mut().zip(&scratch.tmp_nk[..n * k]) {
+            *w -= t;
+        }
+    }
+}
+
+/// Two-pass MGS orthonormalization of `w_cols` (`k x n` row-major) appended after `vectors[0..avail]`.
+fn mgs_append_rows(
+    w_cols: &mut [f64],
+    dims: (usize, usize),
+    vectors: &mut [f64],
+    avail_and_cap: (usize, usize),
+    col_scales: Option<&[f64]>,
+    dots_scratch: &mut [f64],
+    mut record: impl FnMut(usize, usize, f64),
+) -> usize {
+    let (k, n) = dims;
+    let (avail, capacity) = avail_and_cap;
+    let mut accepted = 0usize;
+    for col in 0..k {
+        let work = &mut w_cols[col * n..(col + 1) * n];
+        dots_scratch[..accepted].fill(0.0);
+        for _ in 0..2 {
+            for prev in 0..accepted {
+                let dir = &vectors[(avail + prev) * n..(avail + prev + 1) * n];
+                let dot: f64 = dir.iter().zip(&*work).map(|(x, y)| x * y).sum();
+                for (w, &d) in work.iter_mut().zip(dir) {
+                    *w -= dot * d;
+                }
+                dots_scratch[prev] += dot;
+            }
+        }
+        for (prev, &dot) in dots_scratch[..accepted].iter().enumerate() {
+            record(avail + prev, col, dot);
+        }
+        let nrm = work.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let scale = col_scales.map_or(1.0, |s| s[col].max(f64::MIN_POSITIVE));
+        if nrm.is_finite() && nrm > 1e-11 * scale && avail + accepted < capacity {
+            let total = avail + accepted;
+            let inv = nrm.recip();
+            for v in work.iter_mut() {
+                *v *= inv;
+            }
+            // Parlett-Kahan re-orthogonalization after normalization when cancellation occurs
+            // keeps `||V^T V - I||` at machine epsilon and drops pure-roundoff vectors.
+            let mut nrm2 = 1.0_f64;
+            if nrm < 0.5 * scale {
+                for r in 0..total {
+                    let dir = &vectors[r * n..(r + 1) * n];
+                    let dot: f64 = dir.iter().zip(&*work).map(|(x, y)| x * y).sum();
+                    for (w, &d) in work.iter_mut().zip(dir) {
+                        *w -= dot * d;
+                    }
+                    record(r, col, dot * nrm);
+                }
+                nrm2 = work.iter().map(|v| v * v).sum::<f64>().sqrt();
+            }
+            if nrm2.is_finite() && nrm2 > 0.5 {
+                let dst = &mut vectors[total * n..(total + 1) * n];
+                let inv2 = nrm2.recip();
+                for (out, &v) in dst.iter_mut().zip(&*work) {
+                    *out = v * inv2;
+                }
+                record(total, col, nrm * nrm2);
+                accepted += 1;
+            }
+        }
+    }
+    accepted
+}
+
+fn block_partial_eigenvectors(
+    n: usize,
+    q: usize,
+    m_op: usize,
+    allow_interior_ties: bool,
+    mut project_block: impl FnMut(&mut [f64], usize),
+    mut apply_block: impl FnMut(&[f64], usize, &mut [f64]) -> Result<(), CoreError>,
+) -> Result<Option<Eigenpairs>, CoreError> {
+    const MAX_RESTARTS: usize = 12;
+    let Some((need, b, retained, steps)) = block_params(n, q) else {
+        return Ok(None);
+    };
+    let capacity = steps + b;
+    let mut vectors = crate::zeroed(&[capacity, n], "block partial eigensolver vectors")?;
+    let mut projected = vec![0.0_f64; steps * steps];
+    let mut coupling = vec![0.0_f64; b * steps];
+    let mut x_block = crate::zeroed(&[n, b], "block partial eigensolver x_block")?;
+    let mut w_block = crate::zeroed(&[n, b], "block partial eigensolver w_block")?;
+    let mut w_cols = crate::zeroed(&[b, n], "block partial eigensolver w_cols")?;
+    let mut scratch = KrylovOrthoScratch {
+        coeff: vec![0.0_f64; capacity * b],
+        coeff_pass: vec![0.0_f64; capacity * b],
+        tmp_nk: crate::zeroed(&[n, b], "block partial eigensolver tmp")?,
+        dots: vec![0.0_f64; b],
+    };
+    let mut col_scales = vec![0.0_f64; b];
+    let mut ritz_basis = crate::zeroed(&[retained, n], "block partial eigensolver ritz")?;
+    let mut u_block = crate::zeroed(&[n, need], "block partial eigensolver u_block")?;
+    let mut au_block = crate::zeroed(&[n, need], "block partial eigensolver au_block")?;
+    let mut gram = vec![0.0_f64; need * need];
+    let mut h_sub = vec![0.0_f64; steps * steps];
+
+    let mut state = 0xa0761d6478bd642f_u64;
+    let mut avail = 0usize;
+    let mut processed = 0usize;
+    let mut max_apply_norm = 0.0_f64;
+
+    let mut add_seeded = |count: usize,
+                          avail: &mut usize,
+                          vectors: &mut [f64],
+                          x_block: &mut [f64],
+                          w_cols: &mut [f64],
+                          scratch: &mut KrylovOrthoScratch| {
+        if count == 0 {
+            return 0;
+        }
+        seed_vector(&mut state, &mut x_block[..n * count]);
+        project_block(&mut x_block[..n * count], count);
+        orthogonalize_against_basis(vectors, *avail, n, count, x_block, scratch);
+        unpack_cols_to_rows(&x_block[..n * count], count, n, w_cols);
+        let added = mgs_append_rows(
+            w_cols,
+            (count, n),
+            vectors,
+            (*avail, capacity),
+            None,
+            &mut scratch.dots,
+            |_, _, _| {},
+        );
+        *avail += added;
+        added
+    };
+
+    add_seeded(
+        b.min(steps),
+        &mut avail,
+        &mut vectors,
+        &mut x_block,
+        &mut w_cols,
+        &mut scratch,
+    );
+    if avail == 0 {
+        return Ok(None);
+    }
+
+    for _ in 0..MAX_RESTARTS {
+        while processed < steps {
+            let mut k = (steps - processed).min(avail - processed);
+            if k == 0 {
+                let want = (steps - processed).min(b);
+                let added = add_seeded(
+                    want,
+                    &mut avail,
+                    &mut vectors,
+                    &mut x_block,
+                    &mut w_cols,
+                    &mut scratch,
+                );
+                if added == 0 {
+                    break;
+                }
+                k = (steps - processed).min(avail - processed);
+            }
+            pack_cols_from_rows(
+                &vectors[processed * n..(processed + k) * n],
+                k,
+                n,
+                &mut x_block,
+            );
+            apply_block(&x_block[..n * k], k, &mut w_block[..n * k])?;
+            for (col, scale) in col_scales[..k].iter_mut().enumerate() {
+                let pre_norm = (0..n)
+                    .map(|row| w_block[row * k + col].powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                max_apply_norm = max_apply_norm.max(pre_norm);
+                *scale = pre_norm.max(max_apply_norm).max(f64::MIN_POSITIVE);
+            }
+
+            orthogonalize_against_basis(&vectors, avail, n, k, &mut w_block, &mut scratch);
+            for col in 0..k {
+                let j = processed + col;
+                for i in 0..avail {
+                    let val = scratch.coeff[i * k + col];
+                    if i < steps {
+                        projected[i * steps + j] = val;
+                    } else {
+                        coupling[(i - steps) * steps + j] = val;
+                    }
+                }
+            }
+            unpack_cols_to_rows(&w_block[..n * k], k, n, &mut w_cols);
+            let accepted = mgs_append_rows(
+                &mut w_cols,
+                (k, n),
+                &mut vectors,
+                (avail, capacity),
+                Some(&col_scales[..k]),
+                &mut scratch.dots,
+                |row, col, val| {
+                    let j = processed + col;
+                    if row < steps {
+                        projected[row * steps + j] += val;
+                    } else {
+                        coupling[(row - steps) * steps + j] += val;
+                    }
+                },
+            );
+            avail += accepted;
+            processed += k;
+        }
+
+        let active_steps = processed;
+        let tail = avail - active_steps;
+        if active_steps < need {
+            return Ok(None);
+        }
+
+        h_sub.truncate(active_steps * active_steps);
+        h_sub.resize(active_steps * active_steps, 0.0);
+        for i in 0..active_steps {
+            for j in 0..=i {
+                let v = 0.5 * (projected[i * steps + j] + projected[j * steps + i]);
+                h_sub[i * active_steps + j] = v;
+                h_sub[j * active_steps + i] = v;
+            }
+        }
+        let keep = retained.min(active_steps);
+        let mut ritz = dense_eigen(&mut h_sub, active_steps, keep)?;
+        linalg::multiply(
+            &ritz.vectors[..keep * active_steps],
+            &vectors[..active_steps * n],
+            &mut ritz_basis[..keep * n],
+            keep,
+            active_steps,
+            n,
+            false,
+        );
+
         let tolerance = eigen_gap_tolerance(ritz.values[0], m_op) / 8.0;
-        let residuals_small = ritz.vectors.chunks_exact(steps).take(q + 1).all(|vector| {
-            coupling
-                .chunks_exact(steps)
-                .map(|row| {
-                    row.iter()
-                        .zip(vector)
-                        .map(|(x, y)| x * y)
-                        .sum::<f64>()
-                        .powi(2)
-                })
-                .sum::<f64>()
-                .sqrt()
-                <= tolerance
-        });
-        if residuals_small {
-            linalg::multiply(a, &basis, &mut product, n, n, retained, false);
-            let certified = (0..=q).all(|j| {
-                basis
-                    .chunks_exact(retained)
-                    .zip(product.chunks_exact(retained))
-                    .map(|(x, ax)| (ax[j] - ritz.values[j] * x[j]).powi(2))
+        let residuals_small = ritz
+            .vectors
+            .chunks_exact(active_steps)
+            .take(need)
+            .all(|vector| {
+                (0..tail)
+                    .map(|t| {
+                        coupling[t * steps..t * steps + active_steps]
+                            .iter()
+                            .zip(vector)
+                            .map(|(x, y)| x * y)
+                            .sum::<f64>()
+                            .powi(2)
+                    })
                     .sum::<f64>()
                     .sqrt()
                     <= tolerance
             });
-            let ortho_tol = 64.0 * f64::EPSILON * (q as f64).max(1.0);
-            let orthonormal = certified
-                && (0..=q).all(|i| {
-                    (i..=q).all(|j| {
-                        let dot: f64 = basis
-                            .chunks_exact(retained)
-                            .map(|row| row[i] * row[j])
-                            .sum();
+
+        if residuals_small {
+            pack_cols_from_rows(&ritz_basis[..need * n], need, n, &mut u_block);
+            apply_block(&u_block[..n * need], need, &mut au_block[..n * need])?;
+            let certified = (0..need).all(|j| {
+                let lambda = ritz.values[j];
+                (0..n)
+                    .map(|row| {
+                        (au_block[row * need + j] - lambda * u_block[row * need + j]).powi(2)
+                    })
+                    .sum::<f64>()
+                    .sqrt()
+                    <= tolerance
+            });
+            if certified {
+                linalg::multiply(
+                    &ritz_basis[..need * n],
+                    &u_block[..n * need],
+                    &mut gram,
+                    need,
+                    n,
+                    need,
+                    false,
+                );
+                let ortho_tol = 64.0 * f64::EPSILON * (q as f64).max(1.0);
+                let orthonormal = (0..need).all(|i| {
+                    (i..need).all(|j| {
                         let expected = if i == j { 1.0 } else { 0.0 };
-                        (dot - expected).abs() <= ortho_tol
+                        (gram[i * need + j] - expected).abs() <= ortho_tol
                     })
                 });
-            return Ok(
-                (orthonormal && !has_tied_values(&ritz.values[..=q], m_op)).then(|| {
-                    ritz.values.truncate(q + 1);
-                    Eigenpairs {
-                        values: ritz.values,
-                        vectors: (0..q)
-                            .flat_map(|j| basis.chunks_exact(retained).map(move |row| row[j]))
-                            .collect(),
+                if orthonormal {
+                    let ties_ok = if allow_interior_ties {
+                        max_tie_cluster_len(&ritz.values[..need], m_op) < b
+                    } else {
+                        !has_tied_values(&ritz.values[..need], m_op)
+                    };
+                    if ties_ok {
+                        ritz.values.truncate(need);
+                        ritz_basis.truncate(q * n);
+                        return Ok(Some(Eigenpairs {
+                            values: ritz.values,
+                            vectors: ritz_basis,
+                        }));
                     }
-                }),
-            );
+                    return Ok(None);
+                }
+            }
         }
-        transpose::transpose(&basis, &mut vectors[..n * retained], retained, n);
-        vectors.copy_within(steps * n..available * n, retained * n);
-        available = retained + (available - steps);
-        processed = retained;
+
+        vectors[..keep * n].copy_from_slice(&ritz_basis[..keep * n]);
+        if tail > 0 {
+            vectors.copy_within(active_steps * n..avail * n, keep * n);
+        }
         projected.fill(0.0);
         for (i, &value) in ritz.values.iter().enumerate() {
             projected[i * steps + i] = value;
         }
+        for t in 0..tail {
+            let coup_row = &coupling[t * steps..t * steps + active_steps];
+            for i in 0..keep {
+                let ritz_row = &ritz.vectors[i * active_steps..(i + 1) * active_steps];
+                let beta: f64 = coup_row.iter().zip(ritz_row).map(|(c, r)| c * r).sum();
+                projected[(keep + t) * steps + i] = beta;
+                projected[i * steps + (keep + t)] = beta;
+            }
+        }
         coupling.fill(0.0);
+        processed = keep;
+        avail = keep + tail;
     }
     Ok(None)
 }
@@ -813,7 +1142,6 @@ mod tests {
     fn partial_solver_checks_interior_and_cutoff_ties() {
         let n = 260;
         let q = 2;
-        let steps = (2 * q + 16).max(64);
         let mut matrix = vec![0.0; n * n];
         for i in 0..n {
             matrix[i * n + i] = 1.0 / (i as f64 + 1.0);
@@ -821,9 +1149,21 @@ mod tests {
         for (i, &v) in [10.0, 9.0, 8.0].iter().enumerate() {
             matrix[i * n + i] = v;
         }
-        assert!(partial_eigenvectors(&matrix, n, q, steps, n)
+        let run_dense_block = |m: &[f64]| {
+            block_partial_eigenvectors(
+                n,
+                q,
+                n,
+                false,
+                |_, _| {},
+                |rhs, k, out| {
+                    linalg::multiply(m, rhs, out, n, n, k, false);
+                    Ok(())
+                },
+            )
             .unwrap()
-            .is_some());
+        };
+        assert!(run_dense_block(&matrix).is_some());
         assert!(!symmetric_eigenpairs(&matrix, n, q).unwrap().tied);
 
         // Ties within the retained prefix and across its cutoff force dense fallback.
@@ -831,9 +1171,7 @@ mod tests {
             for (i, &v) in leading.iter().enumerate() {
                 matrix[i * n + i] = v;
             }
-            assert!(partial_eigenvectors(&matrix, n, q, steps, n)
-                .unwrap()
-                .is_none());
+            assert!(run_dense_block(&matrix).is_none());
             assert!(symmetric_eigenpairs(&matrix, n, q).unwrap().tied);
         }
     }
@@ -919,5 +1257,154 @@ mod tests {
         assert!(dense_eigen(&mut small, 2, 3).is_err());
         small.truncate(3);
         assert!(dense_eigen(&mut small, 2, 1).is_err());
+    }
+
+    fn projector_frob_diff(vecs_a: &[f64], vecs_b: &[f64], q: usize, n: usize) -> f64 {
+        let mut a_cols = vec![0.0; n * q];
+        let mut b_cols = vec![0.0; n * q];
+        pack_cols_from_rows(vecs_a, q, n, &mut a_cols);
+        pack_cols_from_rows(vecs_b, q, n, &mut b_cols);
+        let mut pa = vec![0.0; n * n];
+        let mut pb = vec![0.0; n * n];
+        linalg::multiply(&a_cols, vecs_a, &mut pa, n, q, n, false);
+        linalg::multiply(&b_cols, vecs_b, &mut pb, n, q, n, false);
+        pa.iter()
+            .zip(&pb)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    }
+
+    #[test]
+    fn tiled_partial_solver_matches_dense_lbm_and_scpc() {
+        use crate::distance::Metric;
+        use crate::threads::run_with_threads;
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha20Rng;
+
+        let n = 300usize;
+        let q = 15usize;
+        let mut rng = ChaCha20Rng::seed_from_u64(4242);
+        let coords: Vec<f64> = (0..n * 2).map(|_| rng.gen_range(-5.0..5.0)).collect();
+        let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, true).unwrap();
+
+        // 1. Centered LBM: tiled vs dense and thread-count invariance.
+        let mut sig_bm = geom.dense_brownian().unwrap();
+        crate::spur_op::double_demean(&mut sig_bm, n);
+        let dense_lbm = symmetric_eigenpairs_with_op_size(&sig_bm, n, q, n).unwrap();
+
+        let run_lbm_tiled = |threads| {
+            run_with_threads(Some(threads), || {
+                crate::spur_op::tiled_lbm_eigenpairs(&geom, q, |blk, k| {
+                    linalg::center_columns(blk, n, k);
+                })
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let tiled_1 = run_lbm_tiled(1);
+        let tiled_4 = run_lbm_tiled(4);
+        assert_eq!(tiled_1.values, tiled_4.values);
+        assert_eq!(tiled_1.vectors, tiled_4.vectors);
+        for (a, b) in dense_lbm.values.iter().zip(&tiled_1.values) {
+            assert!((a - b).abs() < 1e-11, "LBM eval mismatch: {a} vs {b}");
+        }
+        let frob = projector_frob_diff(&dense_lbm.vectors, &tiled_1.vectors, q, n);
+        assert!(frob < 1e-10, "LBM projector frob diff={frob}");
+
+        // 2. SCPC tiled vs dense for both Exponential (c0 = 2.0) and CenteredSmallDecay (c0 = 1e-4).
+        let dmat = geom.dense_norm_matrix().unwrap();
+        for c0 in [2.0_f64, 1e-4_f64] {
+            let dense_scpc = scpc_basis(&dmat, n, c0, q).unwrap();
+            let tiled_scpc_1 = run_with_threads(Some(1), || scpc_basis_tiled(&geom, c0, q))
+                .unwrap()
+                .unwrap();
+            let tiled_scpc_4 = run_with_threads(Some(4), || scpc_basis_tiled(&geom, c0, q))
+                .unwrap()
+                .unwrap();
+            assert_eq!(tiled_scpc_1.eigenvalues, tiled_scpc_4.eigenvalues);
+            assert_eq!(tiled_scpc_1.weights, tiled_scpc_4.weights);
+            for (a, b) in dense_scpc.eigenvalues.iter().zip(&tiled_scpc_1.eigenvalues) {
+                assert!(
+                    (a - b).abs() < 1e-11,
+                    "SCPC(c0={c0}) eval mismatch: {a} vs {b}"
+                );
+            }
+            let extract_dirs = |weights: &[f64]| -> Vec<f64> {
+                (1..=q)
+                    .flat_map(|col| weights.chunks_exact(q + 1).map(move |row| row[col]))
+                    .collect()
+            };
+            let scpc_frob = projector_frob_diff(
+                &extract_dirs(&dense_scpc.weights),
+                &extract_dirs(&tiled_scpc_1.weights),
+                q,
+                n,
+            );
+            assert!(scpc_frob < 1e-8, "SCPC(c0={c0}) projector diff={scpc_frob}");
+        }
+    }
+
+    #[test]
+    fn tiled_partial_solver_resolves_regular_grid_ties() {
+        use crate::distance::Metric;
+
+        let side = 18usize;
+        let n = side * side;
+        let mut coords = Vec::with_capacity(n * 2);
+        for i in 0..side {
+            for j in 0..side {
+                coords.push(i as f64);
+                coords.push(j as f64);
+            }
+        }
+        let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, true).unwrap();
+        let mut sig_bm = geom.dense_brownian().unwrap();
+        crate::spur_op::double_demean(&mut sig_bm, n);
+        // Pick a complete-block q on the symmetric square grid.
+        let full = dense_eigen(&mut sig_bm.clone(), n, 20).unwrap();
+        let blocks = positive_blocks(&full.values[..19], Some(full.values[19]), n);
+        let q = *blocks
+            .ends
+            .iter()
+            .find(|&&e| (8..=16).contains(&e))
+            .expect("expected complete block boundary in [8, 16] on 18x18 grid");
+        let dense_lbm = symmetric_eigenpairs_with_op_size(&sig_bm, n, q, n).unwrap();
+        assert!(
+            dense_lbm.tied,
+            "18x18 regular grid should have leading eigenvalue ties"
+        );
+
+        let tiled = crate::spur_op::tiled_lbm_eigenpairs(&geom, q, |blk, k| {
+            linalg::center_columns(blk, n, k);
+        })
+        .unwrap();
+        assert!(tiled.tied);
+        for (a, b) in dense_lbm.values.iter().zip(&tiled.values) {
+            assert!((a - b).abs() < 1e-11, "grid eval mismatch: {a} vs {b}");
+        }
+        let frob = projector_frob_diff(&dense_lbm.vectors, &tiled.vectors, q, n);
+        assert!(frob < 1e-10, "grid projector diff={frob}");
+    }
+
+    #[test]
+    fn tiled_partial_solver_allows_tied_zero_nullspace() {
+        use crate::distance::Metric;
+
+        // 10 distinct locations repeated 30 times => rank 9, 290 exact zero eigenvalues.
+        let n = 300usize;
+        let q = 20usize;
+        let mut coords = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let loc = i % 10;
+            coords.push((loc as f64) * 1.1);
+            coords.push(((loc * 3) % 10) as f64 * 0.7);
+        }
+        let geom = UnitDiameterGeometry::new(&coords, n, 2, Metric::Euclidean, true).unwrap();
+        let basis = scpc_basis_tiled(&geom, 1e-6, q).unwrap();
+        assert_eq!(basis.candidates.last().copied(), Some(9));
+        let dmat = geom.dense_norm_matrix().unwrap();
+        let dense = scpc_basis(&dmat, n, 1e-6, q).unwrap();
+        assert_eq!(basis.candidates, dense.candidates);
     }
 }

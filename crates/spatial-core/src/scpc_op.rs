@@ -1,6 +1,6 @@
 //! 0.6.0 exact and Nyström SCPC inference pipeline.
 
-use crate::basis::{rank_metadata, scpc_basis};
+use crate::basis::{rank_metadata, scpc_basis, scpc_basis_tiled, DENSE_EIGEN_LIMIT};
 use crate::contract::{
     AdvisoryFlags, BasisKind, BasisMetadata, CalibrationStatus, DecayMeshSummary, DistanceUnits,
     RateUnits,
@@ -738,18 +738,21 @@ pub(crate) fn run_scpc_prepared(
         }
     };
 
+    let use_dense = exact && n <= DENSE_EIGEN_LIMIT;
     let phase1 = run_with_threads(
         common.options.nthreads,
         || -> Result<ScpcPhaseOne<'_>, CoreError> {
-            let geom = UnitDiameterGeometry::new(common.coords, n, common.d, common.metric, exact)?;
+            let geom =
+                UnitDiameterGeometry::new(common.coords, n, common.d, common.metric, use_dense)?;
             let mesh = DecayMesh::build(&geom, common.options.avc, false)?;
             let c0_norm = mesh.summary.c0_norm.expect("calibrated normalized c0");
-            let distmat = exact.then(|| geom.dense_norm_matrix()).transpose()?;
+            let distmat = use_dense.then(|| geom.dense_norm_matrix()).transpose()?;
 
             let mut qmax = q_limit.min(INITIAL_PREFIX_LIMIT);
             let (weights, blocks, selected) = loop {
                 let (weights, blocks) = match (distmat.as_deref(), subsets_opt.as_deref()) {
                     (Some(dm), None) => scpc_basis(dm, n, c0_norm, qmax)?.into_prefix(),
+                    (None, None) => scpc_basis_tiled(&geom, c0_norm, qmax)?.into_prefix(),
                     (None, Some(subsets)) => {
                         landmark_basis_prepared(&geom, subsets, c0_norm, qmax, true)?
                     }
