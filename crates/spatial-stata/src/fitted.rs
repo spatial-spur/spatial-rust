@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use spatial_core::distance::canonical_coordinates;
-use spatial_core::preparation::regression_scores;
+use spatial_core::preparation::regression_scores_with_directions;
 use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
 };
@@ -18,13 +18,35 @@ use crate::{
     parse_usize, StataDesign,
 };
 
-pub fn run_scpc(args: &[&str]) -> Result<(), String> {
-    let [d, regressors, report, has_cons, endog, excluded, cluster, geographic, avc, uncond, cvs, nthreads, method, seed, landmarks, samples, tolerance, estimates, table, cutoffs, effective, meta, weights_file, y_scale_hint] =
-        *args
-    else {
-        return Err("invalid fitted SCPC plugin argument count".into());
-    };
-    let d = parse_usize(d, "coordinate width")?;
+pub(crate) struct LoadedRegression {
+    pub(crate) n_obs: usize,
+    pub(crate) n_sites: usize,
+    pub(crate) k: usize,
+    pub(crate) p: usize,
+    pub(crate) metric: Metric,
+    pub(crate) coords: Vec<f64>,
+    pub(crate) membership: Option<Vec<usize>>,
+    pub(crate) design: StataDesign,
+    pub(crate) scores: Vec<f64>,
+    pub(crate) bread: Vec<f64>,
+    pub(crate) direction_sq_sums: Vec<f64>,
+    pub(crate) estimates: Vec<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_fitted_regression(
+    d: &str,
+    regressors: &str,
+    report: &str,
+    has_cons: &str,
+    endog: &str,
+    excluded: &str,
+    cluster: &str,
+    geographic: &str,
+    estimates_name: &str,
+    y_scale_hint: &str,
+) -> Result<(LoadedRegression, usize, usize), String> {
+    let d_val = parse_usize(d, "coordinate width")?;
     let p = parse_usize(regressors, "regressor count")?;
     let k = parse_usize(report, "coefficient count")?;
     let has_cons = parse_bool_flag(has_cons, "constant")?;
@@ -32,6 +54,123 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let excluded = parse_usize(excluded, "excluded instruments")?;
     let cluster = parse_bool_flag(cluster, "cluster")?;
     let geographic = parse_bool_flag(geographic, "latlong")?;
+    let y_scale_hint: f64 = y_scale_hint.parse().map_err(|_| "invalid outcome scale")?;
+    if !y_scale_hint.is_finite() || y_scale_hint < 0.0 {
+        return Err("invalid outcome scale".into());
+    }
+    let metric = if geographic {
+        Metric::GreatCircleLatLon
+    } else {
+        Metric::Euclidean
+    };
+
+    let rows = active_obs();
+    if d_val == 0 || k == 0 || k > p || p > rows.len() {
+        return Err("invalid fitted dimensions".into());
+    }
+    let n_obs = rows.len();
+    let nx = p - usize::from(has_cons);
+    let cluster_cols = usize::from(cluster);
+    let expected_vars = d_val
+        .checked_add(1)
+        .and_then(|v| v.checked_add(cluster_cols))
+        .and_then(|v| v.checked_add(nx))
+        .and_then(|v| v.checked_add(excluded))
+        .ok_or_else(|| "fitted input variable count overflow".to_string())?;
+    if plugin_var_count() != expected_vars {
+        return Err("fitted input variables and regression columns disagree".into());
+    }
+    let coords = read_var_matrix(&rows, 1, d_val, "spatial coordinates")?;
+    let residuals = read_var_matrix(&rows, d_val + 1, 1, "fitted residuals")?;
+    let (n_sites, membership, coords) = if cluster {
+        let ids = read_var_matrix(&rows, d_val + 2, 1, "spatial cluster index")?;
+        let coords = if geographic {
+            canonical_coordinates(&coords, n_obs, d_val, metric).map_err(format_core_error)?
+        } else {
+            coords
+        };
+        let (n, ids, coords) = cluster_coordinates(&ids, &coords, d_val)?;
+        (n, Some(ids), coords)
+    } else {
+        (n_obs, None, coords)
+    };
+    let x = read_var_matrix(&rows, d_val + 2 + cluster_cols, nx, "structural regressors")?;
+    let z_excl = read_var_matrix(
+        &rows,
+        d_val + 2 + cluster_cols + nx,
+        excluded,
+        "excluded instruments",
+    )?;
+    let design = StataDesign::from_columns(n_obs, p, has_cons, endog, excluded, &x, &z_excl)?;
+    let reg = regression_scores_with_directions(
+        &design.x,
+        &residuals,
+        p,
+        design.z.as_deref().map(|z| (z, design.z_cols)),
+    )
+    .map_err(format_core_error)?;
+    let scores = reg.scores;
+    let bread = reg.bread;
+    let direction_sq_sums = reg.direction_sq_sums;
+    let estimates = read_matrix_row(estimates_name, p)?;
+    verify_normal_equations(
+        &scores,
+        &residuals,
+        &design.x,
+        &estimates,
+        endog > 0,
+        y_scale_hint,
+    )?;
+
+    Ok((
+        LoadedRegression {
+            n_obs,
+            n_sites,
+            k,
+            p,
+            metric,
+            coords,
+            membership,
+            design,
+            scores,
+            bread,
+            direction_sq_sums,
+            estimates,
+        },
+        d_val,
+        endog,
+    ))
+}
+
+pub(crate) fn site_scores_subset(loaded: &LoadedRegression) -> Result<Vec<f64>, String> {
+    let k = loaded.k;
+    let p = loaded.p;
+    let total = loaded
+        .n_sites
+        .checked_mul(k)
+        .ok_or_else(|| "site score size overflow".to_string())?;
+    let mut out = vec![0.0_f64; total];
+    if let Some(ids) = &loaded.membership {
+        for (row, &g) in loaded.scores.chunks_exact(p).zip(ids) {
+            let dst = &mut out[g * k..(g + 1) * k];
+            for (d, &s) in dst.iter_mut().zip(&row[..k]) {
+                *d += s;
+            }
+        }
+    } else {
+        for (dst, row) in out.chunks_exact_mut(k).zip(loaded.scores.chunks_exact(p)) {
+            dst.copy_from_slice(&row[..k]);
+        }
+    }
+    Ok(out)
+}
+
+pub fn run_scpc(args: &[&str]) -> Result<(), String> {
+    let [d, regressors, report, has_cons, endog, excluded, cluster, geographic, avc, uncond, cvs, nthreads, method, seed, landmarks, samples, tolerance, estimates, table, cutoffs, effective, meta, weights_file, y_scale_hint] =
+        *args
+    else {
+        return Err("invalid fitted SCPC plugin argument count".into());
+    };
     let avc = avc.parse().map_err(|_| "invalid avc")?;
     let uncond = parse_bool_flag(uncond, "unconditional")?;
     let cvs = parse_bool_flag(cvs, "cvs")?;
@@ -48,96 +187,48 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let cv_tolerance = tolerance
         .parse()
         .map_err(|_| "invalid critical-value tolerance")?;
-    let y_scale_hint: f64 = y_scale_hint.parse().map_err(|_| "invalid outcome scale")?;
-    if !y_scale_hint.is_finite() || y_scale_hint < 0.0 {
-        return Err("invalid outcome scale".into());
-    }
+    let (loaded, d_val, endog_count) = load_fitted_regression(
+        d,
+        regressors,
+        report,
+        has_cons,
+        endog,
+        excluded,
+        cluster,
+        geographic,
+        estimates,
+        y_scale_hint,
+    )?;
     let inference = if uncond {
         ScpcInference::Unconditional
-    } else if endog > 0 {
+    } else if endog_count > 0 {
         ScpcInference::ConditionalTwoStageLeastSquares
     } else {
         ScpcInference::ConditionalOls
     };
-    let metric = if geographic {
-        Metric::GreatCircleLatLon
-    } else {
-        Metric::Euclidean
-    };
-
-    let rows = active_obs();
-    if d == 0 || k == 0 || k > p || p > rows.len() {
-        return Err("invalid fitted dimensions".into());
-    }
-    let n_obs = rows.len();
-    let nx = p - usize::from(has_cons);
-    let cluster_cols = usize::from(cluster);
-    let expected_vars = d
-        .checked_add(1)
-        .and_then(|v| v.checked_add(cluster_cols))
-        .and_then(|v| v.checked_add(nx))
-        .and_then(|v| v.checked_add(excluded))
-        .ok_or_else(|| "fitted input variable count overflow".to_string())?;
-    if plugin_var_count() != expected_vars {
-        return Err("fitted input variables and regression columns disagree".into());
-    }
-    let coords = read_var_matrix(&rows, 1, d, "spatial coordinates")?;
-    let residuals = read_var_matrix(&rows, d + 1, 1, "fitted residuals")?;
-    let (n_sites, membership, coords) = if cluster {
-        let ids = read_var_matrix(&rows, d + 2, 1, "spatial cluster index")?;
-        let coords = if geographic {
-            canonical_coordinates(&coords, n_obs, d, metric).map_err(format_core_error)?
-        } else {
-            coords
-        };
-        let (n, ids, coords) = cluster_coordinates(&ids, &coords, d)?;
-        (n, Some(ids), coords)
-    } else {
-        (n_obs, None, coords)
-    };
-    let x = read_var_matrix(&rows, d + 2 + cluster_cols, nx, "structural regressors")?;
-    let z_excl = read_var_matrix(
-        &rows,
-        d + 2 + cluster_cols + nx,
-        excluded,
-        "excluded instruments",
-    )?;
-    let design = StataDesign::from_columns(n_obs, p, has_cons, endog, excluded, &x, &z_excl)?;
-    let (scores, bread) = regression_scores(
-        &design.x,
-        &residuals,
-        p,
-        design.z.as_deref().map(|z| (z, design.z_cols)),
-    )
-    .map_err(format_core_error)?;
-    let estimates = read_matrix_row(estimates, p)?;
-    verify_normal_equations(
-        &scores,
-        &residuals,
-        &design.x,
-        &estimates,
-        endog > 0,
-        y_scale_hint,
-    )?;
+    let k = loaded.k;
+    let p = loaded.p;
+    let n_obs = loaded.n_obs;
+    let n_sites = loaded.n_sites;
     let output = run_fitted_scpc(
         ScpcPreparation {
             n_sites,
             n_obs,
             n_scores: p,
-            coefficients: &estimates[..k],
-            bread: &bread[..k * p],
-            scores: &scores,
-            design: Some(&design.x),
+            coefficients: &loaded.estimates[..k],
+            bread: &loaded.bread[..k * p],
+            scores: &loaded.scores,
+            design: Some(&loaded.design.x),
             design_cols: p,
-            instruments: design.z.as_deref(),
-            instrument_cols: design.z_cols,
+            instruments: loaded.design.z.as_deref(),
+            instrument_cols: loaded.design.z_cols,
             direction_design: None,
-            cluster_ids: membership.as_deref(),
+            cluster_ids: loaded.membership.as_deref(),
             fixed_effects: None,
         },
-        &coords,
-        d,
-        metric,
+        &loaded.coords,
+        d_val,
+        loaded.metric,
         ScpcOptions {
             inference,
             geometry,

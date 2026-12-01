@@ -3,6 +3,7 @@
 mod fitted;
 mod spur_stata;
 mod stata_spi;
+mod svp_stata;
 
 use spatial_core::CoreError;
 #[cfg(test)]
@@ -209,6 +210,8 @@ fn dispatch(args: &[&str]) -> Result<(), String> {
         .ok_or_else(|| "missing plugin subcommand".to_string())?;
     match subcmd {
         "fitted_scpc" => fitted::run_scpc(&args[1..]),
+        "svp_test" => svp_stata::run_svp_test_cmd(&args[1..]),
+        "svp_scale" => svp_stata::run_svp_scale_cmd(&args[1..]),
         "ping_unified_v1" => Ok(()),
         "require_spec" => {
             let [expected] = args[1..] else {
@@ -227,7 +230,11 @@ fn dispatch(args: &[&str]) -> Result<(), String> {
             stata_spi::save_macro("_native_provider", spatial_core::linalg_provider())?;
             stata_spi::save_macro("_native_methods", spatial_core::SPEC_VERSION)?;
             stata_spi::save_macro("_native_profile", spatial_core::PROFILE_ID)?;
-            stata_spi::save_macro("_native_rng", spatial_core::RNG_ID)
+            stata_spi::save_macro("_native_rng", spatial_core::RNG_ID)?;
+            stata_spi::save_macro(
+                "_native_svp_api",
+                &spatial_core::SVP_API_VERSION.to_string(),
+            )
         }
         "spur_i0" | "spur_i1" | "spur_i0_resid" | "spur_i1_resid" | "spur_pipeline" => {
             spur_stata::handle_spur_simulation(&args[1..], subcmd)

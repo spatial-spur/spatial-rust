@@ -163,6 +163,7 @@ impl AdvisoryFlags {
         EXACT_LIMIT_ONLY = 8 => "exact_limit_only",
         NYSTROM_APPROXIMATION = 9 => "nystrom_approximation",
         NEAR_FITTED_RANK_CUTOFF = 10 => "near_fitted_rank_cutoff",
+        SVP_MULTIPLIERS_UNCONVERGED = 11 => "svp_multipliers_unconverged",
     }
 
     pub(crate) fn for_basis(meta: &BasisMetadata) -> Self {

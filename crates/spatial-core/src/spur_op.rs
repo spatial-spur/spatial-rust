@@ -279,7 +279,7 @@ pub struct SpurPipelineOutput {
     pub whitening_rank: usize,
 }
 
-fn double_demean(mat: &mut [f64], n: usize) {
+pub(crate) fn double_demean(mat: &mut [f64], n: usize) {
     let col_means = column_means(mat, n, n);
     for row in mat.chunks_exact_mut(n) {
         let mut row_sum = 0.0_f64;

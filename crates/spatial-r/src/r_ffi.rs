@@ -203,6 +203,12 @@ pub unsafe fn as_f64_slice<'a>(sexp: SEXP, name: &str) -> Result<&'a [f64], Stri
     )
 }
 
+pub unsafe fn as_opt_f64_slice<'a>(sexp: SEXP, name: &str) -> Result<Option<&'a [f64]>, String> {
+    (!is_null(sexp))
+        .then(|| as_f64_slice(sexp, name))
+        .transpose()
+}
+
 pub unsafe fn as_opt_i32_slice<'a>(sexp: SEXP, name: &str) -> Result<Option<&'a [i32]>, String> {
     (!is_null(sexp))
         .then(|| numeric_slice(sexp, name, INTSXP, "an integer vector", sp_r_integer_ro))

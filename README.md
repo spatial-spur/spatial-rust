@@ -1,8 +1,10 @@
 # Spatial SPUR
 
 Spatial SPUR provides spatial correlation-robust inference (SCPC), spatial unit root
-diagnostics, half-life confidence sets, and spatial transformations. One Rust engine
-implements methods version 0.6.0. Python, R, and Stata fit models in their own runtimes.
+diagnostics, half-life confidence sets, spatial coefficient variability testing and
+scale estimation (`svptest` / `svpscale`), and spatial transformations. One Rust
+engine implements methods version 0.7.0. Python, R, and Stata fit models in their
+own runtimes.
 
 ## Installation
 
@@ -74,12 +76,14 @@ Stata stores these diagnostics in `e(calibration_achieved_avc)`,
 
 ```python
 import statsmodels.formula.api as smf
-from spatial_spur import load_chetty_data, scpc, spur
+from spatial_spur import load_chetty_data, scpc, spur, svpscale, svptest
 
 data = load_chetty_data().query("state not in ['AK', 'HI']")
 data = data.dropna(subset=["am", "fracblack", "lat", "lon"])
 fit = smf.ols("am ~ fracblack", data).fit()
 print(scpc(fit, data, lon="lon", lat="lat", backend="rust"))
+print(svptest(fit, data, lon="lon", lat="lat"))
+print(svpscale(fit, data, lon="lon", lat="lat", nrep=5000))
 result = spur("am ~ fracblack", data, lon="lon", lat="lat", q=6, nrep=400)
 print(result.summary())
 ```
@@ -92,6 +96,8 @@ d <- subset(load_chetty_data(), !(state %in% c("AK", "HI")))
 d <- d[complete.cases(d[c("am", "fracblack", "lat", "lon")]), ]
 fit <- lm(am ~ fracblack, d)
 scpc(fit, d, lon = "lon", lat = "lat", backend = "rust")
+svptest(fit, d, lon = "lon", lat = "lat")
+svpscale(fit, d, lon = "lon", lat = "lat", nrep = 5000L)
 p <- spur(am ~ fracblack, d, lon = "lon", lat = "lat", q = 6, nrep = 400)
 p$transformed
 ```
@@ -106,6 +112,8 @@ generate double s_1 = lat
 generate double s_2 = lon
 regress am fracblack
 scpc, latlong backend(rust) weights
+svptest, latlong
+svpscale, latlong nrep(5000)
 spur am fracblack, latlong q(6) nrep(400)
 ```
 
@@ -174,12 +182,15 @@ on the same machine after warmup. [Rcpp fork revision][issue-fork]
 
 If you use Spatial SPUR, cite Becker, Boll and Voth (2026). For SCPC, also cite
 Müller and Watson (2022, 2023). For SPUR diagnostics, transformations or
-half-life confidence sets, also cite Müller and Watson (2024).
+half-life confidence sets, also cite Müller and Watson (2024). For `svptest` or
+`svpscale`, also cite Müller and Watson (2025) and (for `svpscale`) Müller and Wang (2019).
 
 - Becker, Sascha O., P. David Boll, and Hans-Joachim Voth (2026). “Testing and correcting for spatial unit roots in regression analysis.” *The Stata Journal* 26(2), 177–202. [DOI](https://doi.org/10.1177/1536867X261449932)
+- Müller, Ulrich K., and Yulong Wang (2019). “A Framework for Nearly Median-Unbiased Estimation.” Working Paper.
 - Müller, Ulrich K., and Mark W. Watson (2022). “Spatial Correlation Robust Inference.” *Econometrica* 90(6), 2901–2935. [DOI](https://doi.org/10.3982/ECTA19465)
 - Müller, Ulrich K., and Mark W. Watson (2023). “Spatial Correlation Robust Inference in Linear Regression and Panel Models.” *Journal of Business & Economic Statistics* 41(4), 1050–1064. [DOI](https://doi.org/10.1080/07350015.2022.2127737)
 - Müller, Ulrich K., and Mark W. Watson (2024). “Spatial Unit Roots and Spurious Regression.” *Econometrica* 92(5), 1661–1695. [DOI](https://doi.org/10.3982/ECTA21654)
+- Müller, Ulrich K., and Mark W. Watson (2025). “Testing Coefficient Variability in Spatial Regression.” Working Paper, Princeton University.
 
 The original packages provide BibTeX entries. [SCPC BibTeX][scpc-bib] ·
 [SPUR BibTeX][spur-bib]

@@ -83,6 +83,7 @@ pub enum RngStream {
     SpurTuning = 2,
     SpurHalfLife = 3,
     NystromSubsets = 4,
+    SvpScale = 5,
 }
 
 /// Construct a deterministic `ChaCha20Rng` for `(seed, stream)`.

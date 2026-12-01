@@ -17,6 +17,8 @@ from spatial_spur import (
     spurhalflife_point,
     spurtransform,
     standardize,
+    svpscale,
+    svptest,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -82,6 +84,41 @@ def common_inputs(directory, full_chetty):
         cvs=True,
         **GEO,
     )
+    common_ols = sm.OLS.from_formula("y ~ x + x2", common).fit()
+    svp_auto = svptest(common_ols, common, **GEO)
+    svp_q6 = svptest(common_ols, common, q=6, **GEO)
+    scale_q6 = svpscale(
+        common_ols,
+        common,
+        q=6,
+        seed=42,
+        nrep=5000,
+        reference_distance=1_000_000.0,
+        **GEO,
+    )
+    svp_test_df = pd.concat(
+        [
+            res.stats[["statistic", "pvalue", "cv_10", "cv_05", "cv_01"]]
+            .assign(
+                case=case,
+                term=[("_cons" if n == "Intercept" else n) for n in res.coef_names],
+                q=res.q,
+            )
+            .reset_index(drop=True)
+            for case, res in (("common_auto", svp_auto), ("common_q6", svp_q6))
+        ],
+        ignore_index=True,
+    )
+    svp_scale_df = (
+        scale_q6.stats[["kappa_unit", "kappa_phys", "sigma_delta_beta", "psi_hat"]]
+        .assign(
+            case="common_q6",
+            term=[("_cons" if n == "Intercept" else n) for n in scale_q6.coef_names],
+            q=scale_q6.q,
+        )
+        .reset_index(drop=True)
+    )
+    svp_mult = scale_q6.multipliers
     half = spurhalflife("y", common, q=6, draws=half_normals, normdist=True, **GEO)
     half_raw = spurhalflife("y", common, q=6, draws=half_normals, normdist=False, **GEO)
     p_seeded = spur("y ~ x + x2", common, q=6, nrep=400, nrep_tune=250, seed=42, cvs=True, **GEO)
@@ -181,6 +218,7 @@ def common_inputs(directory, full_chetty):
         (half.components, half_raw.components, half_seeded.components, half_pt_seeded.pvalue),
         cvs_df,
         transforms,
+        (svp_test_df, svp_scale_df, svp_mult),
     )
 
 
@@ -246,8 +284,11 @@ def main():
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     (work / "plus").mkdir()
-    fits, diagnostic, half_bundle, cvs_df, transforms = common_inputs(work, args.chetty)
+    fits, diagnostic, half_bundle, cvs_df, transforms, svp_bundle = common_inputs(
+        work, args.chetty
+    )
     half, half_raw, half_seeded, half_pt_p = half_bundle
+    svp_test_df, svp_scale_df, svp_mult = svp_bundle
     fits.to_csv(work / "scpc-python.csv", index=False)
 
     env = os.environ.copy()
@@ -317,6 +358,19 @@ def main():
         np.testing.assert_allclose(nn_py, nn_other, rtol=1e-11, atol=1e-12, err_msg=f"{lang}-nn")
         np.testing.assert_allclose(iso_py, iso_other, rtol=1e-11, atol=1e-12, err_msg=f"{lang}-iso")
         np.testing.assert_allclose(cl_py, cl_other, rtol=1e-11, atol=1e-12, err_msg=f"{lang}-cl")
+        result[lang]["svptest_max_abs_difference"] = compare(
+            svp_test_df, read(work / f"svptest-{lang}.{extension}"), ["case", "term"], f"{lang}-svp"
+        )
+        result[lang]["svpscale_max_abs_difference"] = compare(
+            svp_scale_df,
+            read(work / f"svpscale-{lang}.{extension}"),
+            ["case", "term"],
+            f"{lang}-svpscale",
+        )
+        mult_other = read(work / f"svpscale_mult-{lang}.{extension}").to_numpy().ravel()
+        np.testing.assert_allclose(
+            svp_mult, mult_other, rtol=1e-11, atol=1e-12, err_msg=f"{lang}-svpmult"
+        )
     if args.historical_reference and args.chetty:
         result["historical_matlab"] = historical(fits, args.historical_reference)
     (work / "summary.json").write_text(json.dumps(result, indent=2) + "\n")

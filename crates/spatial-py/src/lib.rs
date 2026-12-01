@@ -17,7 +17,7 @@ use spatial_core::{
     BasisMetadata, CoreError, DecayMeshSummary, DistanceUnits, DrawProvenance, ErrorKind,
     HalfLifeEndpointState, Metric, ScpcOutput, SpurHalfLifeOutput, SpurHalfLifePointOutput,
     SpurI0Output, SpurI1Output, SpurPipelineRequest, SpurRequest, SpurTransformKind,
-    SpurTransformRequest,
+    SpurTransformRequest, SvpGeometry, SvpScaleRequest, SvpTestRequest,
 };
 
 // PyO3 0.22's exception macro checks its own `gil-refs` feature in the caller.
@@ -1264,6 +1264,205 @@ fn run_spur_pipeline<'py>(
     )
 }
 
+fn parse_svp_geometry(
+    method: &str,
+    seed: Option<u32>,
+    landmarks: usize,
+    samples: usize,
+) -> PyResult<SvpGeometry> {
+    match (method, seed) {
+        ("exact", None) => Ok(SvpGeometry::Exact),
+        ("nystrom", Some(seed)) => Ok(SvpGeometry::Nystrom {
+            seed,
+            landmarks,
+            samples,
+        }),
+        _ => Err(PyValueError::new_err(
+            "exact SVP takes no seed; Nyström SVP requires a seed",
+        )),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    coords,
+    site_scores,
+    avc = 0.01,
+    q = None,
+    alpha = 0.05,
+    cv_tolerance = 1e-5,
+    method = "exact",
+    seed = None,
+    landmarks = 1000,
+    samples = 20,
+    latlong = false,
+    nthreads = None
+))]
+#[allow(clippy::too_many_arguments)]
+fn run_svp_test<'py>(
+    py: Python<'py>,
+    coords: &Bound<'py, PyAny>,
+    site_scores: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = "extract_f64")] avc: f64,
+    #[pyo3(from_py_with = "extract_integer")] q: Option<usize>,
+    #[pyo3(from_py_with = "extract_f64")] alpha: f64,
+    #[pyo3(from_py_with = "extract_f64")] cv_tolerance: f64,
+    method: &str,
+    #[pyo3(from_py_with = "extract_integer")] seed: Option<u32>,
+    #[pyo3(from_py_with = "extract_integer")] landmarks: usize,
+    #[pyo3(from_py_with = "extract_integer")] samples: usize,
+    latlong: bool,
+    nthreads: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let geometry = parse_svp_geometry(method, seed, landmarks, samples)?;
+    let nthreads_usize = parse_nthreads(nthreads)?;
+    let input = NumpyInput::new(py)?;
+    let (coords_vec, n_sites, d, metric) = input.coords(coords, latlong)?;
+    let (scores_vec, k_coef, _) = input.responses(site_scores, n_sites, "site_scores")?;
+
+    let output = allow_threads_checked(py, || {
+        spatial_core::run_svp_test(&SvpTestRequest {
+            coords: &coords_vec,
+            n_sites,
+            d,
+            metric,
+            site_scores: &scores_vec,
+            k_coef,
+            avc,
+            q,
+            alpha,
+            cv_tolerance,
+            geometry,
+            nthreads: nthreads_usize,
+        })
+    })?
+    .map_err(map_core_err)?;
+
+    py_dict!(py;
+        "statistic" => vec_to_pyarray1(py, output.statistic),
+        "pvalue" => vec_to_pyarray1(py, output.pvalue),
+        "reject_10" => output.reject_10,
+        "reject_05" => output.reject_05,
+        "reject_01" => output.reject_01,
+        "reject_alpha" => output.reject_alpha,
+        "worst_mesh_index" => output.worst_mesh_index,
+        "q" => output.q,
+        "q_auto" => output.q_auto,
+        "alpha" => output.alpha,
+        "cv_10" => output.cv_10,
+        "cv_05" => output.cv_05,
+        "cv_01" => output.cv_01,
+        "cv_alpha" => output.cv_alpha,
+        "cv_alpha_bracket" => output.cv_alpha_bracket.to_vec(),
+        "eigenvalues" => vec_to_pyarray1(py, output.eigenvalues),
+        "q_candidates" => output.q_candidates,
+        "q_kappa_50" => vec_to_pyarray1(py, output.q_kappa_50),
+        "basis_metadata" => basis_metadata_dict(py, &output.basis_metadata)?,
+        "mesh_summary" => mesh_summary_dict(py, &output.mesh_summary)?,
+        "advisory_flags" => output.advisory_flags.0,
+        "advisories" => output.advisory_flags.labels(),
+        "diameter" => output.diameter,
+        "distance_units" => output.distance_units.as_str(),
+        "rate_units" => output.rate_units.as_str(),
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    coords,
+    site_scores,
+    direction_sq_sums,
+    avc = 0.01,
+    q = None,
+    reference_distance = None,
+    seed = 42,
+    nrep = 100_000,
+    max_iter = 200,
+    multipliers = None,
+    method = "exact",
+    large_n_seed = None,
+    landmarks = 1000,
+    samples = 20,
+    latlong = false,
+    nthreads = None
+))]
+#[allow(clippy::too_many_arguments)]
+fn run_svp_scale<'py>(
+    py: Python<'py>,
+    coords: &Bound<'py, PyAny>,
+    site_scores: &Bound<'py, PyAny>,
+    direction_sq_sums: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = "extract_f64")] avc: f64,
+    #[pyo3(from_py_with = "extract_integer")] q: Option<usize>,
+    reference_distance: Option<Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = "extract_integer")] seed: u32,
+    #[pyo3(from_py_with = "extract_integer")] nrep: usize,
+    #[pyo3(from_py_with = "extract_integer")] max_iter: usize,
+    multipliers: Option<Bound<'py, PyAny>>,
+    method: &str,
+    #[pyo3(from_py_with = "extract_integer")] large_n_seed: Option<u32>,
+    #[pyo3(from_py_with = "extract_integer")] landmarks: usize,
+    #[pyo3(from_py_with = "extract_integer")] samples: usize,
+    latlong: bool,
+    nthreads: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let geometry = parse_svp_geometry(method, large_n_seed, landmarks, samples)?;
+    let nthreads_usize = parse_nthreads(nthreads)?;
+    let ref_dist = reference_distance.as_ref().map(extract_f64).transpose()?;
+    let input = NumpyInput::new(py)?;
+    let (coords_vec, n_sites, d, metric) = input.coords(coords, latlong)?;
+    let (scores_vec, k_coef, _) = input.responses(site_scores, n_sites, "site_scores")?;
+    let dir_sq = input.vector(direction_sq_sums, "direction_sq_sums")?;
+    let mult_opt = multipliers
+        .as_ref()
+        .map(|m| input.vector(m, "multipliers"))
+        .transpose()?;
+
+    let output = allow_threads_checked(py, || {
+        spatial_core::run_svp_scale(&SvpScaleRequest {
+            coords: &coords_vec,
+            n_sites,
+            d,
+            metric,
+            site_scores: &scores_vec,
+            direction_sq_sums: &dir_sq,
+            k_coef,
+            avc,
+            q,
+            reference_distance: ref_dist,
+            seed,
+            nrep,
+            max_iter,
+            multipliers: mult_opt.as_deref(),
+            geometry,
+            nthreads: nthreads_usize,
+        })
+    })?
+    .map_err(map_core_err)?;
+
+    py_dict!(py;
+        "kappa_unit" => vec_to_pyarray1(py, output.kappa_unit),
+        "kappa_phys" => vec_to_pyarray1(py, output.kappa_phys),
+        "sigma_delta_beta" => vec_to_pyarray1(py, output.sigma_delta_beta),
+        "psi_hat" => vec_to_pyarray1(py, output.psi_hat),
+        "reference_distance" => output.reference_distance,
+        "q" => output.q,
+        "q_auto" => output.q_auto,
+        "diameter" => output.diameter,
+        "distance_units" => output.distance_units.as_str(),
+        "c_grid" => vec_to_pyarray1(py, output.c_grid),
+        "psi_grid" => vec_to_pyarray1(py, output.psi_grid),
+        "multipliers" => vec_to_pyarray1(py, output.multipliers),
+        "max_constraint_violation" => output.max_constraint_violation,
+        "iterations" => output.iterations,
+        "converged" => output.converged,
+        "basis_metadata" => basis_metadata_dict(py, &output.basis_metadata)?,
+        "draw_provenance" => draw_provenance_dict(py, &output.draw_provenance)?,
+        "advisory_flags" => output.advisory_flags.0,
+        "advisories" => output.advisory_flags.labels(),
+    )
+}
+
 #[pyfunction]
 fn build_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     py_dict!(py;
@@ -1279,6 +1478,7 @@ fn build_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         "linalg_provider" => spatial_core::linalg_provider(),
         "api_version" => spatial_core::SCPC_API_VERSION,
         "spur_api_version" => spatial_core::SPUR_API_VERSION,
+        "svp_api_version" => spatial_core::SVP_API_VERSION,
     )
 }
 
@@ -1298,5 +1498,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_spur_halflife_point, m)?)?;
     m.add_function(wrap_pyfunction!(run_spur_transform, m)?)?;
     m.add_function(wrap_pyfunction!(run_spur_pipeline, m)?)?;
+    m.add_function(wrap_pyfunction!(run_svp_test, m)?)?;
+    m.add_function(wrap_pyfunction!(run_svp_scale, m)?)?;
     Ok(())
 }

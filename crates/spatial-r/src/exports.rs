@@ -4,20 +4,22 @@ use spatial_core::rng::{OwnedHalfLifeDraws, OwnedSpurDraws};
 use spatial_core::spur_op::halflife::OwnedSpurHalfLifeRequest;
 use spatial_core::{
     run_fitted_scpc, run_spur_i0, run_spur_i0_resid, run_spur_i1, run_spur_i1_resid,
-    run_spur_pipeline, run_spur_transform_detailed, BasisMetadata, DecayMeshSummary,
-    DrawProvenance, HalfLifeBracket, HalfLifeComponent, HalfLifeEndpointState, Metric,
-    ScpcGeometry, ScpcInference, ScpcOptions, ScpcOutput, ScpcPreparation, SpurHalfLifeOutput,
-    SpurHalfLifePointOutput, SpurI0Output, SpurI1Output, SpurPipelineRequest, SpurRequest,
-    SpurTransformKind, SpurTransformRequest,
+    run_spur_pipeline, run_spur_transform_detailed, run_svp_scale, run_svp_test, BasisMetadata,
+    DecayMeshSummary, DrawProvenance, HalfLifeBracket, HalfLifeComponent, HalfLifeEndpointState,
+    Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcOutput, ScpcPreparation,
+    SpurHalfLifeOutput, SpurHalfLifePointOutput, SpurI0Output, SpurI1Output, SpurPipelineRequest,
+    SpurRequest, SpurTransformKind, SpurTransformRequest, SvpGeometry, SvpScaleRequest,
+    SvpTestRequest,
 };
 
 use crate::r_ffi::{
     as_bool, as_f64, as_f64_matrix, as_f64_slice, as_i32, as_opt_f64, as_opt_f64_matrix,
-    as_opt_function, as_opt_i32, as_opt_i32_slice, as_opt_uint32, as_str, call_residualizer,
-    has_unwound, make_bool_vec, make_error_obj, make_int_matrix_col_major_from_row_major,
-    make_int_vec, make_named_list, make_real_matrix_col_major_from_row_major, make_real_vec,
-    make_scalar_bool, make_scalar_int, make_scalar_real, make_scalar_str, make_str_vec,
-    make_unnamed_list, r_nil, ProtectGuard, RealMatrixView, SEXP,
+    as_opt_f64_slice, as_opt_function, as_opt_i32, as_opt_i32_slice, as_opt_uint32, as_str,
+    call_residualizer, has_unwound, make_bool_vec, make_error_obj,
+    make_int_matrix_col_major_from_row_major, make_int_vec, make_named_list,
+    make_real_matrix_col_major_from_row_major, make_real_vec, make_scalar_bool, make_scalar_int,
+    make_scalar_real, make_scalar_str, make_str_vec, make_unnamed_list, r_nil, ProtectGuard,
+    RealMatrixView, SEXP,
 };
 use crate::{parse_r_index_slice, parse_r_nthreads, ScpcError};
 
@@ -748,6 +750,7 @@ pub unsafe extern "C" fn wrap__rust_build_info() -> SEXP {
         )?;
         b.int("scpc_api_version", spatial_core::SCPC_API_VERSION as i32)?;
         b.int("spur_api_version", spatial_core::SPUR_API_VERSION as i32)?;
+        b.int("svp_api_version", spatial_core::SVP_API_VERSION as i32)?;
         Ok(b.finish()?)
     })
 }
@@ -1175,5 +1178,228 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             residualizer_fn.map(|_| &project as &spatial_core::Residualize<'_>),
         )?;
         Ok(build_r_scpc_list(out, n, k)?)
+    })
+}
+
+fn parse_r_svp_geometry(
+    method: &str,
+    seed: Option<u32>,
+    landmarks: i32,
+    samples: i32,
+) -> Result<SvpGeometry, String> {
+    match (method, seed) {
+        ("exact", None) => Ok(SvpGeometry::Exact),
+        ("nystrom", Some(seed)) if landmarks >= 3 && samples >= 1 => Ok(SvpGeometry::Nystrom {
+            seed,
+            landmarks: landmarks as usize,
+            samples: samples as usize,
+        }),
+        _ => Err("invalid SVP method or Nystrom settings".into()),
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn wrap__rust_run_svp_test(
+    coords: SEXP,
+    latlong: SEXP,
+    site_scores: SEXP,
+    avc: SEXP,
+    q: SEXP,
+    alpha: SEXP,
+    cv_tolerance: SEXP,
+    method: SEXP,
+    seed: SEXP,
+    landmarks: SEXP,
+    samples: SEXP,
+    nthreads: SEXP,
+) -> SEXP {
+    wrap_call(|| {
+        let coords = as_f64_matrix(coords, "coords")?;
+        let latlong = as_bool(latlong, "latlong")?;
+        let scores = as_f64_matrix(site_scores, "site_scores")?;
+        let avc = as_f64(avc, "avc")?;
+        let q = as_opt_i32(q, "q")?;
+        let alpha = as_f64(alpha, "alpha")?;
+        let cv_tolerance = as_f64(cv_tolerance, "cv_tolerance")?;
+        let method = as_str(method, "method")?;
+        let seed = as_opt_uint32(seed, "seed")?;
+        let landmarks = as_i32(landmarks, "landmarks")?;
+        let samples = as_i32(samples, "samples")?;
+        let nthreads = parse_r_nthreads(as_opt_i32(nthreads, "nthreads")?)?;
+        let geometry = parse_r_svp_geometry(method, seed, landmarks, samples)?;
+
+        let n_sites = coords.nrows;
+        let d = coords.ncols;
+        if scores.nrows != n_sites || scores.ncols == 0 {
+            return Err("site_scores dimensions do not match coordinates".into());
+        }
+        let q_opt = match q {
+            None => None,
+            Some(qv) if qv >= 2 => Some(qv as usize),
+            Some(_) => return Err("q must be an integer >= 2".into()),
+        };
+
+        let coord_rm = coords.row_major()?;
+        let scores_rm = scores.row_major()?;
+        let out = run_svp_test(&SvpTestRequest {
+            coords: &coord_rm,
+            n_sites,
+            d,
+            metric: metric_from_latlong(latlong),
+            site_scores: &scores_rm,
+            k_coef: scores.ncols,
+            avc,
+            q: q_opt,
+            alpha,
+            cv_tolerance,
+            geometry,
+            nthreads,
+        })?;
+
+        let mut b = RListBuilder::new();
+        b.real_vec("statistic", &out.statistic)?;
+        b.real_vec("pvalue", &out.pvalue)?;
+        b.bool_vec("reject_10", &out.reject_10)?;
+        b.bool_vec("reject_05", &out.reject_05)?;
+        b.bool_vec("reject_01", &out.reject_01)?;
+        b.bool_vec("reject_alpha", &out.reject_alpha)?;
+        b.int_vec(
+            "worst_mesh_index",
+            &usize_slice_to_i32(&out.worst_mesh_index, "worst_mesh_index", true)?,
+        )?;
+        b.usize("q", out.q)?;
+        b.bool("q_auto", out.q_auto)?;
+        b.real("alpha", out.alpha)?;
+        b.real("cv_10", out.cv_10)?;
+        b.real("cv_05", out.cv_05)?;
+        b.real("cv_01", out.cv_01)?;
+        b.real("cv_alpha", out.cv_alpha)?;
+        b.real_vec("cv_alpha_bracket", &out.cv_alpha_bracket)?;
+        b.real_vec("eigenvalues", &out.eigenvalues)?;
+        b.int_vec(
+            "q_candidates",
+            &usize_slice_to_i32(&out.q_candidates, "q_candidates", false)?,
+        )?;
+        b.real_vec("q_kappa_50", &out.q_kappa_50)?;
+        b.push(
+            "basis_metadata",
+            build_r_basis_metadata(&out.basis_metadata)?,
+        )?;
+        b.push("mesh_summary", build_r_mesh_summary(&out.mesh_summary)?)?;
+        b.real("advisory_flags", f64::from(out.advisory_flags.0))?;
+        b.str_vec("advisories", &out.advisory_flags.labels())?;
+        b.real("diameter", out.diameter)?;
+        b.str("distance_units", out.distance_units.as_str())?;
+        b.str("rate_units", out.rate_units.as_str())?;
+        Ok(b.finish()?)
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn wrap__rust_run_svp_scale(
+    coords: SEXP,
+    latlong: SEXP,
+    site_scores: SEXP,
+    direction_sq_sums: SEXP,
+    avc: SEXP,
+    q: SEXP,
+    reference_distance: SEXP,
+    seed: SEXP,
+    nrep: SEXP,
+    max_iter: SEXP,
+    multipliers: SEXP,
+    method: SEXP,
+    large_n_seed: SEXP,
+    landmarks: SEXP,
+    samples: SEXP,
+    nthreads: SEXP,
+) -> SEXP {
+    wrap_call(|| {
+        let coords = as_f64_matrix(coords, "coords")?;
+        let latlong = as_bool(latlong, "latlong")?;
+        let scores = as_f64_matrix(site_scores, "site_scores")?;
+        let dir_sq = as_f64_slice(direction_sq_sums, "direction_sq_sums")?;
+        let avc = as_f64(avc, "avc")?;
+        let q = as_opt_i32(q, "q")?;
+        let ref_dist = as_opt_f64(reference_distance, "reference_distance")?;
+        let seed = as_opt_uint32(seed, "seed")?
+            .ok_or_else(|| "seed must be an integer in [0, 2^32 - 1]".to_string())?;
+        let nrep = as_i32(nrep, "nrep")?;
+        if nrep < 1 {
+            return Err("nrep must be a positive integer".into());
+        }
+        let max_iter = as_i32(max_iter, "max_iter")?;
+        if max_iter < 1 {
+            return Err("max_iter must be a positive integer".into());
+        }
+        let multipliers = as_opt_f64_slice(multipliers, "multipliers")?;
+        let method = as_str(method, "method")?;
+        let large_n_seed = as_opt_uint32(large_n_seed, "large_n_seed")?;
+        let landmarks = as_i32(landmarks, "landmarks")?;
+        let samples = as_i32(samples, "samples")?;
+        let nthreads = parse_r_nthreads(as_opt_i32(nthreads, "nthreads")?)?;
+        let geometry = parse_r_svp_geometry(method, large_n_seed, landmarks, samples)?;
+
+        let n_sites = coords.nrows;
+        let d = coords.ncols;
+        if scores.nrows != n_sites || scores.ncols == 0 || dir_sq.len() != scores.ncols {
+            return Err("site_scores or direction_sq_sums dimensions mismatch".into());
+        }
+        let q_opt = match q {
+            None => None,
+            Some(qv) if qv >= 2 => Some(qv as usize),
+            Some(_) => return Err("q must be an integer >= 2".into()),
+        };
+
+        let coord_rm = coords.row_major()?;
+        let scores_rm = scores.row_major()?;
+        let out = run_svp_scale(&SvpScaleRequest {
+            coords: &coord_rm,
+            n_sites,
+            d,
+            metric: metric_from_latlong(latlong),
+            site_scores: &scores_rm,
+            direction_sq_sums: dir_sq,
+            k_coef: scores.ncols,
+            avc,
+            q: q_opt,
+            reference_distance: ref_dist,
+            seed,
+            nrep: nrep as usize,
+            max_iter: max_iter as usize,
+            multipliers,
+            geometry,
+            nthreads,
+        })?;
+
+        let mut b = RListBuilder::new();
+        b.real_vec("kappa_unit", &out.kappa_unit)?;
+        b.real_vec("kappa_phys", &out.kappa_phys)?;
+        b.real_vec("sigma_delta_beta", &out.sigma_delta_beta)?;
+        b.real_vec("psi_hat", &out.psi_hat)?;
+        b.real("reference_distance", out.reference_distance)?;
+        b.usize("q", out.q)?;
+        b.bool("q_auto", out.q_auto)?;
+        b.real("diameter", out.diameter)?;
+        b.str("distance_units", out.distance_units.as_str())?;
+        b.real_vec("c_grid", &out.c_grid)?;
+        b.real_vec("psi_grid", &out.psi_grid)?;
+        b.real_vec("multipliers", &out.multipliers)?;
+        b.real("max_constraint_violation", out.max_constraint_violation)?;
+        b.usize("iterations", out.iterations)?;
+        b.bool("converged", out.converged)?;
+        b.push(
+            "basis_metadata",
+            build_r_basis_metadata(&out.basis_metadata)?,
+        )?;
+        b.push(
+            "draw_provenance",
+            build_r_draw_provenance(&out.draw_provenance)?,
+        )?;
+        b.real("advisory_flags", f64::from(out.advisory_flags.0))?;
+        b.str_vec("advisories", &out.advisory_flags.labels())?;
+        Ok(b.finish()?)
     })
 }

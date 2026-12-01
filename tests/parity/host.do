@@ -157,6 +157,42 @@ import delimited using "common.csv", asdouble clear
 gen double s_1 = lat
 gen double s_2 = lon
 
+tempname svp_h svp_tbl
+quietly regress y x x2
+quietly svptest, latlong backend(rust) nthreads(1)
+matrix `svp_tbl' = r(stats)
+local q_auto_val = r(q)
+postfile `svp_h' str20 case str10 term int q double(statistic pvalue cv_10 cv_05 cv_01) using svptest-stata.dta
+forvalues j = 1/3 {
+    local term : word `j' of x x2 _cons
+    post `svp_h' ("common_auto") ("`term'") (`q_auto_val') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4]) (`svp_tbl'[`j',5])
+}
+quietly svptest, q(6) latlong backend(rust) nthreads(1)
+matrix `svp_tbl' = r(stats)
+local q_fix_val = r(q)
+forvalues j = 1/3 {
+    local term : word `j' of x x2 _cons
+    post `svp_h' ("common_q6") ("`term'") (`q_fix_val') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4]) (`svp_tbl'[`j',5])
+}
+postclose `svp_h'
+
+quietly svpscale, q(6) seed(42) nrep(5000) refdist(1000000) latlong backend(rust) nthreads(1)
+matrix `svp_tbl' = r(stats)
+local q_sc_val = r(q)
+tempname sc_h mult_m
+matrix `mult_m' = r(multipliers)
+postfile `sc_h' str20 case str10 term int q double(kappa_unit kappa_phys sigma_delta_beta psi_hat) using svpscale-stata.dta
+forvalues j = 1/3 {
+    local term : word `j' of x x2 _cons
+    post `sc_h' ("common_q6") ("`term'") (`q_sc_val') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4])
+}
+postclose `sc_h'
+postfile `sc_h' double(m) using svpscale_mult-stata.dta
+forvalues i = 1/100 {
+    post `sc_h' (`mult_m'[1, `i'])
+}
+postclose `sc_h'
+
 capture confirm file "chetty-cases.csv"
 if !_rc {
     import delimited using "chetty-cases.csv", asdouble clear

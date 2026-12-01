@@ -240,8 +240,8 @@ assert h_y == 0
 restore
 
 scpc, capabilities
-assert "`r(specification)'" == "0.6.0"
-assert "`r(profile)'" == "spatial-spur-finite-mesh-0.6.0"
+assert "`r(specification)'" == "0.7.0"
+assert "`r(profile)'" == "spatial-spur-finite-mesh-0.7.0"
 assert "`r(rng_id)'" != ""
 assert "`r(backend)'" == "rust"
 
@@ -369,5 +369,59 @@ restore
 
 capture quietly spur y x, q(4) nrep(200) replace method(bogus)
 assert _rc == 198
+
+// SVP stability test (svptest) and variation scale (svpscale)
+local rng_before "`c(rngstate)'"
+quietly regress y x z
+matrix orig_b = e(b)
+svptest, q(6) nthreads(1)
+assert "`e(cmd)'" == "regress"
+assert mreldif(e(b), orig_b) == 0
+assert r(q) == 6 & r(q_auto) == 0
+assert rowsof(r(stats)) == 3 & colsof(r(stats)) == 7
+assert rowsof(r(eigenvalues)) == 6 & colsof(r(eigenvalues)) == 1
+assert "`c(rngstate)'" == "`rng_before'"
+
+svptest, k(2) nthreads(1)
+assert r(q_auto) == 1 & inrange(r(q), 2, 50)
+assert rowsof(r(stats)) == 2
+assert rowsof(r(q_search)) >= 2 & colsof(r(q_search)) == 2
+
+svpscale, k(2) q(6) nrep(5000) seed(42) refdist(2) nthreads(1)
+assert "`e(cmd)'" == "regress"
+assert r(q) == 6 & r(converged) == 1
+assert "`c(rngstate)'" == "`rng_before'"
+matrix svp_stats1 = r(stats)
+matrix svp_mult = r(multipliers)
+assert rowsof(svp_mult) == 1 & colsof(svp_mult) == 100
+assert abs(svp_stats1[1, 3] - svp_stats1[1, 1] * sqrt(2 / r(diameter))) < 1e-12
+svpscale, k(2) q(6) multipliers(svp_mult) refdist(2) nthreads(1)
+assert mreldif(r(stats), svp_stats1) < 1e-12
+assert r(iterations) == 0 & missing(r(max_constraint_violation))
+
+// Clustered, Nystrom, areg, and 2SLS coverage for svptest / svpscale
+preserve
+replace s_1 = g / 8
+replace s_2 = g^2 / 64
+quietly regress y x
+quietly svptest, cluster(g) q(4) nthreads(1)
+assert r(n_sites) == 8 & r(q) == 4
+restore
+
+quietly regress y x
+quietly svptest, method(nystrom) landmarks(40) samples(4) seed(7) q(5) nthreads(1)
+assert "`r(method)'" == "nystrom" & r(landmarks) == 40
+
+quietly areg y x z, absorb(g)
+svptest, q(4) nthreads(1)
+assert rowsof(r(stats)) == 2 & "`r(estimator)'" == "ols"
+svpscale, q(4) nrep(1500) seed(7) nthreads(1)
+assert rowsof(r(stats)) == 2
+
+quietly ivregress 2sls y (x = z)
+svptest, q(4) nthreads(1)
+assert "`r(estimator)'" == "2sls" & rowsof(r(stats)) == 2
+svpscale, q(4) nrep(1500) seed(7) nthreads(1)
+assert "`r(estimator)'" == "2sls" & rowsof(r(stats)) == 2
 
 di "Stata installed integration checks passed"

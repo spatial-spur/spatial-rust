@@ -15,6 +15,7 @@ pub mod preparation;
 pub mod rng;
 mod scpc_op;
 pub mod spur_op;
+pub mod svp_op;
 pub mod threads;
 
 pub use contract::{
@@ -37,12 +38,17 @@ pub use spur_op::{
     run_spur_transform, SpurDraws, SpurI0Output, SpurI1Output, SpurPipelineOutput,
     SpurPipelineRequest, SpurRequest, SpurTransformKind, SpurTransformRequest,
 };
+pub use svp_op::{
+    run_svp_scale, run_svp_test, SvpGeometry, SvpScaleOutput, SvpScaleRequest, SvpTestOutput,
+    SvpTestRequest,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SPEC_VERSION: &str = "0.6.0";
-pub const PROFILE_ID: &str = "spatial-spur-finite-mesh-0.6.0";
+pub const SPEC_VERSION: &str = "0.7.0";
+pub const PROFILE_ID: &str = "spatial-spur-finite-mesh-0.7.0";
 pub const SCPC_API_VERSION: usize = 8;
 pub const SPUR_API_VERSION: usize = 6;
+pub const SVP_API_VERSION: usize = 1;
 pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
 pub const EARTH_CIRCUMFERENCE_M: f64 = 2.0 * std::f64::consts::PI * EARTH_RADIUS_M;
 

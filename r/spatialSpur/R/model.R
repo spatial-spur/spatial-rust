@@ -101,7 +101,7 @@
          paste(aliased, collapse = ", "), call. = FALSE)
   }
   # Use stored residuals. residuals() can reinstate omitted rows with na.exclude.
-  list(x = x, z = NULL, estimates = coefficients, scores = x * model$residuals,
+  list(x = x, z = NULL, direction = x, estimates = coefficients, scores = x * model$residuals,
        bread = bread, rows = rownames(x), source = model$model, host = "lm")
 }
 
@@ -185,7 +185,7 @@
   if (!is.null(source) && nrow(source) != nrow(x)) {
     stop("Stored fixest estimation rows do not match the fitted design", call. = FALSE)
   }
-  list(x = x, z = z, estimates = estimates, scores = direction * model$residuals,
+  list(x = x, z = z, direction = direction, estimates = estimates, scores = direction * model$residuals,
        bread = .coefficient_bread(direction, names(estimates)), source = source,
        rows = if (is.null(source)) seq_len(nrow(x)) else rownames(source), host = "fixest",
        fe = if (length(groups) == 1L) match(groups[[1L]], unique(groups[[1L]])) else NULL,

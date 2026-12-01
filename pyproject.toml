@@ -26,7 +26,7 @@ classifiers = [
   "Programming Language :: Rust",
   "Topic :: Scientific/Engineering :: Mathematics",
 ]
-keywords = ["econometrics", "spatial", "scpc", "spur", "inference"]
+keywords = ["econometrics", "spatial", "scpc", "spur", "svp", "inference"]
 dependencies = ["numpy>=1.26", "pandas>=2.2", "patsy>=1.0", "statsmodels>=0.14.6"]
 license = "MIT AND CC-BY-4.0"
 license-files = ["LICENSE", "crates/spatial-py/THIRD_PARTY_NOTICES.txt", "python/spatial_spur/data/COPYRIGHTS.txt"]

@@ -22,9 +22,15 @@
 \alias{print.spatial_spur_halflife}
 \alias{print.spatial_spur_halflife_point}
 \alias{spurtransform}
+\alias{svptest}
+\alias{svpscale}
+\alias{print.spatial_svp_test}
+\alias{summary.spatial_svp_test}
+\alias{print.spatial_svp_scale}
+\alias{summary.spatial_svp_scale}
 \alias{load_chetty_data}
 \alias{spatial_build_info}
-\title{Spatial Correlation-Robust Inference and Spatial Unit Root Diagnostics}
+\title{Spatial Correlation-Robust Inference, SVP Stability Tests, and SPUR Diagnostics}
 \description{
 Calculate spatial correlation-robust intervals for fitted unweighted regressions,
 run spatial unit root diagnostics, invert spatial half-life tests, and transform
@@ -63,6 +69,21 @@ spurtransform(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   prefix = "h_", transformation = "lbmgls", radius = NULL,
   clustvar = NULL, backend = NULL, nthreads = NULL, replace = FALSE)
 
+svptest(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = NULL,
+  cluster = NULL, parm = NULL, avc = 0.01, q = NULL, alpha = 0.05,
+  method = "auto", large_n_seed = 1, landmarks = 1000L,
+  landmark_samples = 20L, cv_tolerance = 1e-5, backend = NULL,
+  nthreads = NULL, coords = NULL, geographic = FALSE,
+  row_id = NULL, units = NULL)
+
+svpscale(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = NULL,
+  cluster = NULL, parm = NULL, avc = 0.01, q = NULL,
+  reference_distance = NULL, seed = 42, nrep = 100000L,
+  max_iter = 200L, multipliers = NULL, method = "auto",
+  large_n_seed = 1, landmarks = 1000L, landmark_samples = 20L,
+  backend = NULL, nthreads = NULL, coords = NULL,
+  geographic = FALSE, row_id = NULL, units = NULL)
+
 load_chetty_data()
 spatial_build_info()
 
@@ -77,6 +98,10 @@ spatial_build_info()
 \method{summary}{spatial_spur_test}(object, ...)
 \method{print}{spatial_spur_pipeline}(x, ...)
 \method{summary}{spatial_spur_pipeline}(object, ...)
+\method{print}{spatial_svp_test}(x, ...)
+\method{summary}{spatial_svp_test}(object, ...)
+\method{print}{spatial_svp_scale}(x, ...)
+\method{summary}{spatial_svp_scale}(object, ...)
 }
 \arguments{
 \item{model}{An unweighted \code{lm} or a \code{fixest::feols} OLS or 2SLS fit.
@@ -119,8 +144,12 @@ standard Gaussian drivers for inference and tuning. Half-life uses one draw matr
 \item{radius}{A strictly positive ISO radius in input units or meters for geography.}
 \item{clustvar}{Site label column for cluster demeaning.}
 \item{replace}{Allow replacement of existing output columns in the returned data.}
-\item{x, object}{A fitted result object returned by \code{scpc}, \code{summary.scpc}, \code{spur}, \code{spurtest}, \code{spurhalflife}, or \code{spurhalflife_point}.}
-\item{parm}{Optional vector of coefficient names or indices for \code{confint.scpc}.}
+\item{x, object}{A fitted result object returned by \code{scpc}, \code{summary.scpc}, \code{spur}, \code{spurtest}, \code{spurhalflife}, \code{spurhalflife_point}, \code{svptest}, or \code{svpscale}.}
+\item{parm}{Optional vector of coefficient names or 1-based indices for \code{confint.scpc}, \code{svptest}, or \code{svpscale}.}
+\item{alpha}{Nominal significance level in \code{(0, 1)} used for automatic \code{q} selection and \code{cv_alpha} in \code{svptest}.}
+\item{reference_distance}{Physical reference distance \eqn{d_0} for \code{sigma_delta_beta} in \code{svpscale}. Defaults to \code{1e6} meters for geographic coordinates and \code{1.0} otherwise.}
+\item{max_iter}{Maximum dual optimization iterations for Lagrange multipliers in \code{svpscale}.}
+\item{multipliers}{Optional 100-element Lagrange multiplier vector or \code{spatial_svp_scale} object to reuse in \code{svpscale}.}
 \item{...}{Additional arguments passed to \code{spurtest} or S3 print and summary methods.}
 }
 \value{
@@ -133,9 +162,13 @@ SPUR diagnostics and returns both the levels SCPC fit and the no-intercept
 LBM-GLS transformed SCPC fit; \code{spurtransform} evaluates formula terms or
 variable names on complete cases and returns the augmented data frame;
 \code{spurhalflife} returns half-life confidence intervals and matrices of confidence
-components with units and normalization using spec 0.6.0;
+components with units and normalization using spec 0.7.0;
 \code{spurhalflife_point} returns point-null test exceedance counts, p-values, and
-acceptance indicators; \code{load_chetty_data} returns the Chetty et al. commuting-zone
+acceptance indicators; \code{svptest} returns the M{\"{u}}ller--Watson (2025)
+coefficient stability test statistics, p-values, critical values, selected
+dimension \code{q}, and eigenvalues; \code{svpscale} returns nearly median-unbiased
+LBM scale estimates (\code{kappa_unit}, \code{kappa_phys}, \code{sigma_delta_beta}),
+raw \code{psi_hat}, and reusable Lagrange multipliers; \code{load_chetty_data} returns the Chetty et al. commuting-zone
 example data frame; and \code{spatial_build_info} returns the compiled methods
 version and provider.
 }

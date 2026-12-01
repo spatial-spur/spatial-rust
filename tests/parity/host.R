@@ -70,6 +70,38 @@ write.csv(data.frame(h_y = tr_nn$h_y), "tr_nn_r.csv", row.names = FALSE)
 write.csv(data.frame(h_y = tr_iso$h_y), "tr_iso_r.csv", row.names = FALSE)
 write.csv(data.frame(h_y = tr_cl$h_y), "tr_cl_r.csv", row.names = FALSE)
 
+svp_ols <- lm(y ~ x + x2, d)
+svp_auto <- do.call(svptest, c(list(svp_ols, d), geo))
+svp_q6 <- do.call(svptest, c(list(svp_ols, d, q = q), geo))
+svp_rows <- function(res, case) {
+  labels <- sub("^\\(Intercept\\)$", "_cons", res$coef_names)
+  data.frame(
+    case = case,
+    term = labels,
+    statistic = res$stats$statistic,
+    pvalue = res$stats$pvalue,
+    cv_10 = res$stats$cv_10,
+    cv_05 = res$stats$cv_05,
+    cv_01 = res$stats$cv_01,
+    q = res$q
+  )
+}
+write.csv(rbind(svp_rows(svp_auto, "common_auto"), svp_rows(svp_q6, "common_q6")),
+          "svptest-r.csv", row.names = FALSE)
+sc_q6 <- do.call(svpscale, c(list(svp_ols, d, q = q, seed = 42L, nrep = 5000L,
+                                  reference_distance = 1000000), geo))
+sc_labels <- sub("^\\(Intercept\\)$", "_cons", sc_q6$coef_names)
+write.csv(data.frame(
+  case = "common_q6",
+  term = sc_labels,
+  kappa_unit = sc_q6$stats$kappa_unit,
+  kappa_phys = sc_q6$stats$kappa_phys,
+  sigma_delta_beta = sc_q6$stats$sigma_delta_beta,
+  psi_hat = sc_q6$stats$psi_hat,
+  q = sc_q6$q
+), "svpscale-r.csv", row.names = FALSE)
+write.csv(data.frame(m = sc_q6$multipliers), "svpscale_mult-r.csv", row.names = FALSE)
+
 if (file.exists("chetty-cases.csv")) {
   cases <- read.csv("chetty-cases.csv")
   for (key in unique(cases$term)) {

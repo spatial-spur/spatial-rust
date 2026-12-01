@@ -20,6 +20,7 @@ from .spur import (
     spurtransform,
     standardize,
 )
+from .svp import SVPScaleResult, SVPTestResult, svpscale, svptest
 
 __version__ = build_info()["package_version"]
 
@@ -28,6 +29,8 @@ __all__ = [
     "HalfLifeResult",
     "PipelineResult",
     "SCPCResult",
+    "SVPScaleResult",
+    "SVPTestResult",
     "Simulation",
     "TestResult",
     "TiedEigenspaceError",
@@ -45,4 +48,6 @@ __all__ = [
     "spurtest_i1resid",
     "spurtransform",
     "standardize",
+    "svpscale",
+    "svptest",
 ]

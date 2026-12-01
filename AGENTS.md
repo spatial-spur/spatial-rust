@@ -2,7 +2,7 @@
 
 ## Repo Structure & Source of Truth
 - **Architecture**: `crates/spatial-core` owns all numerical algorithms, input validation, RNG streams, and error classification (`CoreError` / `ErrorKind`). Host bridges—`crates/spatial-py` + `python/spatial_spur`, `crates/spatial-r` + `r/spatialSpur`, and `crates/spatial-stata` + `stata/`—must remain thin marshaling and formatting layers.
-- **Specification**: `spec/VERSION` identifies the active specification directory (currently `spec/0.6.0/`). Numerical behavior, error classes, and output schemas must remain aligned across `spatial-core`, all three host bridges, and `spec/`.
+- **Specification**: `spec/VERSION` identifies the active specification directory (currently `spec/0.7.0/`). Numerical behavior, error classes, and output schemas must remain aligned across `spatial-core`, all three host bridges, and `spec/`.
 - **Workspace boundary**: Edit only inside `spatial-spur-redesign`; never modify sibling repositories (such as `../spatial-rust`) unless explicitly requested.
 
 ## Simplicity & Refactoring

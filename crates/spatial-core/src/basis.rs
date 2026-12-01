@@ -274,6 +274,7 @@ pub(crate) struct Eigenpairs {
     pub(crate) vectors: Vec<f64>,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct PositiveBlocks {
     pub ends: Vec<usize>,
     pub tied: bool,

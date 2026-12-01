@@ -341,4 +341,81 @@ stopifnot(
   length(hl_ov_phys$brackets) >= 1L
 )
 
+# SVP stability test (svptest) and variation scale (svpscale)
+binfo <- spatial_build_info()
+stopifnot(identical(binfo$spec_version, "0.7.0"), identical(binfo$svp_api_version, 1L))
+
+set.seed(2025)
+caller_seed_svp <- .Random.seed
+svp_fit <- lm(y ~ x + w, d)
+svp_auto <- svptest(svp_fit, d, lon = "lon", lat = "lat", nthreads = 1L)
+stopifnot(
+  inherits(svp_auto, "spatial_svp_test"),
+  svp_auto$q_auto,
+  svp_auto$q >= 2L,
+  svp_auto$q <= 50L,
+  length(svp_auto$statistic) == 3L,
+  nrow(svp_auto$stats) == 3L,
+  nrow(svp_auto$q_search) >= 2L,
+  identical(caller_seed_svp, .Random.seed)
+)
+svp_fixed <- svptest(svp_fit, d, lon = "lon", lat = "lat", q = 6L, parm = c("x", "w"), nthreads = 1L)
+stopifnot(
+  !svp_fixed$q_auto,
+  svp_fixed$q == 6L,
+  identical(svp_fixed$coef_names, c("x", "w")),
+  length(svp_fixed$eigenvalues) == 6L,
+  any(grepl("SVP stability test", capture.output(print(svp_fixed)))),
+  any(grepl("Diameter:", capture.output(summary(svp_fixed))))
+)
+d_cl <- transform(d, lon = -104 + g * 1.1, lat = 32 + g * 0.7)
+svp_clust <- svptest(lm(y ~ x + w, d_cl), d_cl, lon = "lon", lat = "lat", cluster = "g", q = 4L, nthreads = 1L)
+stopifnot(svp_clust$n_sites == 7L, svp_clust$q == 4L)
+svp_nys <- svptest(svp_fit, d, lon = "lon", lat = "lat", q = 5L, method = "nystrom",
+                   landmarks = 30L, landmark_samples = 4L, nthreads = 1L)
+stopifnot(svp_nys$method == "nystrom", "nystrom_approximation" %in% svp_nys$advisories)
+
+sc1 <- svpscale(svp_fit, d, lon = "lon", lat = "lat", q = 6L, parm = "x",
+                nrep = 5000L, seed = 42L, reference_distance = 500000, nthreads = 1L)
+stopifnot(
+  inherits(sc1, "spatial_svp_scale"),
+  sc1$q == 6L,
+  sc1$converged,
+  length(sc1$multipliers) == 100L,
+  abs(sc1$sigma_delta_beta - sc1$kappa_unit * sqrt(500000 / sc1$diameter)) < 1e-12,
+  abs(sc1$kappa_phys - sc1$kappa_unit / sqrt(sc1$diameter)) < 1e-12,
+  identical(caller_seed_svp, .Random.seed),
+  any(grepl("SVP variation scale", capture.output(print(sc1)))),
+  any(grepl("Max constraint violation:", capture.output(summary(sc1))))
+)
+sc_reused_obj <- svpscale(svp_fit, d, lon = "lon", lat = "lat", parm = "x",
+                          multipliers = sc1, reference_distance = 500000, nthreads = 1L)
+sc_reused_vec <- svpscale(svp_fit, d, lon = "lon", lat = "lat", q = 6L, parm = "x",
+                          multipliers = sc1$multipliers, reference_distance = 500000, nthreads = 1L)
+stopifnot(
+  max(abs(sc_reused_obj$kappa_unit - sc1$kappa_unit)) < 1e-12,
+  max(abs(sc_reused_vec$kappa_unit - sc1$kappa_unit)) < 1e-12,
+  identical(sc_reused_obj$iterations, 0L)
+)
+
+if (requireNamespace("fixest", quietly = TRUE)) {
+  fe_fit <- fixest::feols(y ~ x | g | u ~ z, d, demeaned = TRUE, data.save = TRUE, notes = FALSE)
+  svp_fe <- svptest(fe_fit, d, lon = "lon", lat = "lat", q = 4L, nthreads = 1L)
+  sc_fe <- svpscale(fe_fit, d, lon = "lon", lat = "lat", q = 4L, nrep = 2000L, seed = 7L, nthreads = 1L)
+  stopifnot(svp_fe$estimator == "2sls", sc_fe$estimator == "2sls",
+            length(svp_fe$statistic) == 2L, length(sc_fe$kappa_unit) == 2L)
+}
+
+# GC torture smoke test for R PROTECT/UNPROTECT LIFO safety on SVP wrappers
+gctorture(TRUE)
+gc_ok <- FALSE
+tryCatch({
+  invisible(svptest(svp_fit, d, lon = "lon", lat = "lat", q = 4L, nthreads = 1L))
+  invisible(svpscale(svp_fit, d, lon = "lon", lat = "lat", q = 4L, nrep = 600L, seed = 11L, nthreads = 1L))
+  gc_ok <- TRUE
+}, finally = {
+  gctorture(FALSE)
+})
+stopifnot(gc_ok)
+
 cat("R installed integration checks passed\n")

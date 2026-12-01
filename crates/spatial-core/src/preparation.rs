@@ -431,6 +431,14 @@ fn instrument_basis(
     Ok((basis, rank))
 }
 
+/// Score matrix, inverse total cross-product, and squared direction column sums.
+#[derive(Debug)]
+pub struct RegressionScores {
+    pub scores: Vec<f64>,
+    pub bread: Vec<f64>,
+    pub direction_sq_sums: Vec<f64>,
+}
+
 /// Form unweighted OLS or 2SLS score contributions from fitted design
 /// columns and structural residuals. The bread uses the inverse total cross
 /// product, without any residual-variance or degrees-of-freedom factor.
@@ -440,6 +448,18 @@ pub fn regression_scores(
     columns: usize,
     instruments: Option<(&[f64], usize)>,
 ) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
+    let out = regression_scores_with_directions(x, residuals, columns, instruments)?;
+    Ok((out.scores, out.bread))
+}
+
+/// Form unweighted OLS or 2SLS score contributions, inverse total cross-product
+/// `bread`, and column-wise squared direction norms `sum_i d_{i,j}^2`.
+pub fn regression_scores_with_directions(
+    x: &[f64],
+    residuals: &[f64],
+    columns: usize,
+    instruments: Option<(&[f64], usize)>,
+) -> Result<RegressionScores, CoreError> {
     crate::threads::check_native_process()?;
     let n = residuals.len();
     if columns == 0 || columns > n || n > i32::MAX as usize {
@@ -501,6 +521,12 @@ pub fn regression_scores(
         }
     }
     let bread = product(&dual, &dual, columns, columns, columns, true)?;
+    let mut direction_sq_sums = vec![0.0_f64; columns];
+    for row in scores.chunks_exact(columns) {
+        for (sq, &d_val) in direction_sq_sums.iter_mut().zip(row) {
+            *sq += d_val * d_val;
+        }
+    }
     for (row, &u) in scores.chunks_exact_mut(columns).zip(residuals) {
         for value in row {
             *value *= u;
@@ -511,7 +537,11 @@ pub fn regression_scores(
             "regression scores or bread exceed the floating-point range",
         ));
     }
-    Ok((scores, bread))
+    Ok(RegressionScores {
+        scores,
+        bread,
+        direction_sq_sums,
+    })
 }
 
 fn directions(

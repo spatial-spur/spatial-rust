@@ -122,8 +122,10 @@ SP_DEF_GETTER(sp_r_ncols, int, Rf_ncols, 0)
 #define SP_CALL_ARGS_10(type, empty) SP_CALL_ARGS_8(type, empty), type a8, type a9
 #define SP_CALL_ARGS_11(type, empty) SP_CALL_ARGS_10(type, empty), type a10
 #define SP_CALL_ARGS_12(type, empty) SP_CALL_ARGS_11(type, empty), type a11
+#define SP_CALL_ARGS_16(type, empty) \
+    SP_CALL_ARGS_12(type, empty), type a12, type a13, type a14, type a15
 #define SP_CALL_ARGS_19(type, empty) \
-    SP_CALL_ARGS_12(type, empty), type a12, type a13, type a14, type a15, type a16, type a17, type a18
+    SP_CALL_ARGS_16(type, empty), type a16, type a17, type a18
 
 #define SP_CALL_ENTRIES(entry) \
     entry(wrap__rust_run_model_scpc, 19) \
@@ -136,7 +138,9 @@ SP_DEF_GETTER(sp_r_ncols, int, Rf_ncols, 0)
     entry(wrap__rust_run_spur_halflife, 10) \
     entry(wrap__rust_run_spur_halflife_point, 11) \
     entry(wrap__rust_run_spur_transform, 8) \
-    entry(wrap__rust_run_spur_pipeline, 12)
+    entry(wrap__rust_run_spur_pipeline, 12) \
+    entry(wrap__rust_run_svp_test, 12) \
+    entry(wrap__rust_run_svp_scale, 16)
 
 #define SP_DEFINE_CALL(name, arity) \
     extern SEXP name(SP_CALL_ARGS_##arity(SEXP, void)); \
