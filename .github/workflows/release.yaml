@@ -1,0 +1,302 @@
+name: Release spatial-spur
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and publish (e.g. v0.6.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+      - id: check
+        env:
+          INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          tag = os.environ["INPUT_TAG"].strip()
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              raise SystemExit(f"Invalid release tag (expected vX.Y.Z): {tag!r}")
+          expected = tag.removeprefix("v")
+          for crate in ("spatial-core", "spatial-py", "spatial-r", "spatial-stata"):
+              ver = tomllib.loads(Path(f"crates/{crate}/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+              if ver != expected:
+                  raise SystemExit(f"crates/{crate}/Cargo.toml has version {ver}, expected {expected}")
+          desc = Path("r/spatialSpur/DESCRIPTION").read_text(encoding="utf-8")
+          m = re.search(r"^Version:\s*(\S+)", desc, re.MULTILINE)
+          if not m or m.group(1) != expected:
+              raise SystemExit(f"r/spatialSpur/DESCRIPTION version does not match {expected}")
+          spec = Path("spec/VERSION").read_text(encoding="utf-8").strip()
+          ado = Path("stata/_spatial_spur.ado").read_text(encoding="utf-8")
+          am = re.search(r"require_spec\s+(\S+)", ado)
+          if not am or am.group(1) != spec:
+              raise SystemExit("stata/_spatial_spur.ado require_spec does not match spec/VERSION")
+          pkg = Path("stata/spatial_spur.pkg").read_text(encoding="utf-8")
+          pm = re.search(r"^d Version:\s*(\S+)", pkg, re.MULTILINE)
+          if not pm or pm.group(1) != expected:
+              raise SystemExit(f"stata/spatial_spur.pkg Version does not match {expected}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\nversion={expected}\n")
+          PY
+
+  python-wheels:
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64
+            manylinux: auto
+            macos_target: "11.0"
+          - os: macos-15-intel
+            target: x86_64
+            manylinux: auto
+            macos_target: "10.12"
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: "2_28"
+            macos_target: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: "2_28"
+            macos_target: ""
+          - os: windows-latest
+            target: x86_64
+            manylinux: auto
+            macos_target: ""
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.verify-tag.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist
+      - name: Check Linux wheel policy
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install auditwheel
+          auditwheel show dist/*.whl
+          ls dist/*manylinux_2_28*${{ matrix.target }}.whl
+      - name: Smoke-test installed wheel
+        run: |
+          wheel=$(find "$GITHUB_WORKSPACE/dist" -name '*.whl' -print -quit)
+          python -m pip install "$wheel[test]"
+          cd "$RUNNER_TEMP"
+          python -m pytest -q "$GITHUB_WORKSPACE/tests/python"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*.whl
+
+  python-sdist:
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.verify-tag.outputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: |
+          python -m pip install "maturin>=1.9.3,<2" twine
+          maturin sdist --out dist
+          twine check dist/spatial_spur-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-python-sdist
+          path: dist/spatial_spur-*.tar.gz
+
+  r-source:
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.verify-tag.outputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-vendor-filterer
+      - uses: r-lib/actions/setup-r@v2
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          working-directory: r/spatialSpur
+      - name: Install checkbashisms
+        run: |
+          if ! command -v checkbashisms >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends devscripts
+          fi
+      - name: Build and offline-check CRAN R source archive
+        run: |
+          scripts/build_r_source.sh "$RUNNER_TEMP/r-dist"
+          r_tar=$(find "$RUNNER_TEMP/r-dist" -name 'spatialSpur_*.tar.gz' -print -quit)
+          mkdir -p "$RUNNER_TEMP/cargo-empty" "$RUNNER_TEMP/r-lib"
+          cd "$RUNNER_TEMP"
+          CARGO_HOME="$RUNNER_TEMP/cargo-empty" CARGO_NET_OFFLINE=true _R_CHECK_FORCE_SUGGESTS_=false \
+            R CMD check --no-manual --as-cran "$r_tar"
+          if grep -E "WARNING|ERROR" spatialSpur.Rcheck/00check.log; then
+            echo "R CMD check reported errors or warnings" >&2
+            exit 1
+          fi
+          CARGO_HOME="$RUNNER_TEMP/cargo-empty" CARGO_NET_OFFLINE=true \
+            R CMD INSTALL -l "$RUNNER_TEMP/r-lib" "$r_tar"
+          R_LIBS_USER="$RUNNER_TEMP/r-lib" Rscript "$GITHUB_WORKSPACE/scripts/check_r_library.R" spatialSpur
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-r-source
+          path: ${{ runner.temp }}/r-dist/spatialSpur_*.tar.gz
+
+  stata-plugins:
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.verify-tag.outputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and verify macOS Stata bundle
+        run: |
+          bundle="$RUNNER_TEMP/stata-macos-${{ matrix.arch }}"
+          scripts/build_stata_bundle.sh "$bundle"
+          exports=$(nm -gU --defined-only "$bundle/spatial_spur.plugin" | awk '{print $NF}' | sort | tr '\n' ' ')
+          test "$exports" = "_pginit _stata_call "
+          mkdir -p dist-stata/raw
+          cp "$bundle/spatial_spur.plugin" "dist-stata/raw/spatial_spur_macos_${{ matrix.arch }}.plugin"
+          (cd "$bundle" && zip -q -r "$GITHUB_WORKSPACE/dist-stata/spatial-spur-stata-macos-${{ matrix.arch }}.zip" .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-stata-macos-${{ matrix.arch }}
+          path: dist-stata
+
+  publish:
+    needs: [verify-tag, python-wheels, python-sdist, r-source, stata-plugins]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.verify-tag.outputs.tag }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.verify-tag.outputs.tag }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/downloaded
+      - name: Collect release assets, manifest, PEP 503 index, and Stata net site
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-assets" "$RUNNER_TEMP/pages-bundle/wheels" "$RUNNER_TEMP/pages-bundle/stata"
+          touch "$RUNNER_TEMP/pages-bundle/.nojekyll"
+          find "$RUNNER_TEMP/downloaded" -maxdepth 2 -type f \( -name '*.whl' -o -name '*.tar.gz' -o -name '*.zip' \) \
+            -exec cp {} "$RUNNER_TEMP/release-assets/" \;
+          python scripts/release_manifest.py \
+            "$RUNNER_TEMP/release-assets"/*.whl \
+            "$RUNNER_TEMP/release-assets"/*.tar.gz \
+            "$RUNNER_TEMP/release-assets"/*.zip > "$RUNNER_TEMP/release-assets/manifest.json"
+          python scripts/build_python_index.py \
+            --output "$RUNNER_TEMP/pages-bundle/wheels" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+            "$RUNNER_TEMP/release-assets"/*.whl "$RUNNER_TEMP/release-assets"/spatial_spur-*.tar.gz
+          # Add --windows-x86-64 / --linux-x86-64 once those plugins are tested in Stata.
+          python scripts/build_stata_site.py \
+            --output "$RUNNER_TEMP/pages-bundle/stata" \
+            --macos-arm64 "$RUNNER_TEMP/downloaded/release-stata-macos-arm64/raw/spatial_spur_macos_arm64.plugin" \
+            --macos-x86-64 "$RUNNER_TEMP/downloaded/release-stata-macos-x86_64/raw/spatial_spur_macos_x86_64.plugin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pages-bundle
+          path: ${{ runner.temp }}/pages-bundle
+          include-hidden-files: true
+          overwrite: true
+      - name: Publish GitHub Release assets
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP/release-assets"/* --clobber
+          else
+            gh release create "$TAG" "$RUNNER_TEMP/release-assets"/* --verify-tag --title "Spatial SPUR ${TAG#v}" --generate-notes
+          fi
+      - name: Update r-dist branch for R-universe
+        run: |
+          r_tar=$(find "$RUNNER_TEMP/release-assets" -name 'spatialSpur_*.tar.gz' -print -quit)
+          work=$(mktemp -d)
+          tar -xzf "$r_tar" -C "$work"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan r-dist-staging
+          git rm -rf . >/dev/null 2>&1 || true
+          git clean -fdx
+          cp -R "$work/spatialSpur/." .
+          git add -A
+          git commit -m "Publish self-contained R source package for ${TAG}"
+          git push --force origin HEAD:refs/heads/r-dist
+      - name: Publish wheels/ and stata/ to spatial-spur.github.io (optional)
+        env:
+          PAGES_TOKEN: ${{ secrets.PAGES_DEPLOY_TOKEN }}
+        run: |
+          if [ -z "${PAGES_TOKEN:-}" ]; then
+            echo "PAGES_DEPLOY_TOKEN not set; skipping automatic spatial-spur.github.io deploy (use pages-bundle artifact)."
+            exit 0
+          fi
+          site=$(mktemp -d)
+          git clone "https://x-access-token:${PAGES_TOKEN}@github.com/spatial-spur/spatial-spur.github.io.git" "$site"
+          rm -rf "$site/wheels" "$site/stata"
+          cp "$RUNNER_TEMP/pages-bundle/.nojekyll" "$site/.nojekyll"
+          cp -R "$RUNNER_TEMP/pages-bundle/wheels" "$site/wheels"
+          cp -R "$RUNNER_TEMP/pages-bundle/stata" "$site/stata"
+          cd "$site"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .nojekyll wheels stata
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish spatial-spur ${TAG} wheels index and Stata net site"
+            git push origin HEAD
+          fi
