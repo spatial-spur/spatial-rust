@@ -388,6 +388,7 @@ pub(super) fn shape_frob_distance(shape_a: &[f64], shape_b: &[f64]) -> f64 {
 /// Provides the unique symmetric positive-definite square root `H^{1/2} = V Lambda^{1/2} V^T`
 /// for draw coloring AND `H^{-1/2} = V Lambda^{-1/2} V^T` + `log |H|^{-1/2}` for quadratic forms.
 pub(super) struct SpectralFactor {
+    trace: f64,
     pub(super) shape: Vec<f64>,
     pub(super) sym_sqrt: Vec<f64>,
     pub(super) sym_inv_sqrt: Vec<f64>,
@@ -411,7 +412,7 @@ impl SpectralFactor {
 }
 
 pub(super) fn factor_omega_spectral(raw: &[f64], q: usize) -> Result<SpectralFactor, CoreError> {
-    let (shape, _) = normalize_trace_shape(raw, q)?;
+    let (shape, trace) = normalize_trace_shape(raw, q)?;
     let mut work = shape.clone();
     let eigen = basis::dense_eigen(&mut work, q, q)?;
     let lmax = eigen.values[0];
@@ -458,6 +459,7 @@ pub(super) fn factor_omega_spectral(raw: &[f64], q: usize) -> Result<SpectralFac
         ));
     }
     Ok(SpectralFactor {
+        trace,
         shape,
         sym_sqrt,
         sym_inv_sqrt,
@@ -535,6 +537,8 @@ fn accumulate_quad_forms(
 }
 
 impl PreparedDraws {
+    /// Evaluate the strong endpoint, then up to 20 interior strengths, retaining
+    /// the last factor for inference if that candidate wins (`spur.md` §5.2).
     fn tune_strength(
         &self,
         reference: &SpectralFactor,
@@ -546,51 +550,66 @@ impl PreparedDraws {
             CoreError::invalid_input("tuning draw count must be at least 19 for a finite 5% cutoff")
         })?;
         let e_sq = squared_column_norms(&self.tune, b);
-        bounded_strength_search(|w| {
+        let mut evaluated = Vec::with_capacity(TUNING_MAX_INTERIOR_CANDIDATES + 1);
+        let mut latest = None;
+        let mut evaluate = |w| -> Result<f64, CoreError> {
+            drop(latest.take());
             let alt = factor_omega_spectral(&covariance_at_strength(w)?, q)?;
-            // Conservative zero-power rule for equivalent shapes (`spur.md` §5.2).
-            if shape_frob_distance(&reference.shape, &alt.shape) <= SHAPE_FROB_TOL {
-                return Ok(0.0);
+            // Equivalent shapes have zero tuning power.
+            let power = if shape_frob_distance(&reference.shape, &alt.shape) <= SHAPE_FROB_TOL {
+                0.0
+            } else {
+                let m_null = alt.whiten_coloring(reference, q);
+                let m_alt = reference.whiten_coloring(&alt, q);
+                let (mut null_stats, q0_alt) =
+                    accumulate_quad_forms(&m_null, &m_alt, &self.tune, q, b);
+                for (stat, &norm) in null_stats.iter_mut().zip(&e_sq) {
+                    *stat = norm / *stat;
+                }
+                let cutoff = *null_stats
+                    .select_nth_unstable_by(b - cutoff_rank, f64::total_cmp)
+                    .1;
+                let exceed = (0..b).filter(|&k| (q0_alt[k] / e_sq[k]) > cutoff).count();
+                (exceed as f64) / (b as f64)
+            };
+            latest = Some(alt);
+            evaluated.push((w, power));
+            Ok(power)
+        };
+
+        let p_1 = evaluate(1.0)?;
+        let p_05 = evaluate(0.5)?;
+        let within_target = |power: f64| (power - 0.5).abs() <= TUNING_POWER_TOL;
+        let bracket = if p_05 > 0.5 {
+            Some((0.0, 0.5))
+        } else if p_05 < 0.5 && p_1 > 0.5 {
+            Some((0.5, 1.0))
+        } else {
+            None
+        };
+        let status = if within_target(p_1) || within_target(p_05) {
+            TuningStatus::TargetAttained
+        } else if let Some((mut lo, mut hi)) = bracket {
+            let mut status = TuningStatus::TargetToleranceNotMet;
+            for _ in 1..TUNING_MAX_INTERIOR_CANDIDATES {
+                // At most 19 halvings of a half-unit interval are exact in f64.
+                let mid = 0.5 * (lo + hi);
+                let power = evaluate(mid)?;
+                if within_target(power) {
+                    status = TuningStatus::TargetAttained;
+                    break;
+                }
+                if power < 0.5 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
-            let m_null = alt.whiten_coloring(reference, q);
-            let m_alt = reference.whiten_coloring(&alt, q);
-            let (mut null_stats, q0_alt) = accumulate_quad_forms(&m_null, &m_alt, &self.tune, q, b);
-            for (stat, &norm) in null_stats.iter_mut().zip(&e_sq) {
-                *stat = norm / *stat;
-            }
-            let cutoff = *null_stats
-                .select_nth_unstable_by(b - cutoff_rank, f64::total_cmp)
-                .1;
-            let exceed = (0..b).filter(|&k| (q0_alt[k] / e_sq[k]) > cutoff).count();
-            Ok((exceed as f64) / (b as f64))
-        })
-    }
-}
-
-type TuningResult = Result<(f64, f64, TuningStatus, Vec<(f64, f64)>), CoreError>;
-
-struct SpurBasis {
-    basis_r: Vec<f64>,
-    meta: BasisMetadata,
-    mr: Vec<f64>,
-    om_bm: Vec<f64>,
-}
-
-/// Bounded 0.6.0 strength search (`spec/0.6.0/spur.md` §5.2):
-/// evaluates `w = 1.0`, `w = 0.5`, then up to 19 bisection midpoints (`<= 20` interior candidates).
-fn bounded_strength_search(
-    build_shape_and_power: impl Fn(f64) -> Result<f64, CoreError>,
-) -> TuningResult {
-    let mut evaluated: Vec<(f64, f64)> = Vec::with_capacity(TUNING_MAX_INTERIOR_CANDIDATES + 1);
-
-    // 1. Evaluate w = 1.0 (exact strong endpoint) and w = 0.5.
-    let p_1 = build_shape_and_power(1.0)?;
-    evaluated.push((1.0, p_1));
-    let p_05 = build_shape_and_power(0.5)?;
-    evaluated.push((0.5, p_05));
-
-    let select_best = |cands: &[(f64, f64)]| -> (f64, f64) {
-        *cands
+            status
+        } else {
+            TuningStatus::NoEvaluatedBracket
+        };
+        let &(w, power) = evaluated
             .iter()
             .min_by(|a, b| {
                 (a.1 - 0.5)
@@ -598,44 +617,20 @@ fn bounded_strength_search(
                     .total_cmp(&(b.1 - 0.5).abs())
                     .then_with(|| a.0.total_cmp(&b.0))
             })
-            .expect("at least one positive candidate")
-    };
-
-    let (w, pow) = select_best(&evaluated);
-    if (pow - 0.5).abs() <= TUNING_POWER_TOL {
-        return Ok((w, pow, TuningStatus::TargetAttained, evaluated));
+            .expect("two tuning candidates evaluated");
+        let factor = latest.filter(|_| evaluated.last() == Some(&(w, power)));
+        Ok(((w, power, status, evaluated), factor))
     }
+}
 
-    // Find adjacent opposite signs against target power in [0, 0.5, 1].
-    let (mut w_lo, mut w_hi) = if p_05 > 0.5 {
-        (0.0, 0.5)
-    } else if p_05 < 0.5 && p_1 > 0.5 {
-        (0.5, 1.0)
-    } else {
-        return Ok((w, pow, TuningStatus::NoEvaluatedBracket, evaluated));
-    };
+type TuningSelection = (f64, f64, TuningStatus, Vec<(f64, f64)>);
+type TuningResult = Result<(TuningSelection, Option<SpectralFactor>), CoreError>;
 
-    for _ in 1..TUNING_MAX_INTERIOR_CANDIDATES {
-        let w_mid = 0.5 * (w_lo + w_hi);
-        if w_mid <= w_lo || w_mid >= w_hi {
-            break;
-        }
-        let p_mid = build_shape_and_power(w_mid)?;
-        evaluated.push((w_mid, p_mid));
-
-        // Earlier candidates missed the tolerance, so this is the only match.
-        if (p_mid - 0.5).abs() <= TUNING_POWER_TOL {
-            return Ok((w_mid, p_mid, TuningStatus::TargetAttained, evaluated));
-        }
-        if p_mid < 0.5 {
-            w_lo = w_mid;
-        } else {
-            w_hi = w_mid;
-        }
-    }
-
-    let (w, pow) = select_best(&evaluated);
-    Ok((w, pow, TuningStatus::TargetToleranceNotMet, evaluated))
+struct SpurBasis {
+    basis_r: Vec<f64>,
+    meta: BasisMetadata,
+    mr: Vec<f64>,
+    om_bm: Vec<f64>,
 }
 
 fn select_leading_basis(
@@ -1068,9 +1063,12 @@ fn run_spur_i0_from_basis(
                     .map(|(&h0, &hb)| (1.0 - w) * h0 + w * hb)
                     .collect()
             };
-            let (w_a, tune_power, tune_status, tune_evals) =
+            let ((w_a, tune_power, tune_status, tune_evals), cached) =
                 draws.tune_strength(&ho_f, q, |w| Ok(mix_shape(w)))?;
-            let ha_f = factor_omega_spectral(&mix_shape(w_a), q)?;
+            let ha_f = match cached {
+                Some(factor) => factor,
+                None => factor_omega_spectral(&mix_shape(w_a), q)?,
+            };
             let lr = eval_observed_lr(&ho_f, &ha_f, p_mat, q, n_y)?;
             let ha_opt =
                 (shape_frob_distance(&ho_f.shape, &ha_f.shape) > SHAPE_FROB_TOL).then_some(ha_f);
@@ -1197,13 +1195,7 @@ fn run_spur_i1_from_basis(
     let ho_f = factor_omega_spectral(&basis.om_bm, q)?;
 
     // Contrast-scaled decay anchor: c_ref = n / (2 * tr(Omega_B)) (`spur.md` §3).
-    let tr_omega_b: f64 = (0..q).map(|i| basis.om_bm[i * q + i]).sum();
-    if !tr_omega_b.is_finite() || tr_omega_b <= 0.0 {
-        return Err(CoreError::degenerate(
-            "SPUR Brownian covariance has non-positive trace",
-        ));
-    }
-    let c_ref_norm = (geom.n() as f64) / (2.0 * tr_omega_b);
+    let c_ref_norm = (geom.n() as f64) / (2.0 * ho_f.trace);
     let c_ref_phys = geom.rate_to_physical(c_ref_norm);
     if !c_ref_norm.is_finite() || c_ref_norm <= 0.0 || !c_ref_phys.is_finite() {
         return Err(CoreError::numerical_accuracy(
@@ -1211,42 +1203,42 @@ fn run_spur_i1_from_basis(
         ));
     }
 
-    let omega_at_w = |w: f64| -> Result<(Vec<f64>, f64, bool), CoreError> {
+    let rate_at_strength = |w: f64| -> Result<f64, CoreError> {
         if w >= 1.0 {
-            Ok((geom.independence_limit(&basis.mr, q)?, f64::INFINITY, true))
-        } else {
-            let c_w = c_ref_norm * (w / (1.0 - w));
-            if !c_w.is_finite() {
-                return Err(CoreError::numerical_accuracy(
-                    "SPUR I(1) decay parameter c(w) exceeded floating-point range",
-                ));
-            }
-            Ok((geom.projected_omega_from_mr(c_w, &basis.mr, q)?, c_w, false))
+            return Ok(f64::INFINITY);
         }
-    };
-
-    let (w_a, tune_power, tune_status, tune_evals) =
-        draws.tune_strength(&ho_f, q, |w| omega_at_w(w).map(|(omega, _, _)| omega))?;
-
-    let (om_ha, c_a_norm, alt_is_inf) = omega_at_w(w_a)?;
-    let c_a_phys = if alt_is_inf {
-        f64::INFINITY
-    } else {
-        let p = geom.rate_to_physical(c_a_norm);
-        if !p.is_finite() {
+        let rate = c_ref_norm * (w / (1.0 - w));
+        if !rate.is_finite() {
             return Err(CoreError::numerical_accuracy(
-                "SPUR I(1) physical decay rate c_a_phys exceeded floating-point range",
+                "SPUR I(1) decay parameter c(w) exceeded floating-point range",
             ));
         }
-        p
+        Ok(rate)
     };
+
+    let ((w_a, tune_power, tune_status, tune_evals), cached) =
+        draws.tune_strength(&ho_f, q, |w| {
+            geom.projected_omega_from_mr(rate_at_strength(w)?, &basis.mr, q)
+        })?;
+
+    let c_a_norm = rate_at_strength(w_a)?;
+    let alt_is_inf = c_a_norm.is_infinite();
+    let c_a_phys = geom.rate_to_physical(c_a_norm);
+    if !alt_is_inf && !c_a_phys.is_finite() {
+        return Err(CoreError::numerical_accuracy(
+            "SPUR I(1) physical decay rate c_a_phys exceeded floating-point range",
+        ));
+    }
     let achieved_avc = if alt_is_inf {
         Some(geom.colocation_fraction)
     } else {
         Some(crate::calibration::avg_correlation_geometry(geom, c_a_norm))
     };
 
-    let ha_f = factor_omega_spectral(&om_ha, q)?;
+    let ha_f = match cached {
+        Some(factor) => factor,
+        None => factor_omega_spectral(&geom.projected_omega_from_mr(c_a_norm, &basis.mr, q)?, q)?,
+    };
     let lr = eval_observed_lr(&ho_f, &ha_f, p_mat, q, n_y)?;
 
     // Check uninformative equivalence for the finally selected pair (`spur.md` §7).
