@@ -1,6 +1,10 @@
 //! Spatial transformations: NN, ISO, Cluster, and centered LBM-GLS (`spec/0.6.0/half-life-and-transforms.md` §7).
 
 use super::center_columns;
+use super::lbmgls_iter::{
+    apply_lbmgls_iterative, finish_lbmgls_output, with_unique_site_reduction,
+    IterativeLbmGlsOutcome,
+};
 use crate::basis::{self, eigen_gap_tolerance};
 use crate::distance::{Distances, UnitDiameterGeometry};
 use crate::neighbors::NeighborIndex;
@@ -208,10 +212,7 @@ pub fn run_spur_transform_detailed(
                 .coords
                 .ok_or_else(|| CoreError::invalid_input("lbmgls transform requires coordinates"))?;
             let geom = UnitDiameterGeometry::new(coords, n, req.d, req.metric, false)?;
-            let mut sigdm = geom.sigma_lbm_dm()?;
-            let pairs = basis::dense_eigen(&mut sigdm, n, n)?;
-            drop(sigdm);
-            let (values, rank) = apply_lbmgls_eigen_with_rank(&pairs, n, req.y, req.n_y)?;
+            let (values, rank) = run_lbmgls_whitening(&geom, req.y, req.n_y, None)?;
             Ok(SpurTransformOutput {
                 values,
                 whitening_rank: Some(rank),
@@ -219,6 +220,72 @@ pub fn run_spur_transform_detailed(
             })
         }
     })?
+}
+
+/// Apply LBM-GLS whitening using full dense eigendecomposition (`dsyevd_` on
+/// macOS/Accelerate, `faer` elsewhere or under `portable`) for `N <= 4,096`
+/// (and reduced dense `m x m` for duplicated datasets with `m <= 4,096`), and
+/// matrix-free HHT rational quadrature (`~1e-11` accuracy) with Vecchia-PCG above `4,096`.
+pub(super) fn run_lbmgls_whitening(
+    geom: &UnitDiameterGeometry<'_>,
+    y: &[f64],
+    n_y: usize,
+    lam_max_hint: Option<f64>,
+) -> Result<(Vec<f64>, usize), CoreError> {
+    let n = geom.n();
+    if n <= basis::DENSE_EIGEN_LIMIT {
+        let mut sigdm = geom.sigma_lbm_dm()?;
+        let pairs = basis::dense_eigen(&mut sigdm, n, n)?;
+        drop(sigdm);
+        return apply_lbmgls_eigen_with_rank(&pairs, n, y, n_y);
+    }
+    let m = geom.distinct_locations();
+    if m <= basis::DENSE_EIGEN_LIMIT {
+        return apply_reduced_dense_lbmgls(geom, y, n_y);
+    }
+    match apply_lbmgls_iterative(geom, y, n_y, lam_max_hint)? {
+        IterativeLbmGlsOutcome::Solved {
+            values,
+            whitening_rank,
+        } => Ok((values, whitening_rank)),
+        IterativeLbmGlsOutcome::NearCutoff => Err(CoreError::resource_limit(
+            "LBM-GLS whitening encountered near-duplicate or antipodal locations close to the 1e-10 eigenvalue cutoff at large N; use transformation = \"cluster\", \"nn\", or \"iso\"",
+        )),
+    }
+}
+
+pub(super) fn apply_reduced_dense_lbmgls(
+    geom: &UnitDiameterGeometry<'_>,
+    y: &[f64],
+    n_y: usize,
+) -> Result<(Vec<f64>, usize), CoreError> {
+    with_unique_site_reduction(geom, y, n_y, |reduction, b, scales| {
+        let m = reduction.m;
+        let mut sig_w = reduction.geom.dense_brownian()?;
+        if !reduction.unweighted {
+            for r in 0..m {
+                let sw_r = reduction.sqrt_w[r];
+                for c in 0..m {
+                    sig_w[r * m + c] *= sw_r * reduction.sqrt_w[c];
+                }
+            }
+            reduction.project_mw(&mut sig_w, m);
+            for row in sig_w.chunks_exact_mut(m) {
+                reduction.project_mw(row, 1);
+            }
+            linalg::symmetrize(&mut sig_w, m, |a, b| 0.5 * (a + b));
+        } else {
+            super::double_demean(&mut sig_w, m);
+        }
+
+        let pairs = basis::dense_eigen(&mut sig_w, m, m)?;
+        drop(sig_w);
+
+        let (x_sum, rank) = whiten_reduced_with_pairs(&pairs, b, m, geom.n(), n_y)?;
+        let mut out = reduction.lift_output(&x_sum, n_y)?;
+        finish_lbmgls_output(&mut out, scales)?;
+        Ok((out, rank))
+    })
 }
 
 /// Transform the response columns and return them in row-major order.
@@ -232,36 +299,49 @@ pub(super) fn apply_lbmgls_eigen_with_rank(
     y: &[f64],
     n_y: usize,
 ) -> Result<(Vec<f64>, usize), CoreError> {
+    // Apply V diag(lambda^-1/2) V' M Y without materializing any dense n x n matrix.
+    let mut centered = y.to_vec();
+    // Intermediate centered values, projections and sums may exceed the final contrast's range.
+    let scales = crate::preparation::center_scaled(&mut centered, n_y)?;
+    let (mut out, rank) = whiten_reduced_with_pairs(pairs, &centered, n, n, n_y)?;
+    center_columns(&mut out, n, n_y);
+    finish_lbmgls_output(&mut out, &scales)?;
+    Ok((out, rank))
+}
+
+fn whiten_reduced_with_pairs(
+    pairs: &basis::Eigenpairs,
+    rhs: &[f64],
+    m: usize,
+    m_op: usize,
+    n_y: usize,
+) -> Result<(Vec<f64>, usize), CoreError> {
     let rank = pairs
         .values
         .iter()
         .take_while(|&&value| value > LBM_GLS_EIG_TOL)
-        .count();
+        .count()
+        .min(m.saturating_sub(1));
     if rank == 0 {
         return Err(CoreError::degenerate(
             "LBM-GLS covariance has no eigenvalues above 1e-10",
         ));
     }
-    if rank < n && pairs.values[rank] > basis::tau_floor(n) {
-        let gap_tol = eigen_gap_tolerance(pairs.values[0], n);
+    if rank + 1 < m && pairs.values[rank] > basis::tau_floor(m_op) {
+        let gap_tol = eigen_gap_tolerance(pairs.values[0], m_op);
         if (pairs.values[rank - 1] - pairs.values[rank]).abs() <= gap_tol {
             return Err(CoreError::tied(
                 "LBM-GLS 1e-10 whitening cutoff falls inside a tied eigenvalue block",
             ));
         }
     }
-
-    // Apply V diag(lambda^-1/2) V' M Y without materializing any dense n x n matrix.
-    let mut centered = y.to_vec();
-    // Intermediate centered values, projections and sums may exceed the final contrast's range.
-    let scales = crate::preparation::center_scaled(&mut centered, n_y)?;
     let mut vt_y = crate::zeroed(&[rank, n_y], "LBM-GLS eigen projections")?;
     linalg::multiply(
-        &pairs.vectors[..rank * n],
-        &centered,
+        &pairs.vectors[..rank * m],
+        rhs,
         &mut vt_y,
         rank,
-        n,
+        m,
         n_y,
         false,
     );
@@ -271,27 +351,16 @@ pub(super) fn apply_lbmgls_eigen_with_rank(
             *v *= inv_sqrt;
         }
     }
-    let mut out = crate::zeroed(&[n, n_y], "LBM-GLS output")?;
+    let mut out = crate::zeroed(&[m, n_y], "LBM-GLS output")?;
     linalg::multiply(
-        &pairs.vectors[..rank * n],
+        &pairs.vectors[..rank * m],
         &vt_y,
         &mut out,
-        n,
+        m,
         rank,
         n_y,
         true,
     );
-    center_columns(&mut out, n, n_y);
-    for row in out.chunks_exact_mut(n_y) {
-        for (value, scale) in row.iter_mut().zip(&scales) {
-            *value *= scale;
-        }
-    }
-    if out.iter().any(|v| !v.is_finite()) {
-        return Err(CoreError::numerical_accuracy(
-            "LBM-GLS whitening produced non-finite contrast entries",
-        ));
-    }
     Ok((out, rank))
 }
 

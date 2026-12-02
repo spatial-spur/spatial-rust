@@ -135,6 +135,45 @@ approximation seed.
 The [methods specification and support matrix][methods] describe the statistical
 scope, model requirements, geometry, and randomization.
 
+## Performance and memory scaling (0.7.0)
+
+The table below shows wall-clock time and isolated-process peak RSS (`ru_maxrss`)
+across all Spatial SPUR 0.7.0 commands at default settings on synthetic geographic
+`(lon, lat)` data (uniform over the contiguous US, one-regressor OLS `y ~ x`).
+Measured in Python (`CPython 3.11`, Rust 0.7.0 with Apple `Accelerate`, default
+multi-threaded workers) on an Apple M4 (10 cores, 24 GB RAM, macOS). Each cell
+ran in a fresh child process, whose Python/NumPy/Pandas/Statsmodels baseline RSS
+before calling Spatial SPUR was 153–155 MiB.
+
+| Command | N = 500 | N = 2,000 | N = 10,000 | N = 20,000 |
+| --- | ---: | ---: | ---: | ---: |
+| `scpc` | 0.068 s / 161 MiB | 0.28 s / 243 MiB | 6.54 s / 407 MiB | 29.23 s / 462 MiB |
+| `svptest` | 0.51 s / 199 MiB | 0.60 s / 264 MiB | 6.54 s / 480 MiB | 20.64 s / 665 MiB |
+| `svpscale` | 17.35 s / 444 MiB | 18.29 s / 483 MiB | 24.55 s / 538 MiB | 47.16 s / 661 MiB |
+| `spurtest (i0)` | 0.12 s / 204 MiB | 0.30 s / 254 MiB | 7.64 s / 215 MiB | 38.85 s / 258 MiB |
+| `spurtest (i1)` | 0.064 s / 182 MiB | 0.094 s / 234 MiB | 1.58 s / 215 MiB | 7.10 s / 255 MiB |
+| `spurtest (i0resid)` | 0.11 s / 210 MiB | 0.34 s / 255 MiB | 7.82 s / 214 MiB | 36.34 s / 260 MiB |
+| `spurtest (i1resid)` | 0.055 s / 182 MiB | 0.14 s / 234 MiB | 1.66 s / 218 MiB | 6.49 s / 258 MiB |
+| `spurhalflife` | 4.25 s / 210 MiB | 5.14 s / 255 MiB | 26.24 s / 199 MiB | 93.96 s / 246 MiB |
+| `spurtransform (lbmgls)` | 0.015 s / 162 MiB | 0.57 s / 257 MiB | 6.38 s / 439 MiB | 20.20 s / 736 MiB |
+| `spurtransform (nn)` | 0.002 s / 154 MiB | 0.004 s / 154 MiB | 0.008 s / 158 MiB | 0.030 s / 162 MiB |
+| `spur` | 0.42 s / 217 MiB | 2.60 s / 356 MiB | 34.17 s / 464 MiB | 142.41 s / 745 MiB |
+
+Default settings use `avc = 0.03` for `scpc`, `avc = 0.01` and auto-selected `q`
+for `svptest`/`svpscale` (`100,000` draws for `svpscale`), and `q = 15` with
+`100,000` simulation draws for `spurtest`, `spurhalflife`, and `spur`; under
+`method = "auto"`, `scpc`, `svptest`, and `svpscale` switch to 1,000-landmark ×
+20-sample Nyström approximation when the number of distinct sites `m >= 4,500`.
+For `N > 4,096`, `lbmgls` whitening switches automatically from full `N x N`
+eigendecomposition (`dsyevd_` on macOS/Accelerate; `faer` on Linux/Windows or
+under `--features portable`) to exact co-located site reduction (using reduced
+dense `m x m` eigendecomposition when distinct sites `m <= 4,096`) and
+matrix-free Hale–Higham–Trefethen rational quadrature (`~1e-11` relative
+accuracy) with Vecchia-preconditioned block-PCG above `4,096` distinct sites
+(raising a resource-limit error near the `1e-10` eigenvalue cutoff for `m > 4,096`),
+keeping every command across all 11 workflows under 750 MiB of total process RSS
+even at `N = 20,000`.
+
 ## Performance compared with the original packages
 
 The table shows median wall-clock seconds for the original package and the
