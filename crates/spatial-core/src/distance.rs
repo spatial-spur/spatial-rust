@@ -460,6 +460,14 @@ impl<'a> UnitDiameterGeometry<'a> {
         self.n
     }
 
+    pub(crate) fn dim(&self) -> usize {
+        self.distances.width
+    }
+
+    pub(crate) fn coordinates(&self) -> &[f64] {
+        self.distances.coordinates
+    }
+
     pub(crate) fn metric(&self) -> Metric {
         self.distances.metric()
     }

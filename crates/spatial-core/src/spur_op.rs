@@ -16,6 +16,7 @@ use crate::threads::{collect_mapped, run_with_threads, use_parallel};
 use crate::{checked_len, linalg, CoreError};
 
 pub mod halflife;
+mod lbmgls_iter;
 pub mod transform;
 
 pub use halflife::{
@@ -1491,27 +1492,39 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
     run_with_threads(req.nthreads, || {
         let design = prepare_resid_design(req.x_in, req.n, req.k_x, req.q)?;
         let geom = UnitDiameterGeometry::for_spur(req.coords, req.n, req.d, req.metric)?;
-        let mut sigdm_lbm = geom.sigma_lbm_dm()?;
-        // Solve the Brownian eigensystem once for both LBM inference and LBM-GLS whitening.
-        let decomposition = basis::dense_eigen(&mut sigdm_lbm, req.n, req.n)?;
-        drop(sigdm_lbm);
-        let lbm = prepare_lbm_basis(
-            &geom,
-            select_leading_subspace(
-                &decomposition.values,
-                &decomposition.vectors,
-                None,
+        let (lbm, transformed_vars, whitening_rank) = if req.n <= basis::DENSE_EIGEN_LIMIT {
+            let mut sigdm_lbm = geom.sigma_lbm_dm()?;
+            // Solve the Brownian eigensystem once for both LBM inference and LBM-GLS whitening.
+            let decomposition = basis::dense_eigen(&mut sigdm_lbm, req.n, req.n)?;
+            drop(sigdm_lbm);
+            let lbm = prepare_lbm_basis(
                 &geom,
-                req.q,
-            )?,
-        )?;
-        let (transformed_vars, whitening_rank) = apply_lbmgls_eigen_with_rank(
-            &decomposition,
-            req.n,
-            req.transform_vars,
-            req.n_transform_vars,
-        )?;
-        drop(decomposition);
+                select_leading_subspace(
+                    &decomposition.values,
+                    &decomposition.vectors,
+                    None,
+                    &geom,
+                    req.q,
+                )?,
+            )?;
+            let (transformed_vars, whitening_rank) = apply_lbmgls_eigen_with_rank(
+                &decomposition,
+                req.n,
+                req.transform_vars,
+                req.n_transform_vars,
+            )?;
+            drop(decomposition);
+            (lbm, transformed_vars, whitening_rank)
+        } else {
+            let lbm = prepare_lbm_basis(&geom, select_lbm_leading_basis(&geom, req.q)?)?;
+            let (transformed_vars, whitening_rank) = transform::run_lbmgls_whitening(
+                &geom,
+                req.transform_vars,
+                req.n_transform_vars,
+                Some(lbm.om_bm[0]),
+            )?;
+            (lbm, transformed_vars, whitening_rank)
+        };
 
         let i0_cal = prepare_i0_cal(&geom)?;
         let diagnostics =
