@@ -49,19 +49,24 @@ R CMD INSTALL spatialSpur_0.7.0.tar.gz
 
 ### Stata
 
-Use Stata 16 or newer on macOS (Apple Silicon or Intel). Stata selects the matching
-native plugin automatically:
+Use Stata 16 or newer on macOS (Apple Silicon or Intel), Windows (x64; untested in
+Stata), or Linux (x86-64; untested in Stata). Stata selects the matching native
+plugin automatically:
 
 ```stata
 net install spatial_spur, from("https://spatial-spur.github.io/stata") replace
 which spur
 ```
 
-For offline installation, download the [Apple Silicon bundle][stata-arm] or
-[Intel Mac bundle][stata-intel], unzip it, and point `from()` to the unzipped
-directory. To build from a checkout on macOS, Linux, or Windows, use the
-[Unix build script][stata-unix-build] or [Windows build script][stata-windows-build].
-See the [release checklist][build] for validation.
+For offline installation, download the [Apple Silicon bundle][stata-arm],
+[Intel Mac bundle][stata-intel], [Windows x64 bundle][stata-win] *(untested)*,
+or [Linux x86-64 bundle][stata-linux] *(untested)*, unzip it, and point
+`from()` to the unzipped directory. The Windows and Linux Stata plugins are
+compiled and symbol-checked in CI, but have not yet been runtime-tested inside a
+Windows or Linux Stata executable. To build from a checkout on macOS, Linux, or
+Windows, use the [Unix build script][stata-unix-build] or
+[Windows build script][stata-windows-build]. See the [release checklist][build]
+for validation.
 
 ## Fit once and supply the locations
 
@@ -277,6 +282,8 @@ The software is [MIT licensed][license]. The bundled example data carry
 [r-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatialSpur_0.7.0.tar.gz
 [stata-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-macos-arm64.zip
 [stata-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-macos-x86_64.zip
+[stata-win]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-windows-x86_64.zip
+[stata-linux]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-linux-x86_64.zip
 [stata-unix-build]: https://github.com/spatial-spur/spatial-rust/blob/main/scripts/build_stata_bundle.sh
 [stata-windows-build]: https://github.com/spatial-spur/spatial-rust/blob/main/crates/spatial-stata/build_windows.ps1
 [build]: https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md

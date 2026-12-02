@@ -56,8 +56,9 @@ Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yaml`, which:
 1. Verifies the tag matches all four crate `Cargo.toml` files and
    `r/spatialSpur/DESCRIPTION`.
 2. Builds all five Python ABI3 wheels, the Python sdist, the vendored offline R
-   source tarball (`< 5 MB`, `R CMD check --as-cran`), and the macOS Stata
-   bundles.
+   source tarball (`< 5 MB`, `R CMD check --as-cran`), and the Stata bundles for
+   macOS (ARM64 and Intel), Windows x64 (untested in Stata), and Linux x86-64
+   (untested in Stata).
 3. Publishes all assets plus `manifest.json` (from `scripts/release_manifest.py`)
    to the GitHub Release.
 4. Updates the `r-dist` branch with the self-contained vendored `spatialSpur`
