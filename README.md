@@ -176,24 +176,27 @@ even at `N = 20,000`.
 
 ## Performance compared with the original packages
 
-The table shows median wall-clock seconds for the pinned original packages and
-Spatial SPUR 0.7.0, with the speedup in parentheses. Both ran on the same Apple
-M4 Mac (`CPython 3.11.15`, `R 4.6.2`, `StataNow/SE 19.5`) using each version's
-default threading (without artificial single-thread caps). Each cell ran in an
-isolated child process, excluding imports, data loading, and the initial OLS
-regression for standalone SCPC.
+Each cell below reports median compute wall-clock time (`old → 0.7.0 s` with speedup
+in parentheses) on the first line and isolated-process peak RSS (`old → 0.7.0 MiB`
+via `ru_maxrss`) on the second line. Both ran on the same Apple M4 Mac
+(`CPython 3.11.15`, `R 4.6.2`, `StataNow/SE 19.5`) using each version's default
+threading (without artificial single-thread caps). Each cell ran in an isolated
+child process, excluding imports, data loading, and the initial OLS regression from
+the timed loop for standalone SCPC (while peak RSS captures full process memory
+including runtime startup overhead, and peak memory reached before cutoff on `>180 s`
+timeouts).
 
 | Workload | Python old → 0.7.0 | R old → 0.7.0 | Stata old → 0.7.0 |
 | --- | ---: | ---: | ---: |
-| Exact SCPC, 200 sites | 0.12 → 0.037 (3.22×) | 0.13 → 0.039 (3.33×) | 0.16 → 0.041 (4.00×) |
-| Exact SCPC, 1,000 sites | 0.50 → 0.12 (4.10×) | 1.05 → 0.12 (9.02×) | 0.99 → 0.14 (7.34×) |
-| Approximate SCPC, 4,500 sites | 8.16 → 1.62 (5.03×) | 55.11 → 1.95 (28.32×) | 41.06 → 1.87 (22.01×) |
-| Full SPUR workflow, 693 sites | 1.72 → 0.19 (8.83×) | 10.99 → 0.19 (56.67×) | 11.74 → 0.22 (54.34×) |
-| Half-life confidence set, 693 sites | 0.51 → 0.14 (3.65×) | 1.37 → 0.14 (10.06×) | 2.04 → 0.14 (14.85×) |
-| LBM-GLS transformation, 693 sites | 0.039 → 0.025 (1.53×) | 0.48 → 0.024 (19.83×) | 0.89 → 0.030 (29.53×) |
-| LBM-GLS transformation, 5,000 sites | 16.17 → 2.40 (6.75×) | >180 → 1.94 (>93.0×) | >180 → 2.01 (>89.5×) |
-| LBM-GLS transformation, 10,000 sites | 132.51 → 7.26 (18.24×) | >180 → 4.72 (>38.2×) | >180 → 4.73 (>38.1×) |
-| Full SPUR workflow, 5,000 sites | >180 → 9.96 (>18.1×) | >180 → 12.65 (>14.2×) | >180 → 10.48 (>17.2×) |
+| Exact SCPC, 200 sites | 0.12 → 0.037 s (3.22×)<br>130 → 156 MiB | 0.13 → 0.039 s (3.33×)<br>280 → 84 MiB | 0.16 → 0.041 s (4.00×)<br>195 → 193 MiB |
+| Exact SCPC, 1,000 sites | 0.50 → 0.12 s (4.10×)<br>182 → 187 MiB | 1.05 → 0.12 s (9.02×)<br>387 → 115 MiB | 0.99 → 0.14 s (7.34×)<br>230 → 226 MiB |
+| Approximate SCPC, 4,500 sites | 8.16 → 1.62 s (5.03×)<br>1,119 → 374 MiB | 55.11 → 1.95 s (28.32×)<br>2,062 → 306 MiB | 41.06 → 1.87 s (22.01×)<br>880 → 422 MiB |
+| Full SPUR workflow, 693 sites | 1.72 → 0.19 s (8.83×)<br>200 → 199 MiB | 10.99 → 0.19 s (56.67×)<br>443 → 120 MiB | 11.74 → 0.22 s (54.34×)<br>240 → 234 MiB |
+| Half-life confidence set, 693 sites | 0.51 → 0.14 s (3.65×)<br>194 → 182 MiB | 1.37 → 0.14 s (10.06×)<br>377 → 105 MiB | 2.04 → 0.14 s (14.85×)<br>221 → 215 MiB |
+| LBM-GLS transformation, 693 sites | 0.039 → 0.025 s (1.53×)<br>187 → 173 MiB | 0.48 → 0.024 s (19.83×)<br>171 → 95 MiB | 0.89 → 0.030 s (29.53×)<br>229 → 203 MiB |
+| LBM-GLS transformation, 5,000 sites | 16.17 → 2.40 s (6.75×)<br>1,586 → 351 MiB | >180 → 1.94 s (>93.0×)<br>1,371 → 248 MiB | >180 → 2.01 s (>89.5×)<br>971 → 374 MiB |
+| LBM-GLS transformation, 10,000 sites | 132.51 → 7.26 s (18.24×)<br>3,282 → 473 MiB | >180 → 4.72 s (>38.2×)<br>4,142 → 385 MiB | >180 → 4.73 s (>38.1×)<br>3,050 → 533 MiB |
+| Full SPUR workflow, 5,000 sites | >180 → 9.96 s (>18.1×)<br>2,431 → 482 MiB | >180 → 12.65 s (>14.2×)<br>3,346 → 399 MiB | >180 → 10.48 s (>17.2×)<br>1,036 → 534 MiB |
 
 The first six workloads ran one warmup plus three timed calls; the three large-`N`
 workloads used a 180-second per-cell timeout (`>180`) with one warmup plus three
@@ -205,9 +208,7 @@ at 4,500 sites. The 693-site SPUR cases used the contiguous-US commuting zones
 inference draws (`0.7.0` also drew `500` independent `nrep_tune` draws). The
 5,000- and 10,000-site cases used synthetic Euclidean data (`y ~ x1`) at default
 settings (`q = 15`, `100,000` simulation draws, `avc = 0.03`, `seed = 42`,
-`cvs = FALSE`; plus `100,000` tuning draws in `0.7.0`). Peak RSS stayed within
-248–534 MiB across all large-`N` `0.7.0` runs, whereas original large-`N` runs
-reached 1.0–4.1 GiB before finishing or hitting the 180-second limit.
+`cvs = FALSE`; plus `100,000` tuning draws in `0.7.0`).
 
 The original versions are pinned at the revisions below:
 
