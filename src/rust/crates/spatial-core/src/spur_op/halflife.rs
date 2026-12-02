@@ -1,0 +1,1566 @@
+//! 0.6.0 SPUR half-life point-null test, uniform log-h grid, and 20-step t-bisection.
+
+use super::{
+    center_columns, factor_omega_spectral, prepare_y_projections, select_lbm_leading_basis,
+    shape_frob_distance, squared_column_norms, SpectralFactor, UnitDiameterGeometry,
+    SHAPE_FROB_TOL, TILE_COLS,
+};
+use crate::contract::{
+    accept_halflife_level, halflife_level_unattainable, AdvisoryFlags, BasisMetadata, BypassReason,
+    DistanceUnits, DrawProvenance, HalfLifeStatus,
+};
+use crate::covariance::Kernel;
+use crate::distance::Metric;
+use crate::rng::{
+    draw_standard_normal_matrix, validate_and_normalize_draws, OwnedHalfLifeDraws, RngStream,
+};
+use crate::threads::{check_native_process, collect_mapped, run_with_threads, use_parallel};
+use crate::{linalg, CoreError};
+use rayon::prelude::*;
+use std::collections::BTreeMap;
+
+pub(super) const MAX_HALFLIFE_TILE_BYTES: usize = 4 * 1024 * 1024;
+const HALFLIFE_MAX_PANELS: usize = 64;
+const HALFLIFE_QUADRATURE_ORDER: usize = 10;
+const HALFLIFE_MIN_D_EXPONENT: i32 = -58;
+const HALFLIFE_PROBES_PER_DOUBLING: f64 = 8.0;
+const HALFLIFE_H_MAX: f64 = 1e6;
+const HALFLIFE_BISECTION_STEPS: usize = 20;
+
+#[derive(Clone, Copy, Debug)]
+pub enum HalfLifeDraws<'a> {
+    Seeded { seed: u32, b: usize },
+    Supplied { emat: &'a [f64], b: usize },
+}
+
+/// Canonical 0.6.0 half-life confidence-set request (seeded or supplied draws).
+#[derive(Clone, Copy, Debug)]
+pub struct SpurHalfLifeRequest<'a> {
+    pub coords: &'a [f64],
+    pub n: usize,
+    pub d: usize,
+    pub metric: Metric,
+    pub y: &'a [f64],
+    pub draws: HalfLifeDraws<'a>,
+    pub q: usize,
+    pub level: f64,
+    pub nthreads: Option<usize>,
+}
+
+/// Canonical 0.6.0 stateless point-null test request for `h0` (normalized by sample diameter).
+#[derive(Clone, Copy, Debug)]
+pub struct SpurHalfLifePointRequest<'a> {
+    pub coords: &'a [f64],
+    pub n: usize,
+    pub d: usize,
+    pub metric: Metric,
+    pub y: &'a [f64],
+    pub draws: HalfLifeDraws<'a>,
+    pub q: usize,
+    pub h0_norm: f64,
+    pub level: f64,
+    pub nthreads: Option<usize>,
+}
+
+/// Owned half-life inputs shared by the native host adapters.
+pub struct OwnedSpurHalfLifeRequest {
+    pub coords: Vec<f64>,
+    pub n: usize,
+    pub d: usize,
+    pub metric: Metric,
+    pub y: Vec<f64>,
+    pub draws: OwnedHalfLifeDraws,
+    pub q: usize,
+    pub level: f64,
+    pub nthreads: Option<usize>,
+}
+
+impl OwnedSpurHalfLifeRequest {
+    pub fn confidence_set(&self) -> Result<SpurHalfLifeOutput, CoreError> {
+        run_spur_halflife(&SpurHalfLifeRequest {
+            coords: &self.coords,
+            n: self.n,
+            d: self.d,
+            metric: self.metric,
+            y: &self.y,
+            draws: self.draws.as_borrowed(),
+            q: self.q,
+            level: self.level,
+            nthreads: self.nthreads,
+        })
+    }
+
+    /// Test a half-life in sample diameters when normalized, or in physical units otherwise.
+    pub fn test_point(
+        &self,
+        h0: f64,
+        normalized: bool,
+    ) -> Result<SpurHalfLifePointOutput, CoreError> {
+        run_spur_halflife_point_in_units(
+            &SpurHalfLifePointRequest {
+                coords: &self.coords,
+                n: self.n,
+                d: self.d,
+                metric: self.metric,
+                y: &self.y,
+                draws: self.draws.as_borrowed(),
+                q: self.q,
+                h0_norm: h0,
+                level: self.level,
+                nthreads: self.nthreads,
+            },
+            normalized,
+        )
+    }
+}
+
+crate::contract::labeled_enum! {
+    #[repr(u32)]
+    HalfLifeTraceStage {
+        EndpointZero = 0 => "endpoint_zero",
+        InitialGrid = 1 => "initial_grid",
+        EndpointInf = 2 => "endpoint_inf",
+        Bisection = 3 => "bisection",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HalfLifeTraceEntry {
+    pub t: f64,
+    pub h_norm: f64,
+    pub h_phys: f64,
+    pub exceedance_count: Option<usize>,
+    pub b_draws: usize,
+    pub pvalue: Option<f64>,
+    pub accepted: bool,
+    pub stage: HalfLifeTraceStage,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HalfLifeBracket {
+    pub initial_t_lo: f64,
+    pub initial_t_hi: f64,
+    pub final_t_lo: f64,
+    pub final_t_hi: f64,
+    pub h_lo_norm: f64,
+    pub h_hi_norm: f64,
+    pub h_lo_phys: f64,
+    pub h_hi_phys: f64,
+    pub left_accepted: bool,
+    pub bisection_steps: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HalfLifeComponent {
+    pub t_lo: f64,
+    pub t_hi: f64,
+    pub h_lo_norm: f64,
+    pub h_hi_norm: f64,
+    pub h_lo_phys: f64,
+    pub h_hi_phys: f64,
+    pub lower_is_zero: bool,
+    pub lower_closed: bool,
+    pub upper_is_inf: bool,
+    pub upper_inf_from_overflow: bool,
+    pub upper_closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HalfLifeEndpointState {
+    pub evaluated: bool,
+    pub bypass_reason: BypassReason,
+    pub has_count: bool,
+    pub exceedance_count: Option<usize>,
+    pub b_draws: usize,
+    pub pvalue: Option<f64>,
+    pub accepted: bool,
+    pub bound_is_extreme: bool,
+    pub inf_from_overflow: bool,
+    pub endpoint_closed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpurHalfLifePointOutput {
+    pub h0_norm: f64,
+    pub h0_phys: f64,
+    pub t0: f64,
+    pub has_count: bool,
+    pub exceedance_count: Option<usize>,
+    pub b_draws: usize,
+    pub pvalue: f64,
+    pub accepted: bool,
+    pub level: f64,
+    pub diameter: f64,
+    pub distance_units: DistanceUnits,
+    pub quadrature_panels: usize,
+    pub quadrature_nodes: usize,
+    pub basis_metadata: BasisMetadata,
+    pub draw_provenance: DrawProvenance,
+    pub bypass_reason: BypassReason,
+    pub advisory_flags: AdvisoryFlags,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpurHalfLifeOutput {
+    pub max_dist: f64,
+    pub tied: bool,
+    pub all_directions: bool,
+    // ---- 0.6.0 canonical confidence-set & audit metadata ----
+    pub status: HalfLifeStatus,
+    pub level: f64,
+    pub distance_units: DistanceUnits,
+    pub quadrature_panels: usize,
+    pub quadrature_nodes: usize,
+    pub basis_metadata: BasisMetadata,
+    pub draw_provenance: DrawProvenance,
+    pub exact_zero: HalfLifeEndpointState,
+    pub exact_inf: HalfLifeEndpointState,
+    pub component_details: Vec<HalfLifeComponent>,
+    pub trace: Vec<HalfLifeTraceEntry>,
+    pub brackets: Vec<HalfLifeBracket>,
+    pub advisory_flags: AdvisoryFlags,
+}
+
+impl SpurHalfLifeOutput {
+    pub fn component_bounds(&self, normdist: bool) -> Vec<[f64; 2]> {
+        self.component_details
+            .iter()
+            .map(|c| {
+                if normdist {
+                    [c.h_lo_norm, c.h_hi_norm]
+                } else {
+                    [c.h_lo_phys, c.h_hi_phys]
+                }
+            })
+            .collect()
+    }
+
+    pub fn initial_grid(&self, normdist: bool) -> (Vec<f64>, Vec<f64>) {
+        self.trace
+            .iter()
+            .filter(|e| e.stage != HalfLifeTraceStage::Bisection)
+            .map(|e| {
+                (
+                    if normdist { e.h_norm } else { e.h_phys },
+                    e.pvalue.unwrap_or(f64::NAN),
+                )
+            })
+            .unzip()
+    }
+
+    /// Resolve numeric endpoint bounds and the corresponding advisories in the requested units.
+    pub fn resolved_endpoints(
+        &self,
+        normdist: bool,
+    ) -> (HalfLifeEndpointState, HalfLifeEndpointState, AdvisoryFlags) {
+        let mut zero = self.exact_zero;
+        let mut inf = self.exact_inf;
+        if !normdist {
+            zero.bound_is_extreme |= self
+                .component_details
+                .first()
+                .is_some_and(|c| c.h_lo_phys == 0.0);
+            inf.bound_is_extreme |= inf.inf_from_overflow;
+        }
+        let mut flags = self.advisory_flags;
+        if (zero.bound_is_extreme && !zero.accepted) || (inf.bound_is_extreme && !inf.accepted) {
+            flags.insert(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT);
+        }
+        (zero, inf, flags)
+    }
+
+    pub fn resolved_inf(&self, normdist: bool) -> (HalfLifeEndpointState, AdvisoryFlags) {
+        let (_, inf, flags) = self.resolved_endpoints(normdist);
+        (inf, flags)
+    }
+}
+
+#[inline(always)]
+pub(super) fn half_power(x: f64, q: usize) -> f64 {
+    let mut m = q >> 1;
+    let mut acc = 1.0_f64;
+    let mut base = x;
+    while m > 0 {
+        if (m & 1) != 0 {
+            acc *= base;
+        }
+        base *= base;
+        m >>= 1;
+    }
+    if (q & 1) != 0 {
+        acc *= x.sqrt();
+    }
+    acc
+}
+
+pub(super) fn halflife_tile_size(
+    q: usize,
+    p_pairs: usize,
+    n_alternatives: usize,
+    nrep: usize,
+) -> (usize, bool) {
+    let base_per_draw = 2 * q;
+    let budget = MAX_HALFLIFE_TILE_BYTES / size_of::<f64>();
+    let packed_width = base_per_draw + p_pairs + n_alternatives + 2;
+    let packed = p_pairs <= budget / n_alternatives && packed_width <= budget;
+    let per_draw = if packed { packed_width } else { base_per_draw };
+    ((budget / per_draw).clamp(1, TILE_COLS).min(nrep), packed)
+}
+
+struct HalfLifeScratch {
+    tile_e: Vec<f64>,
+    e_tile: Vec<f64>,
+    u_tile: Vec<f64>,
+    q_tile: Vec<f64>,
+    sum_ha_over_ho: Vec<f64>,
+    col_sq: Vec<f64>,
+    xc_obs: Vec<f64>,
+    log_ha: Vec<f64>,
+    det_ratios: Vec<f64>,
+}
+
+impl HalfLifeScratch {
+    fn new(q: usize, n_alternatives: usize, max_tile: usize, packed_pairs: Option<usize>) -> Self {
+        Self {
+            tile_e: vec![0.0; q * max_tile],
+            e_tile: vec![0.0; q * max_tile],
+            u_tile: vec![0.0; packed_pairs.unwrap_or(0) * max_tile],
+            q_tile: vec![0.0; packed_pairs.map_or(0, |_| n_alternatives * max_tile)],
+            sum_ha_over_ho: vec![0.0; packed_pairs.map_or(0, |_| max_tile)],
+            col_sq: vec![0.0; packed_pairs.map_or(0, |_| max_tile)],
+            xc_obs: vec![0.0; q],
+            log_ha: vec![0.0; n_alternatives],
+            det_ratios: vec![0.0; n_alternatives],
+        }
+    }
+}
+
+pub(super) fn halflife_cancellation_bound(matrix: &[f64], p_pairs: usize) -> f64 {
+    let scale = matrix.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let scaled_frobenius = linalg::norm_in_scaled_units(matrix.iter().copied(), scale);
+    scale * (8.0e5 * f64::EPSILON * (p_pairs as f64) * scaled_frobenius)
+}
+
+#[inline(always)]
+pub(super) fn add_halflife_likelihood_terms(
+    sum: &mut [f64],
+    forms: &[f64],
+    inv_norms: &[f64],
+    determinant_ratio: f64,
+    power: impl Fn(f64) -> f64,
+) {
+    for ((total, &form), &inv_norm) in sum.iter_mut().zip(forms).zip(inv_norms) {
+        let denominator = power(form * inv_norm);
+        let term = if denominator <= f64::MIN_POSITIVE.recip() {
+            determinant_ratio * denominator.recip()
+        } else {
+            f64::NAN
+        };
+        *total += term;
+    }
+}
+
+pub(super) fn quadratic_form_from_sym_factor(
+    sym_inv_sqrt: &[f64],
+    draws: &[f64],
+    cols: usize,
+    c: usize,
+) -> Result<f64, CoreError> {
+    let q = draws.len() / cols;
+    let form: f64 = sym_inv_sqrt
+        .chunks_exact(q)
+        .map(|row| {
+            (0..q)
+                .map(|j| row[j] * draws[j * cols + c])
+                .sum::<f64>()
+                .powi(2)
+        })
+        .sum();
+    if !form.is_finite() || form <= 0.0 {
+        return Err(CoreError::degenerate(
+            "half-life simulation draw has an invalid covariance quadratic form",
+        ));
+    }
+    Ok(form)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn halflife_log_draw_sum(
+    alternatives: &[HalfLifeAlternative],
+    packed_forms: &[f64],
+    draws: &[f64],
+    cols: usize,
+    c: usize,
+    q: f64,
+    log_null_density: f64,
+    log_ha: &mut [f64],
+) -> Result<f64, CoreError> {
+    for (j, ha) in alternatives.iter().enumerate() {
+        let form = if packed_forms.is_empty() {
+            quadratic_form_from_sym_factor(&ha.sym_inv_sqrt, draws, cols, c)?
+        } else {
+            packed_forms[j * cols + c]
+        };
+        log_ha[j] = ha.weighted_log_det - 0.5 * q * form.ln();
+    }
+    Ok(linalg::log_sum_exp(log_ha.iter().copied()) - log_null_density)
+}
+
+fn observed_log_penalty(
+    factor: &SpectralFactor,
+    projected: &[f64],
+    whitened: &mut [f64],
+) -> Result<f64, CoreError> {
+    let q = whitened.len();
+    linalg::multiply(&factor.sym_inv_sqrt, projected, whitened, q, q, 1, false);
+    let squared_norm: f64 = whitened.iter().map(|&v| v * v).sum();
+    if !squared_norm.is_finite() || squared_norm <= 0.0 {
+        return Err(CoreError::degenerate(
+            "projected SPUR vector has zero quadratic form",
+        ));
+    }
+    Ok(0.5 * q as f64 * squared_norm.ln())
+}
+
+fn half_life_quadrature_preflight(
+    min_distance: f64,
+    diameter: f64,
+) -> Result<(f64, usize), CoreError> {
+    if !min_distance.is_finite() || min_distance <= 0.0 {
+        return Err(CoreError::numerical_accuracy(
+            "invalid minimum normalized distance for half-life quadrature",
+        ));
+    }
+    // Halve in distance units so the diagnostic count is accurate even when
+    // the first half-life panel would underflow in binary64.
+    let mut first_distance = 32.0 / 512.0;
+    let mut panels = 10;
+    while first_distance > min_distance {
+        first_distance *= 0.5;
+        panels += 1;
+    }
+    if panels > HALFLIFE_MAX_PANELS {
+        let min_allowed = 2.0_f64.powi(HALFLIFE_MIN_D_EXPONENT);
+        return Err(CoreError::resource_limit("half-life quadrature exceeds 64-panel cap").with_message(format!(
+            "Half-life quadrature requires d_min_norm >= 2^{HALFLIFE_MIN_D_EXPONENT} (~{min_allowed:.3e}); got d_min_norm={min_distance:.3e} (diameter={diameter:.3e}, required panels={panels}, cap={HALFLIFE_MAX_PANELS})."
+        )));
+    }
+    Ok((first_distance / 32.0, panels))
+}
+
+/// Composite ten-point Gauss--Legendre quadrature for uniform half-life on `[0, 1]`,
+/// enforcing the normative 64-panel cap (`d_min_norm >= 2^-58`) at preflight (`§4`).
+pub(super) fn half_life_mixture_checked(
+    min_distance: f64,
+    diameter: f64,
+) -> Result<(Vec<f64>, Vec<f64>, usize), CoreError> {
+    // Keep these coefficients fixed so near-tied Monte Carlo ranks stay reproducible.
+    const NEGATIVE_RULE: [(f64, f64); HALFLIFE_QUADRATURE_ORDER / 2] = [
+        (-0.9739065285171717, 0.06667134430868787),
+        (-0.8650633666889844, 0.14945134915058075),
+        (-0.6794095682990244, 0.2190863625159821),
+        (-0.4333953941292472, 0.2692667193099964),
+        (-0.1488743389816312, 0.295524224714753),
+    ];
+    let (mut right, panels) = half_life_quadrature_preflight(min_distance, diameter)?;
+    let rule = NEGATIVE_RULE
+        .iter()
+        .copied()
+        .chain(NEGATIVE_RULE.iter().rev().map(|&(x, w)| (-x, w)));
+    let mut half_lives = Vec::with_capacity(HALFLIFE_QUADRATURE_ORDER * panels);
+    let mut masses = Vec::with_capacity(HALFLIFE_QUADRATURE_ORDER * panels);
+    let mut left = 0.0;
+    for _ in 0..panels {
+        let half_width = (right - left) * 0.5;
+        for (node, weight) in rule.clone() {
+            half_lives.push(left + half_width * (1.0 + node));
+            masses.push(half_width * weight);
+        }
+        left = right;
+        right *= 2.0;
+    }
+    Ok((half_lives, masses, panels))
+}
+
+/// 0.6.0 uniform log-`h` initial grid (`§5.2`):
+/// `{0} U { h_min * (h_max / h_min)^(k/M) : k = 0..M } U {inf}` mapped to `t = h/(1+h)`,
+/// with `h_min = d_min / 32`, `h_max = 10^6`, `M = ceil(8 * log2(h_max / h_min))` (`<= 664`).
+pub(super) fn half_life_search_grid_060(
+    min_distance: f64,
+) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
+    let h_min = min_distance / 32.0;
+    let h_max = HALFLIFE_H_MAX;
+    if !h_min.is_finite() || h_min <= 0.0 || h_min >= h_max {
+        return Err(CoreError::numerical_accuracy(
+            "invalid half-life initial grid endpoints",
+        ));
+    }
+    let m_f = (HALFLIFE_PROBES_PER_DOUBLING * (h_max / h_min).log2()).ceil();
+    let m = m_f as usize;
+    let log_lo = h_min.ln();
+    let log_hi = h_max.ln();
+    let span = log_hi - log_lo;
+
+    let mut t_grid = Vec::with_capacity(m + 3);
+    let mut h_grid = Vec::with_capacity(m + 3);
+    t_grid.push(0.0);
+    h_grid.push(0.0);
+    for k in 0..=m {
+        let h = if k == 0 {
+            h_min
+        } else if k == m {
+            h_max
+        } else {
+            (log_lo + (k as f64 / m as f64) * span).exp()
+        };
+        let t = h / (1.0 + h);
+        if let Some(&prev_t) = t_grid.last() {
+            if t <= prev_t || t >= 1.0 {
+                return Err(CoreError::numerical_accuracy(
+                    "half-life initial grid failed strict monotonicity in t",
+                ));
+            }
+        }
+        t_grid.push(t);
+        h_grid.push(h);
+    }
+    t_grid.push(1.0);
+    h_grid.push(f64::INFINITY);
+    Ok((t_grid, h_grid))
+}
+
+fn canonical_h_bits(h_norm: f64) -> u64 {
+    if h_norm == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        h_norm.to_bits()
+    }
+}
+
+// For informative designs, each endpoint has a pending factor or cached count.
+pub(super) fn half_life_covariances_from_h(
+    geom: &UnitDiameterGeometry<'_>,
+    mr: &[f64],
+    q: usize,
+    half_lives_norm: &[f64],
+) -> Result<Vec<f64>, CoreError> {
+    let kernels: Vec<_> = half_lives_norm
+        .iter()
+        .map(|&h| {
+            debug_assert!(h.is_finite() && h > 0.0);
+            if h <= geom.d_min_norm {
+                Kernel::HalfLifeShort(h)
+            } else {
+                Kernel::HalfLifeDirect(h)
+            }
+        })
+        .collect();
+    geom.projected_kernels(&kernels, mr, q)
+}
+
+struct PreparedDrawsHL {
+    emat: Vec<f64>,
+    emat_sq: Vec<f64>,
+    emat_inv: Vec<f64>,
+    provenance: DrawProvenance,
+}
+
+fn validate_halflife_level(level: f64) -> Result<(), CoreError> {
+    if !level.is_finite() || level <= 0.0 || level >= 1.0 {
+        return Err(CoreError::invalid_input(
+            "confidence level must lie strictly in (0, 1)",
+        ));
+    }
+    Ok(())
+}
+
+fn t_to_h(t: f64) -> f64 {
+    t / (1.0 - t)
+}
+
+fn make_component(
+    t_lo: f64,
+    t_hi: f64,
+    lower_closed: bool,
+    upper_closed: bool,
+    diameter: f64,
+) -> HalfLifeComponent {
+    let h_lo_norm = t_to_h(t_lo);
+    let h_hi_norm = t_to_h(t_hi);
+    let h_lo_phys = h_lo_norm * diameter;
+    let h_hi_phys = h_hi_norm * diameter;
+    let upper_is_inf = t_hi >= 1.0;
+    HalfLifeComponent {
+        t_lo,
+        t_hi,
+        h_lo_norm,
+        h_hi_norm,
+        h_lo_phys,
+        h_hi_phys,
+        lower_is_zero: t_lo == 0.0,
+        lower_closed,
+        upper_is_inf,
+        upper_inf_from_overflow: !upper_is_inf && h_hi_phys.is_infinite(),
+        upper_closed,
+    }
+}
+
+fn bypass_halflife_output(
+    level: f64,
+    geom: &UnitDiameterGeometry<'_>,
+    panels: usize,
+    basis_metadata: BasisMetadata,
+    draw_provenance: DrawProvenance,
+    bypass_reason: BypassReason,
+) -> SpurHalfLifeOutput {
+    let (status, pvalue, advisory) = match bypass_reason {
+        BypassReason::UninformativeWithinProfile => (
+            HalfLifeStatus::UninformativeWithinProfile,
+            Some(1.0),
+            Some(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE),
+        ),
+        BypassReason::UnattainableRankLevel => (HalfLifeStatus::UnattainableRankLevel, None, None),
+        BypassReason::None => unreachable!("bypassed half-life evaluation requires a reason"),
+    };
+    let diameter = geom.diameter;
+    let bypass = HalfLifeEndpointState {
+        evaluated: false,
+        bypass_reason,
+        has_count: false,
+        exceedance_count: None,
+        b_draws: draw_provenance.b_inference,
+        pvalue,
+        accepted: true,
+        bound_is_extreme: true,
+        inf_from_overflow: false,
+        endpoint_closed: true,
+    };
+    SpurHalfLifeOutput {
+        max_dist: diameter,
+        tied: basis_metadata.retained_tie_count > 0,
+        all_directions: basis_metadata.all_positive_directions_used.unwrap_or(false),
+        status,
+        level,
+        distance_units: geom.metric().distance_units(),
+        quadrature_panels: panels,
+        quadrature_nodes: HALFLIFE_QUADRATURE_ORDER * panels,
+        basis_metadata,
+        draw_provenance,
+        exact_zero: bypass,
+        exact_inf: bypass,
+        component_details: vec![make_component(0.0, 1.0, true, true, diameter)],
+        trace: Vec::new(),
+        brackets: Vec::new(),
+        advisory_flags: AdvisoryFlags::for_basis(&basis_metadata).with(advisory.unwrap_or(0)),
+    }
+}
+
+struct HalfLifeAlternative {
+    sym_inv_sqrt: Vec<f64>,
+    weight: f64,
+    log_inv_sqrt_det: f64,
+    weighted_log_det: f64,
+}
+
+/// Reusable prepared half-life evaluator separating geometry/basis/mixture construction
+/// from point-null or grid evaluations (`spec/0.6.0/half-life-and-transforms.md` §6).
+pub struct PreparedHalfLife<'a> {
+    geom: UnitDiameterGeometry<'a>,
+    basis_metadata: BasisMetadata,
+    mr: Vec<f64>,
+    p_vec: Vec<f64>,
+    draws: PreparedDrawsHL,
+    panels: usize,
+    alternatives: Vec<HalfLifeAlternative>,
+    log_alt_observed: f64,
+    w_ha: Vec<f64>,
+    cancellation_scale: Vec<f64>,
+    max_tile: usize,
+    uninformative_within_profile: bool,
+    // Reuse factors from preparation's shape comparison until their counts are cached.
+    pending_factors: BTreeMap<u64, SpectralFactor>,
+    point_cache: BTreeMap<u64, usize>,
+    #[cfg(test)]
+    evaluations_performed: usize,
+}
+
+enum ValidatedDrawsHL {
+    Seeded { seed: u32, b: usize },
+    Supplied { emat: Vec<f64>, emat_sq: Vec<f64> },
+}
+
+impl ValidatedDrawsHL {
+    fn provenance(&self) -> DrawProvenance {
+        let (seed, b_inference) = match self {
+            Self::Seeded { seed, b } => (Some(*seed), *b),
+            Self::Supplied { emat_sq, .. } => (None, emat_sq.len()),
+        };
+        DrawProvenance {
+            source_is_seeded: seed.is_some(),
+            seed,
+            b_inference,
+            b_tuning: None,
+        }
+    }
+
+    fn into_prepared(self, q: usize) -> Result<PreparedDrawsHL, CoreError> {
+        let provenance = self.provenance();
+        let (emat, emat_sq) = match self {
+            Self::Seeded { seed, b } => {
+                let emat = draw_standard_normal_matrix(q, b, seed, RngStream::SpurHalfLife)?;
+                let emat_sq = squared_column_norms(&emat, b);
+                (emat, emat_sq)
+            }
+            Self::Supplied { emat, emat_sq } => (emat, emat_sq),
+        };
+        Ok(PreparedDrawsHL {
+            emat_inv: emat_sq.iter().map(|v| v.recip()).collect(),
+            emat,
+            emat_sq,
+            provenance,
+        })
+    }
+}
+
+struct ValidatedHalfLife<'a> {
+    geom: UnitDiameterGeometry<'a>,
+    basis_r: Vec<f64>,
+    basis_metadata: BasisMetadata,
+    p_vec: Vec<f64>,
+    validated_draws: ValidatedDrawsHL,
+}
+
+fn validate_halflife_eligibility<'a>(
+    coords: &'a [f64],
+    n: usize,
+    d: usize,
+    metric: Metric,
+    y: &[f64],
+    draws_spec: HalfLifeDraws<'_>,
+    q: usize,
+) -> Result<ValidatedHalfLife<'a>, CoreError> {
+    if q < 2 || q >= n || q > 100 {
+        return Err(CoreError::invalid_input("invalid half-life q dimension"));
+    }
+    if y.len() != n || y.iter().any(|v| !v.is_finite()) {
+        return Err(CoreError::invalid_input(
+            "response y must have length n with finite values",
+        ));
+    }
+    let (ymn, ymx) = y
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| {
+            (a.min(v), b.max(v))
+        });
+    if ymx == ymn {
+        return Err(CoreError::degenerate(
+            "response y is constant; half-life inference requires variation in y",
+        ));
+    }
+
+    let validated_draws = match draws_spec {
+        HalfLifeDraws::Seeded { seed, b } => {
+            if b == 0 {
+                return Err(CoreError::invalid_input(
+                    "half-life draw count B must be at least 1",
+                ));
+            }
+            ValidatedDrawsHL::Seeded { seed, b }
+        }
+        HalfLifeDraws::Supplied { emat, b } => {
+            let (emat, emat_sq) =
+                validate_and_normalize_draws(emat, q, b, 1, "half-life simulation draws")?;
+            ValidatedDrawsHL::Supplied { emat, emat_sq }
+        }
+    };
+
+    let geom = UnitDiameterGeometry::for_spur(coords, n, d, metric)?;
+    half_life_quadrature_preflight(geom.d_min_norm, geom.diameter)?;
+    let (basis_r, basis_metadata) = select_lbm_leading_basis(&geom, q)?;
+    let p_vec = prepare_y_projections(y, n, 1, &basis_r, q, None)?;
+    Ok(ValidatedHalfLife {
+        geom,
+        basis_r,
+        basis_metadata,
+        p_vec,
+        validated_draws,
+    })
+}
+
+fn factor_omegas(oms: &[f64], q: usize) -> Result<Vec<SpectralFactor>, CoreError> {
+    let width = q * q;
+    collect_mapped(0..oms.len() / width, use_parallel(), |i| {
+        factor_omega_spectral(&oms[i * width..(i + 1) * width], q)
+    })
+}
+
+impl<'a> PreparedHalfLife<'a> {
+    #[cfg(test)]
+    pub(crate) fn evaluations_performed(&self) -> usize {
+        self.evaluations_performed
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_factor_count(&self) -> usize {
+        self.pending_factors.len()
+    }
+
+    pub fn prepare(
+        coords: &'a [f64],
+        n: usize,
+        d: usize,
+        metric: Metric,
+        y: &'a [f64],
+        draws_spec: HalfLifeDraws<'a>,
+        q: usize,
+    ) -> Result<Self, CoreError> {
+        check_native_process()?;
+        let v = validate_halflife_eligibility(coords, n, d, metric, y, draws_spec, q)?;
+        Self::prepare_validated(v)
+    }
+
+    fn prepare_validated(validated: ValidatedHalfLife<'a>) -> Result<Self, CoreError> {
+        let ValidatedHalfLife {
+            geom,
+            basis_r: mut mr,
+            basis_metadata,
+            p_vec,
+            validated_draws,
+        } = validated;
+        let q = basis_metadata.q_effective;
+        let draws = validated_draws.into_prepared(q)?;
+        let n = geom.n();
+        let (half_lives, weights, panels) =
+            half_life_mixture_checked(geom.d_min_norm, geom.diameter)?;
+
+        center_columns(&mut mr, n, q);
+
+        // Check uninformative within profile over endpoints + mixture nodes.
+        let om_zero = geom.independence_limit(&mr, q)?;
+        let om_zero_f = factor_omega_spectral(&om_zero, q)?;
+        let om_inf = geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
+        let om_inf_f = factor_omega_spectral(&om_inf, q)?;
+
+        let om_ha = half_life_covariances_from_h(&geom, &mr, q, &half_lives)?;
+        let ha_factors = factor_omegas(&om_ha, q)?;
+
+        let mut pending_factors = BTreeMap::new();
+        let cheap_informative = shape_frob_distance(&om_zero_f.shape, &om_inf_f.shape)
+            > SHAPE_FROB_TOL
+            || ha_factors
+                .iter()
+                .any(|ha| shape_frob_distance(&om_zero_f.shape, &ha.shape) > SHAPE_FROB_TOL);
+        let informative = if cheap_informative {
+            true
+        } else {
+            let (_, h_init) = half_life_search_grid_060(geom.d_min_norm)?;
+            let finite_init = &h_init[1..h_init.len() - 1];
+            let grid_factors = factor_omegas(
+                &half_life_covariances_from_h(&geom, &mr, q, finite_init)?,
+                q,
+            )?;
+            let any_info = grid_factors
+                .iter()
+                .any(|f| shape_frob_distance(&om_zero_f.shape, &f.shape) > SHAPE_FROB_TOL);
+            if any_info {
+                pending_factors.extend(
+                    finite_init
+                        .iter()
+                        .copied()
+                        .map(canonical_h_bits)
+                        .zip(grid_factors),
+                );
+            }
+            any_info
+        };
+        if informative {
+            pending_factors.insert(canonical_h_bits(0.0), om_zero_f);
+            pending_factors.insert(canonical_h_bits(f64::INFINITY), om_inf_f);
+        }
+
+        let n_alternatives = weights.len();
+        let mut xc = vec![0.0_f64; q];
+        let mut ha_x_log = Vec::with_capacity(n_alternatives);
+        let mut alternatives = Vec::with_capacity(n_alternatives);
+        for (ha, weight) in ha_factors.into_iter().zip(weights) {
+            let weighted_log_det = weight.ln() + ha.log_inv_sqrt_det;
+            ha_x_log.push(weighted_log_det - observed_log_penalty(&ha, &p_vec, &mut xc)?);
+            alternatives.push(HalfLifeAlternative {
+                sym_inv_sqrt: ha.sym_inv_sqrt,
+                weight,
+                log_inv_sqrt_det: ha.log_inv_sqrt_det,
+                weighted_log_det,
+            });
+        }
+
+        let p_pairs = q * (q + 1) / 2;
+        let (max_tile, packed) =
+            halflife_tile_size(q, p_pairs, n_alternatives, draws.provenance.b_inference);
+        let mut w_ha = Vec::new();
+        let mut cancellation_scale = Vec::new();
+        if packed {
+            w_ha.resize(n_alternatives * p_pairs, 0.0);
+            let mut precision = vec![0.0_f64; q * q];
+            for (j, ha) in alternatives.iter().enumerate() {
+                linalg::multiply(
+                    &ha.sym_inv_sqrt,
+                    &ha.sym_inv_sqrt,
+                    &mut precision,
+                    q,
+                    q,
+                    q,
+                    true,
+                );
+                let mut kp = 0usize;
+                for b in 0..q {
+                    for a in 0..=b {
+                        let val = precision[a * q + b];
+                        w_ha[j * p_pairs + kp] = if a == b { val } else { 2.0 * val };
+                        kp += 1;
+                    }
+                }
+                cancellation_scale.push(halflife_cancellation_bound(&precision, p_pairs));
+            }
+        }
+
+        Ok(Self {
+            geom,
+            basis_metadata,
+            mr,
+            p_vec,
+            draws,
+            panels,
+            alternatives,
+            log_alt_observed: linalg::log_sum_exp(ha_x_log.iter().copied()),
+            w_ha,
+            cancellation_scale,
+            max_tile,
+            uninformative_within_profile: !informative,
+            pending_factors,
+            point_cache: BTreeMap::new(),
+            #[cfg(test)]
+            evaluations_performed: 0,
+        })
+    }
+
+    fn eval_null_factor(
+        &self,
+        scratch: &mut HalfLifeScratch,
+        ho: &SpectralFactor,
+    ) -> Result<usize, CoreError> {
+        let q = self.basis_metadata.q_effective;
+        let q_f = q as f64;
+        let nrep = self.draws.provenance.b_inference;
+        let p_pairs = q * (q + 1) / 2;
+
+        let HalfLifeScratch {
+            tile_e,
+            e_tile,
+            u_tile,
+            q_tile,
+            sum_ha_over_ho,
+            col_sq,
+            xc_obs,
+            log_ha,
+            det_ratios,
+        } = scratch;
+
+        let log_ho_obs = ho.log_inv_sqrt_det - observed_log_penalty(ho, &self.p_vec, xc_obs)?;
+        let log_obs_sum = self.log_alt_observed - log_ho_obs;
+        let obs_sum = log_obs_sum.exp();
+
+        let packed = !self.w_ha.is_empty();
+        let use_fast_pow = packed
+            && q <= 60
+            && obs_sum.is_finite()
+            && obs_sum >= f64::MIN_POSITIVE
+            && det_ratios
+                .iter_mut()
+                .zip(&self.alternatives)
+                .all(|(dst, ha)| {
+                    *dst = ha.weight * (ha.log_inv_sqrt_det - ho.log_inv_sqrt_det).exp();
+                    dst.is_finite() && *dst > 1e-150 && *dst < 1e150
+                });
+
+        let mut exceed = 0usize;
+        for start in (0..nrep).step_by(self.max_tile) {
+            let cols = (nrep - start).min(self.max_tile);
+            let e_tile = &mut e_tile[..q * cols];
+            for (dst, row) in tile_e[..q * cols]
+                .chunks_exact_mut(cols)
+                .zip(self.draws.emat.chunks_exact(nrep))
+            {
+                dst.copy_from_slice(&row[start..start + cols]);
+            }
+
+            // Color draws using unique symmetric square root H_0^{1/2}.
+            linalg::multiply(&ho.sym_sqrt, &tile_e[..q * cols], e_tile, q, q, cols, false);
+
+            let emat_inv = &self.draws.emat_inv[start..start + cols];
+            let q_tile = &mut q_tile[..if packed {
+                self.alternatives.len() * cols
+            } else {
+                0
+            }];
+            if packed {
+                col_sq[..cols].fill(0.0);
+                let mut product_rows = u_tile[..p_pairs * cols].chunks_exact_mut(cols);
+                for (b, row_b) in e_tile.chunks_exact(cols).enumerate() {
+                    for (a, row_a) in e_tile.chunks_exact(cols).take(b + 1).enumerate() {
+                        let dst = product_rows.next().unwrap();
+                        for ((product, &left), &right) in dst.iter_mut().zip(row_a).zip(row_b) {
+                            *product = left * right;
+                        }
+                        if a == b {
+                            for (sq, &term) in col_sq[..cols].iter_mut().zip(dst.iter()) {
+                                *sq += term;
+                            }
+                        }
+                    }
+                }
+                linalg::multiply(
+                    &self.w_ha,
+                    &u_tile[..p_pairs * cols],
+                    q_tile,
+                    self.alternatives.len(),
+                    p_pairs,
+                    cols,
+                    false,
+                );
+                if use_fast_pow {
+                    sum_ha_over_ho[..cols].fill(0.0);
+                }
+                let max_norm = col_sq[..cols].iter().fold(0.0_f64, |max, &norm| {
+                    if norm > 0.0 {
+                        max.max(norm)
+                    } else {
+                        f64::INFINITY
+                    }
+                });
+                for (j, row) in q_tile.chunks_exact_mut(cols).enumerate() {
+                    let thresh = self.cancellation_scale[j];
+                    let bound = thresh * max_norm;
+                    let needs_repair = row.iter().fold(false, |bad, &form| {
+                        bad | !form.is_finite() | (form <= bound)
+                    });
+                    if needs_repair {
+                        for (c, (form, &norm)) in row.iter_mut().zip(col_sq.iter()).enumerate() {
+                            if !form.is_finite() || !(norm > 0.0 && *form > thresh * norm) {
+                                *form = quadratic_form_from_sym_factor(
+                                    &self.alternatives[j].sym_inv_sqrt,
+                                    e_tile,
+                                    cols,
+                                    c,
+                                )?;
+                            }
+                        }
+                    }
+                    if use_fast_pow {
+                        let sum = &mut sum_ha_over_ho[..cols];
+                        let coeff = det_ratios[j];
+                        match q {
+                            8 => add_halflife_likelihood_terms(sum, row, emat_inv, coeff, |x| {
+                                let x2 = x * x;
+                                x2 * x2
+                            }),
+                            15 => add_halflife_likelihood_terms(sum, row, emat_inv, coeff, |x| {
+                                let x2 = x * x;
+                                let x4 = x2 * x2;
+                                let x7 = x4 * x2 * x;
+                                x7 * x.sqrt()
+                            }),
+                            _ => add_halflife_likelihood_terms(sum, row, emat_inv, coeff, |x| {
+                                half_power(x, q)
+                            }),
+                        }
+                    }
+                }
+            }
+
+            for (c, &norm) in self.draws.emat_sq[start..start + cols].iter().enumerate() {
+                let exceeds = if use_fast_pow
+                    && sum_ha_over_ho[c].is_finite()
+                    && sum_ha_over_ho[c] >= f64::MIN_POSITIVE
+                    && emat_inv[c].is_finite()
+                {
+                    sum_ha_over_ho[c] >= obs_sum
+                } else {
+                    let log_ho = ho.log_inv_sqrt_det - 0.5 * q_f * norm.ln();
+                    halflife_log_draw_sum(
+                        &self.alternatives,
+                        q_tile,
+                        e_tile,
+                        cols,
+                        c,
+                        q_f,
+                        log_ho,
+                        log_ha,
+                    )? >= log_obs_sum
+                };
+                if exceeds {
+                    exceed += 1;
+                }
+            }
+        }
+        Ok(exceed)
+    }
+
+    fn ensure_cached(&mut self, hs: impl IntoIterator<Item = f64>) -> Result<(), CoreError> {
+        let mut missing = Vec::new();
+        let mut to_project = Vec::new();
+        for h in hs {
+            let key = canonical_h_bits(h);
+            if self.point_cache.contains_key(&key) || missing.iter().any(|&(other, _)| other == key)
+            {
+                continue;
+            }
+            let index = (!self.pending_factors.contains_key(&key)).then(|| {
+                let i = to_project.len();
+                to_project.push(h);
+                i
+            });
+            missing.push((key, index));
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let q = self.basis_metadata.q_effective;
+        let projected = half_life_covariances_from_h(&self.geom, &self.mr, q, &to_project)?;
+        let width = q * q;
+        let make_scratch = || {
+            HalfLifeScratch::new(
+                q,
+                self.alternatives.len(),
+                self.max_tile,
+                (!self.w_ha.is_empty()).then_some(q * (q + 1) / 2),
+            )
+        };
+        let eval_one = |scratch: &mut HalfLifeScratch, &(key, index): &(u64, Option<usize>)| {
+            if let Some(i) = index {
+                let factor = factor_omega_spectral(&projected[i * width..(i + 1) * width], q)?;
+                self.eval_null_factor(scratch, &factor)
+            } else {
+                self.eval_null_factor(scratch, &self.pending_factors[&key])
+            }
+        };
+        let counts: Result<Vec<_>, _> = if !use_parallel() {
+            let mut scratch = make_scratch();
+            missing.iter().map(|h| eval_one(&mut scratch, h)).collect()
+        } else {
+            missing
+                .par_iter()
+                .with_min_len(4)
+                .map_init(make_scratch, eval_one)
+                .collect()
+        };
+        for (&(key, _), count) in missing.iter().zip(counts?) {
+            self.point_cache.insert(key, count);
+            self.pending_factors.remove(&key);
+        }
+        #[cfg(test)]
+        {
+            self.evaluations_performed += missing.len();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn evaluate_h_batch(&mut self, hs: &[f64]) -> Result<Vec<usize>, CoreError> {
+        self.ensure_cached(hs.iter().copied())?;
+        Ok(hs
+            .iter()
+            .map(|&h| self.point_cache[&canonical_h_bits(h)])
+            .collect())
+    }
+
+    /// Evaluate a point-null test at `h0_norm in [0, infinity]`, reusing prepared state.
+    pub fn evaluate_point(
+        &mut self,
+        h0_norm: f64,
+        level: f64,
+    ) -> Result<SpurHalfLifePointOutput, CoreError> {
+        check_native_process()?;
+        if h0_norm.is_nan() || h0_norm < 0.0 {
+            return Err(CoreError::invalid_input(
+                "point-null half-life h0 must be in [0, +infinity]",
+            ));
+        }
+        validate_halflife_level(level)?;
+        let diameter = self.geom.diameter;
+        let t0 = if h0_norm.is_infinite() {
+            1.0
+        } else {
+            h0_norm / (1.0 + h0_norm)
+        };
+        let h0_phys = h0_norm * diameter;
+        let b = self.draws.provenance.b_inference;
+        let (exceedance_count, pvalue, accepted, bypass_reason, extra_flag) =
+            if self.uninformative_within_profile {
+                (
+                    None,
+                    1.0,
+                    true,
+                    BypassReason::UninformativeWithinProfile,
+                    Some(AdvisoryFlags::UNINFORMATIVE_WITHIN_PROFILE),
+                )
+            } else {
+                self.ensure_cached([h0_norm])?;
+                let count = self.point_cache[&canonical_h_bits(h0_norm)];
+                (
+                    Some(count),
+                    (count + 1) as f64 / (b + 1) as f64,
+                    accept_halflife_level(count, b, level),
+                    BypassReason::None,
+                    None,
+                )
+            };
+        Ok(SpurHalfLifePointOutput {
+            h0_norm,
+            h0_phys,
+            t0,
+            has_count: exceedance_count.is_some(),
+            exceedance_count,
+            b_draws: b,
+            pvalue,
+            accepted,
+            level,
+            diameter,
+            distance_units: self.geom.metric().distance_units(),
+            quadrature_panels: self.panels,
+            quadrature_nodes: self.alternatives.len(),
+            basis_metadata: self.basis_metadata,
+            draw_provenance: self.draws.provenance,
+            bypass_reason,
+            advisory_flags: AdvisoryFlags::for_basis(&self.basis_metadata)
+                .with(extra_flag.unwrap_or(0)),
+        })
+    }
+
+    pub fn search(&mut self, level: f64) -> Result<SpurHalfLifeOutput, CoreError> {
+        check_native_process()?;
+        validate_halflife_level(level)?;
+
+        let b = self.draws.provenance.b_inference;
+        let diameter = self.geom.diameter;
+        let units = self.geom.metric().distance_units();
+        let bypass = if self.uninformative_within_profile {
+            Some(BypassReason::UninformativeWithinProfile)
+        } else if halflife_level_unattainable(b, level) {
+            Some(BypassReason::UnattainableRankLevel)
+        } else {
+            None
+        };
+        if let Some(reason) = bypass {
+            return Ok(bypass_halflife_output(
+                level,
+                &self.geom,
+                self.panels,
+                self.basis_metadata,
+                self.draws.provenance,
+                reason,
+            ));
+        }
+        let (t_init, h_init) = half_life_search_grid_060(self.geom.d_min_norm)?;
+        self.ensure_cached(h_init.iter().copied())?;
+
+        let mut trace = Vec::with_capacity(t_init.len());
+        let to_entry = |t, h_norm, stage, cache: &BTreeMap<_, _>| {
+            let count = cache[&canonical_h_bits(h_norm)];
+            HalfLifeTraceEntry {
+                t,
+                h_norm,
+                h_phys: h_norm * diameter,
+                exceedance_count: Some(count),
+                b_draws: b,
+                pvalue: Some((count + 1) as f64 / (b + 1) as f64),
+                accepted: accept_halflife_level(count, b, level),
+                stage,
+            }
+        };
+
+        for (&t, &h) in t_init.iter().zip(&h_init) {
+            let stage = match t {
+                0.0 => HalfLifeTraceStage::EndpointZero,
+                1.0 => HalfLifeTraceStage::EndpointInf,
+                _ => HalfLifeTraceStage::InitialGrid,
+            };
+            trace.push(to_entry(t, h, stage, &self.point_cache));
+        }
+
+        // Locate every adjacent acceptance sign change and run 20-step bisection in t.
+        let mut transitions: Vec<_> = trace
+            .windows(2)
+            .filter_map(|pair| {
+                let (lo, hi) = (&pair[0], &pair[1]);
+                (lo.accepted != hi.accepted).then_some((lo.t, hi.t, lo.t, hi.t, lo.accepted))
+            })
+            .collect();
+        trace.reserve_exact(transitions.len() * HALFLIFE_BISECTION_STEPS);
+
+        let mut midpoints = Vec::with_capacity(transitions.len());
+        for _ in 0..HALFLIFE_BISECTION_STEPS {
+            midpoints.clear();
+            for &(_, _, lo, hi, _) in &transitions {
+                let mid = 0.5 * (lo + hi);
+                if mid <= lo || mid >= hi || !mid.is_finite() {
+                    return Err(CoreError::numerical_accuracy(
+                        "half-life t-bisection midpoint collapsed before 20 steps",
+                    ));
+                }
+                midpoints.push((mid, t_to_h(mid)));
+            }
+            self.ensure_cached(midpoints.iter().map(|&(_, h)| h))?;
+            for ((_, _, lo, hi, left_acc), &(mid, h)) in transitions.iter_mut().zip(&midpoints) {
+                let entry = to_entry(mid, h, HalfLifeTraceStage::Bisection, &self.point_cache);
+                if entry.accepted == *left_acc {
+                    *lo = mid;
+                } else {
+                    *hi = mid;
+                }
+                trace.push(entry);
+            }
+        }
+
+        let brackets: Vec<HalfLifeBracket> = transitions
+            .iter()
+            .map(|&(init_lo, init_hi, fin_lo, fin_hi, left_acc)| {
+                let (h_lo_norm, h_hi_norm) = (t_to_h(fin_lo), t_to_h(fin_hi));
+                HalfLifeBracket {
+                    initial_t_lo: init_lo,
+                    initial_t_hi: init_hi,
+                    final_t_lo: fin_lo,
+                    final_t_hi: fin_hi,
+                    h_lo_norm,
+                    h_hi_norm,
+                    h_lo_phys: h_lo_norm * diameter,
+                    h_hi_phys: h_hi_norm * diameter,
+                    left_accepted: left_acc,
+                    bisection_steps: HALFLIFE_BISECTION_STEPS,
+                }
+            })
+            .collect();
+
+        let exact_zero_entry = &trace[0];
+        let exact_inf_entry = &trace[t_init.len() - 1];
+
+        // Construct outward-rounded components separately preserving endpoint membership.
+        let mut component_details = Vec::new();
+        let mut open_t_lo = exact_zero_entry.accepted.then_some((0.0, true));
+        for br in &brackets {
+            if br.left_accepted {
+                let (t_lo, lower_closed) = open_t_lo.take().unwrap();
+                component_details.push(make_component(
+                    t_lo,
+                    br.final_t_hi,
+                    lower_closed,
+                    false,
+                    diameter,
+                ));
+            } else {
+                open_t_lo = Some((br.final_t_lo, false));
+            }
+        }
+        if let Some((t_lo, lower_closed)) = open_t_lo {
+            component_details.push(make_component(
+                t_lo,
+                1.0,
+                lower_closed,
+                exact_inf_entry.accepted,
+                diameter,
+            ));
+        }
+
+        let ep_from = |entry: &HalfLifeTraceEntry, bound_is_extreme, inf_from_overflow| {
+            HalfLifeEndpointState {
+                evaluated: true,
+                bypass_reason: BypassReason::None,
+                has_count: entry.exceedance_count.is_some(),
+                exceedance_count: entry.exceedance_count,
+                b_draws: entry.b_draws,
+                pvalue: entry.pvalue,
+                accepted: entry.accepted,
+                bound_is_extreme,
+                inf_from_overflow,
+                endpoint_closed: entry.accepted,
+            }
+        };
+        let exact_zero = ep_from(
+            exact_zero_entry,
+            component_details.first().is_some_and(|c| c.lower_is_zero),
+            false,
+        );
+        let upper = component_details.last();
+        let exact_inf = ep_from(
+            exact_inf_entry,
+            upper.is_some_and(|c| c.upper_is_inf),
+            upper.is_some_and(|c| c.upper_inf_from_overflow),
+        );
+
+        // Midpoints stay strictly inside disjoint, shrinking intervals.
+        trace.sort_unstable_by(|a, b| a.t.total_cmp(&b.t));
+        let mut output = SpurHalfLifeOutput {
+            max_dist: diameter,
+            tied: self.basis_metadata.retained_tie_count > 0,
+            all_directions: self
+                .basis_metadata
+                .all_positive_directions_used
+                .unwrap_or(false),
+            status: HalfLifeStatus::HeuristicComplete,
+            level,
+            distance_units: units,
+            quadrature_panels: self.panels,
+            quadrature_nodes: self.alternatives.len(),
+            basis_metadata: self.basis_metadata,
+            draw_provenance: self.draws.provenance,
+            exact_zero,
+            exact_inf,
+            component_details,
+            trace,
+            brackets,
+            advisory_flags: AdvisoryFlags::for_basis(&self.basis_metadata)
+                .with(AdvisoryFlags::HEURISTIC_CONFIDENCE_SET),
+        };
+        output.advisory_flags = output.resolved_endpoints(true).2;
+        Ok(output)
+    }
+}
+
+/// Execute canonical 0.6.0 half-life confidence-set inference with unattainable-rank-level
+/// short-circuiting before quadrature or simulations (`spec/0.6.0/half-life-and-transforms.md` §3.3).
+pub fn run_spur_halflife(req: &SpurHalfLifeRequest<'_>) -> Result<SpurHalfLifeOutput, CoreError> {
+    validate_halflife_level(req.level)?;
+
+    run_with_threads(req.nthreads, || {
+        let v = validate_halflife_eligibility(
+            req.coords, req.n, req.d, req.metric, req.y, req.draws, req.q,
+        )?;
+
+        let draw_provenance = v.validated_draws.provenance();
+        if halflife_level_unattainable(draw_provenance.b_inference, req.level) {
+            return Ok(bypass_halflife_output(
+                req.level,
+                &v.geom,
+                0,
+                v.basis_metadata,
+                draw_provenance,
+                BypassReason::UnattainableRankLevel,
+            ));
+        }
+
+        PreparedHalfLife::prepare_validated(v)?.search(req.level)
+    })?
+}
+
+pub fn run_spur_halflife_point(
+    req: &SpurHalfLifePointRequest<'_>,
+) -> Result<SpurHalfLifePointOutput, CoreError> {
+    run_spur_halflife_point_in_units(req, true)
+}
+
+/// Evaluate a point-null half-life test, interpreting `req.h0_norm` as normalized by the
+/// sample diameter when `h0_is_normalized` is true or in physical units when false.
+pub fn run_spur_halflife_point_in_units(
+    req: &SpurHalfLifePointRequest<'_>,
+    h0_is_normalized: bool,
+) -> Result<SpurHalfLifePointOutput, CoreError> {
+    if req.h0_norm.is_nan() || req.h0_norm < 0.0 {
+        return Err(CoreError::invalid_input(
+            "point-null half-life h0 must be in [0, +infinity]",
+        ));
+    }
+    run_with_threads(req.nthreads, || {
+        let mut prepared = PreparedHalfLife::prepare(
+            req.coords, req.n, req.d, req.metric, req.y, req.draws, req.q,
+        )?;
+        let h0_norm = if h0_is_normalized || req.h0_norm == 0.0 || req.h0_norm.is_infinite() {
+            req.h0_norm
+        } else {
+            let scaled = req.h0_norm / prepared.geom.diameter;
+            if !scaled.is_finite() || scaled == 0.0 {
+                return Err(CoreError::numerical_accuracy(
+                    "point-null half-life h0 underflows or overflows upon diameter normalization",
+                ));
+            }
+            scaled
+        };
+        let mut out = prepared.evaluate_point(h0_norm, req.level)?;
+        if !h0_is_normalized && !req.h0_norm.is_infinite() {
+            out.h0_phys = req.h0_norm;
+        }
+        Ok(out)
+    })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halflife_reports_physically_underflowed_lower_bound() {
+        let tiny = f64::from_bits(1);
+        let coords = [0.0, tiny, 2.0 * tiny, 3.0 * tiny, 4.0 * tiny];
+        let out = run_spur_halflife(&SpurHalfLifeRequest {
+            coords: &coords,
+            n: coords.len(),
+            d: 1,
+            metric: Metric::Euclidean,
+            y: &[0.0, 1.0, 0.0, 0.0, 1.0],
+            draws: HalfLifeDraws::Seeded { seed: 1, b: 99 },
+            q: 2,
+            level: 0.4,
+            nthreads: Some(1),
+        })
+        .unwrap();
+        assert_eq!(out.component_bounds(false)[0][0], 0.0);
+        assert!(out.component_bounds(true)[0][0] > 0.0);
+        let (zero_norm, _, adv_norm) = out.resolved_endpoints(true);
+        assert!(!zero_norm.accepted && !zero_norm.endpoint_closed && !zero_norm.bound_is_extreme);
+        assert!(!adv_norm.contains(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT));
+        let (zero_phys, _, adv_phys) = out.resolved_endpoints(false);
+        assert!(!zero_phys.accepted && !zero_phys.endpoint_closed && zero_phys.bound_is_extreme);
+        assert!(adv_phys.contains(AdvisoryFlags::ENDPOINT_RESOLUTION_LIMIT));
+    }
+
+    #[test]
+    fn halflife_preflight_reports_required_quadrature_panels() {
+        let err = run_spur_halflife(&SpurHalfLifeRequest {
+            coords: &[0.0, 2.0_f64.powi(-59), 0.5, 1.0],
+            n: 4,
+            d: 1,
+            metric: Metric::Euclidean,
+            y: &[0.0, 1.0, -0.5, 0.3],
+            draws: HalfLifeDraws::Seeded { seed: 7, b: 99 },
+            q: 2,
+            level: 0.95,
+            nthreads: Some(1),
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResourceLimit);
+        let details = err.to_string();
+        assert!(details.contains("required panels=65"), "{details}");
+        assert!(details.contains("d_min_norm=") && details.contains("diameter="));
+        assert!(details.contains("cap=64"));
+    }
+
+    #[test]
+    fn halflife_retains_only_counts_after_search() {
+        let mut prep = PreparedHalfLife::prepare(
+            &[0.0, 1.0, 2.0, 3.0, 4.0],
+            5,
+            1,
+            Metric::Euclidean,
+            &[0.0, 1.0, 0.0, 0.0, 1.0],
+            HalfLifeDraws::Seeded { seed: 1, b: 99 },
+            2,
+        )
+        .unwrap();
+        let first = prep.search(0.4).unwrap();
+        assert!(!first.trace.is_empty());
+        assert_eq!(prep.evaluations_performed(), first.trace.len());
+        assert_eq!(prep.cached_factor_count(), 0);
+        assert_eq!(prep.search(0.4).unwrap().trace, first.trace);
+        assert_eq!(prep.evaluations_performed(), first.trace.len());
+    }
+}
