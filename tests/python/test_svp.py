@@ -4,7 +4,6 @@ import numpy as np
 import pandas as pd
 import pytest
 import statsmodels.formula.api as smf
-
 from spatial_spur import (
     TiedEigenspaceError,
     build_info,

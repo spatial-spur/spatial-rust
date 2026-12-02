@@ -14,9 +14,9 @@ from ._model import (
     Fit,
     FloatMatrix,
     Sites,
+    extract_fit,
     prepare_fit_sites,
     resolve_geometry_method,
-    extract_fit,
 )
 from .scpc import _resolve_parm_indices, _SampleResult, integer, native_info, real_float
 
