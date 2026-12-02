@@ -210,6 +210,15 @@ inference draws (`0.7.0` also drew `500` independent `nrep_tune` draws). The
 settings (`q = 15`, `100,000` simulation draws, `avc = 0.03`, `seed = 42`,
 `cvs = FALSE`; plus `100,000` tuning draws in `0.7.0`).
 
+![SPUR runtime and memory scaling across locations](docs/spur_scaling.png)
+
+The figure extends the full `spur` workflow comparison across `N = 200` to `15,000`
+locations under the same default settings and 180-second cutoff. Original R and
+Stata hit the 180-second limit at `N = 2,000` and original Python hits it at
+`N = 5,000`, whereas all three `0.7.0` runtimes finish through `N = 15,000` in
+77–115 seconds while keeping peak RSS within 570–671 MiB across the `4,096` /
+`4,500` large-`N` switch.
+
 The original versions are pinned at the revisions below:
 
 | Runtime | SCPC baseline | SPUR baseline |
