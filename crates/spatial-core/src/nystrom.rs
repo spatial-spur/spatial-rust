@@ -461,8 +461,7 @@ mod tests {
         let geom = UnitDiameterGeometry::new(&coords, 9, 2, Metric::Euclidean, true).unwrap();
         let subset_zero_rank = vec![vec![0, 1, 2, 3], vec![0, 1, 2, 8]];
         let err = landmark_basis_prepared(&geom, &subset_zero_rank, 1.0, 1, false)
-            .err()
-            .expect("all-colocated landmark sample must fail without skipping");
+            .expect_err("all-colocated landmark sample must fail without skipping");
         assert!(
             matches!(
                 err.kind(),

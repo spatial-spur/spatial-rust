@@ -13,12 +13,9 @@ from numpy.typing import ArrayLike
 from . import _native
 from ._model import (
     FloatMatrix,
-    align_frame,
-    coordinate_columns,
-    coordinates_from_frame,
     extract_fit,
-    numeric_matrix,
-    spatial_sites,
+    prepare_fit_sites,
+    resolve_geometry_method,
 )
 
 STAT_COLUMNS = ("coef", "se", "t", "p", "ci_lower", "ci_upper")
@@ -301,38 +298,20 @@ def scpc(
             f"Inference {procedure!r} is incompatible with the fitted {estimator} model"
         )
 
-    if coords is None:
-        if coords_euclidean is not None and geographic:
-            raise ValueError("Do not set geographic=True with Euclidean coordinates")
-        columns = coordinate_columns(lon, lat, coords_euclidean)
-        keys = (*columns, cluster) if isinstance(cluster, str) else columns
-        sample, obs = align_frame(fit, data, row_id, keys)
-        coordinates = coordinates_from_frame(sample, columns)
-        geographic = lon is not None
-        if isinstance(cluster, str):
-            if cluster not in sample:
-                raise ValueError(f"Spatial cluster column {cluster!r} is missing")
-            cluster = sample[cluster]
-    else:
-        if any(value is not None for value in (lon, lat, coords_euclidean, row_id, data)):
-            raise ValueError(
-                "With explicit coords, supply coordinates and labels in fitted row order"
-            )
-        if isinstance(cluster, str):
-            raise ValueError("With explicit coords, supply cluster as fitted-order labels")
-        coordinates = numeric_matrix(coords, "Coordinates")
-        obs = fit.labels if fit.labels is not None else pd.RangeIndex(len(fit.design))
-    sites = spatial_sites(coordinates, obs, cluster, geographic, units)
-    if method == "approx":
-        method = "nystrom"
-    if method not in {"auto", "exact", "nystrom"}:
-        raise ValueError("method must be 'auto', 'exact', or 'nystrom'")
-    if method == "auto":
-        method = "nystrom" if len(sites.ids) >= 4500 else "exact"
-    if method == "nystrom":
-        seed = integer(large_n_seed, "large_n_seed", 0, 2**32 - 1)
-    else:
-        seed = None
+    sites, obs = prepare_fit_sites(
+        fit,
+        data,
+        lon=lon,
+        lat=lat,
+        coords_euclidean=coords_euclidean,
+        coords=coords,
+        geographic=geographic,
+        units=units,
+        cluster=cluster,
+        row_id=row_id,
+    )
+    method = resolve_geometry_method(method, len(sites.ids))
+    seed = integer(large_n_seed, "large_n_seed", 0, 2**32 - 1) if method == "nystrom" else None
     conditional = procedure != "unconditional"
     k = len(fit.names) if ncoef is None else integer(ncoef, "ncoef", 1, len(fit.names))
     out = _native.run_model_scpc(

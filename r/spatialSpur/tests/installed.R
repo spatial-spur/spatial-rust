@@ -373,7 +373,44 @@ svp_clust <- svptest(lm(y ~ x + w, d_cl), d_cl, lon = "lon", lat = "lat", cluste
 stopifnot(svp_clust$n_sites == 7L, svp_clust$q == 4L)
 svp_nys <- svptest(svp_fit, d, lon = "lon", lat = "lat", q = 5L, method = "nystrom",
                    landmarks = 30L, landmark_samples = 4L, nthreads = 1L)
-stopifnot(svp_nys$method == "nystrom", "nystrom_approximation" %in% svp_nys$advisories)
+stopifnot(
+  svp_nys$method == "nystrom",
+  "nystrom_approximation" %in% svp_nys$advisories,
+  identical(svp_nys$landmarks, 30L),
+  identical(svp_nys$landmark_samples, 4L),
+  any(grepl("Nystrom approximation:", capture.output(print(svp_nys))))
+)
+
+# Error checks: duplicate parm and n_sites < 3 must fail clearly.
+dup_err <- tryCatch({
+  svptest(svp_fit, d, lon = "lon", lat = "lat", parm = c("x", "x"))
+  FALSE
+}, error = function(e) grepl("duplicate", conditionMessage(e), ignore.case = TRUE))
+small_err <- tryCatch({
+  svptest(lm(y ~ x, d[1:2, ]), d[1:2, ], lon = "lon", lat = "lat")
+  FALSE
+}, error = function(e) grepl("at least 3", conditionMessage(e)))
+stopifnot(dup_err, small_err)
+
+# Auto-q, Nystrom, and unconverged warning in svpscale
+sc_auto <- svpscale(svp_fit, d, lon = "lon", lat = "lat", parm = "x", nrep = 600L, seed = 42L, nthreads = 1L)
+sc_nys <- svpscale(svp_fit, d, lon = "lon", lat = "lat", q = 5L, parm = "x", method = "nystrom",
+                   landmarks = 30L, landmark_samples = 4L, nrep = 600L, seed = 42L, nthreads = 1L)
+sc_unconv <- NULL
+warn_seen <- FALSE
+withCallingHandlers({
+  sc_unconv <- svpscale(svp_fit, d, lon = "lon", lat = "lat", q = 5L, parm = "x",
+                        nrep = 500L, max_iter = 1L, seed = 42L, nthreads = 1L)
+}, warning = function(w) {
+  if (grepl("did not reach full convergence", conditionMessage(w))) warn_seen <<- TRUE
+  invokeRestart("muffleWarning")
+})
+stopifnot(
+  sc_auto$q_auto, sc_auto$q >= 2L, sc_auto$q <= 50L,
+  identical(sc_nys$landmarks, 30L),
+  any(grepl("Nystrom approximation:", capture.output(print(sc_nys)))),
+  warn_seen, !sc_unconv$converged
+)
 
 sc1 <- svpscale(svp_fit, d, lon = "lon", lat = "lat", q = 6L, parm = "x",
                 nrep = 5000L, seed = 42L, reference_distance = 500000, nthreads = 1L)
@@ -392,10 +429,17 @@ sc_reused_obj <- svpscale(svp_fit, d, lon = "lon", lat = "lat", parm = "x",
                           multipliers = sc1, reference_distance = 500000, nthreads = 1L)
 sc_reused_vec <- svpscale(svp_fit, d, lon = "lon", lat = "lat", q = 6L, parm = "x",
                           multipliers = sc1$multipliers, reference_distance = 500000, nthreads = 1L)
+reused_summary <- capture.output(summary(sc_reused_obj))
+map_err <- tryCatch({
+  svpscale(svp_fit, transform(d, lon = lon + 0.1), lon = "lon", lat = "lat", multipliers = sc1)
+  FALSE
+}, error = function(e) grepl("different spatial map", conditionMessage(e)))
 stopifnot(
   max(abs(sc_reused_obj$kappa_unit - sc1$kappa_unit)) < 1e-12,
   max(abs(sc_reused_vec$kappa_unit - sc1$kappa_unit)) < 1e-12,
-  identical(sc_reused_obj$iterations, 0L)
+  identical(sc_reused_obj$iterations, 0L),
+  !any(grepl("NaN", reused_summary)),
+  map_err
 )
 
 if (requireNamespace("fixest", quietly = TRUE)) {
@@ -404,6 +448,14 @@ if (requireNamespace("fixest", quietly = TRUE)) {
   sc_fe <- svpscale(fe_fit, d, lon = "lon", lat = "lat", q = 4L, nrep = 2000L, seed = 7L, nthreads = 1L)
   stopifnot(svp_fe$estimator == "2sls", sc_fe$estimator == "2sls",
             length(svp_fe$statistic) == 2L, length(sc_fe$kappa_unit) == 2L)
+  # Absorbed FE matches explicit dummy-variable lm() on within-demeaned x.
+  fe_ols <- fixest::feols(y ~ x | g, d, demeaned = TRUE, data.save = TRUE, notes = FALSE)
+  d_within <- transform(d, x_within = x - ave(x, g))
+  dum_ols <- lm(y ~ x_within + factor(g), d_within)
+  t_fe <- svptest(fe_ols, d, lon = "lon", lat = "lat", parm = "x", q = 4L, nthreads = 1L)
+  t_dum <- svptest(dum_ols, d_within, lon = "lon", lat = "lat", parm = "x_within", q = 4L, nthreads = 1L)
+  stopifnot(max(abs(t_fe$statistic - t_dum$statistic)) < 1e-12,
+            max(abs(t_fe$pvalue - t_dum$pvalue)) < 1e-10)
 }
 
 # GC torture smoke test for R PROTECT/UNPROTECT LIFO safety on SVP wrappers

@@ -22,7 +22,7 @@ fn make_map(n: usize, seed: u64) -> Vec<f64> {
     coords
 }
 
-fn symmetric_sqrt_pd(cov: &[f64], n: usize) -> Vec<f64> {
+fn cholesky_lower(cov: &[f64], n: usize) -> Vec<f64> {
     // Power-free Cholesky with zero jitter on strictly PD covariance matrices.
     let mut l = vec![0.0_f64; n * n];
     for i in 0..n {
@@ -55,7 +55,6 @@ fn svp_null_size_and_alternative_power() {
     let diam = dmat.iter().copied().fold(0.0_f64, f64::max);
 
     // Solve c_{0.01} for the test map and form OU covariance K(c_{0.01}).
-    let cal_dummy = vec![0.1; m];
     let probe = run_svp_test(&SvpTestRequest {
         coords: &coords,
         n_sites: m,
@@ -77,7 +76,6 @@ fn svp_null_size_and_alternative_power() {
     })
     .unwrap();
     let c0_norm = probe.mesh_summary.c0_norm.unwrap();
-    let _ = cal_dummy;
 
     let mut cov_ou = vec![0.0_f64; m * m];
     let mut cov_lbm = vec![0.0_f64; m * m];
@@ -95,8 +93,8 @@ fn svp_null_size_and_alternative_power() {
             cov_lbm[i * m + j] = 0.5 * (norms[i] + norms[j] - d) + 1e-10 * f64::from(i == j);
         }
     }
-    let chol_ou = symmetric_sqrt_pd(&cov_ou, m);
-    let chol_lbm = symmetric_sqrt_pd(&cov_lbm, m);
+    let chol_ou = cholesky_lower(&cov_ou, m);
+    let chol_lbm = cholesky_lower(&cov_lbm, m);
 
     let mut rng = ChaCha20Rng::seed_from_u64(777);
     let mut scores_iid = vec![0.0_f64; m * r];
@@ -185,7 +183,7 @@ fn svpscale_empirical_median_unbiasedness_under_lbm() {
             cov_lbm[i * m + j] = 0.5 * (norms[i] + norms[j] - d) + 1e-10 * f64::from(i == j);
         }
     }
-    let chol_lbm = symmetric_sqrt_pd(&cov_lbm, m);
+    let chol_lbm = cholesky_lower(&cov_lbm, m);
 
     let kappa_true = 3.0_f64;
     let mut rng = ChaCha20Rng::seed_from_u64(4242);

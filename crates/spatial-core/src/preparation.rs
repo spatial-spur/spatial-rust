@@ -448,7 +448,7 @@ pub fn regression_scores(
     columns: usize,
     instruments: Option<(&[f64], usize)>,
 ) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
-    let out = regression_scores_with_directions(x, residuals, columns, instruments)?;
+    let out = regression_scores_inner(x, residuals, columns, instruments, false)?;
     Ok((out.scores, out.bread))
 }
 
@@ -459,6 +459,16 @@ pub fn regression_scores_with_directions(
     residuals: &[f64],
     columns: usize,
     instruments: Option<(&[f64], usize)>,
+) -> Result<RegressionScores, CoreError> {
+    regression_scores_inner(x, residuals, columns, instruments, true)
+}
+
+fn regression_scores_inner(
+    x: &[f64],
+    residuals: &[f64],
+    columns: usize,
+    instruments: Option<(&[f64], usize)>,
+    compute_dir_sq: bool,
 ) -> Result<RegressionScores, CoreError> {
     crate::threads::check_native_process()?;
     let n = residuals.len();
@@ -521,12 +531,26 @@ pub fn regression_scores_with_directions(
         }
     }
     let bread = product(&dual, &dual, columns, columns, columns, true)?;
-    let mut direction_sq_sums = vec![0.0_f64; columns];
-    for row in scores.chunks_exact(columns) {
-        for (sq, &d_val) in direction_sq_sums.iter_mut().zip(row) {
-            *sq += d_val * d_val;
+    let direction_sq_sums = if compute_dir_sq {
+        let mut sums = vec![0.0_f64; columns];
+        for row in scores.chunks_exact(columns) {
+            for (sq, (&d_val, &scale)) in sums.iter_mut().zip(row.iter().zip(&scales)) {
+                let scaled = d_val / scale;
+                *sq += scaled * scaled;
+            }
         }
-    }
+        for (sq, &scale) in sums.iter_mut().zip(&scales) {
+            *sq = (*sq * scale) * scale;
+        }
+        if sums.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(CoreError::invalid_input(
+                "regression direction norms exceed the floating-point range",
+            ));
+        }
+        sums
+    } else {
+        Vec::new()
+    };
     for (row, &u) in scores.chunks_exact_mut(columns).zip(residuals) {
         for value in row {
             *value *= u;

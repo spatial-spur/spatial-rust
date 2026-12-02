@@ -73,6 +73,10 @@ write.csv(data.frame(h_y = tr_cl$h_y), "tr_cl_r.csv", row.names = FALSE)
 svp_ols <- lm(y ~ x + x2, d)
 svp_auto <- do.call(svptest, c(list(svp_ols, d), geo))
 svp_q6 <- do.call(svptest, c(list(svp_ols, d, q = q), geo))
+svp_ny <- do.call(svptest, c(list(svp_ols, d, q = q, method = "nystrom",
+                                  landmarks = 40L, landmark_samples = 4L, large_n_seed = 7L), geo))
+svp_cl_ols <- lm(y ~ x, cl)
+svp_cl <- do.call(svptest, c(list(svp_cl_ols, cl, cluster = "cl", q = 4L), geo))
 svp_rows <- function(res, case) {
   labels <- sub("^\\(Intercept\\)$", "_cons", res$coef_names)
   data.frame(
@@ -86,19 +90,34 @@ svp_rows <- function(res, case) {
     q = res$q
   )
 }
-write.csv(rbind(svp_rows(svp_auto, "common_auto"), svp_rows(svp_q6, "common_q6")),
-          "svptest-r.csv", row.names = FALSE)
+write.csv(rbind(
+  svp_rows(svp_auto, "common_auto"),
+  svp_rows(svp_q6, "common_q6"),
+  svp_rows(svp_ny, "nystrom_geo"),
+  svp_rows(svp_cl, "clustered")
+), "svptest-r.csv", row.names = FALSE)
+
 sc_q6 <- do.call(svpscale, c(list(svp_ols, d, q = q, seed = 42L, nrep = 5000L,
                                   reference_distance = 1000000), geo))
-sc_labels <- sub("^\\(Intercept\\)$", "_cons", sc_q6$coef_names)
-write.csv(data.frame(
-  case = "common_q6",
-  term = sc_labels,
-  kappa_unit = sc_q6$stats$kappa_unit,
-  kappa_phys = sc_q6$stats$kappa_phys,
-  sigma_delta_beta = sc_q6$stats$sigma_delta_beta,
-  psi_hat = sc_q6$stats$psi_hat,
-  q = sc_q6$q
+sc_ny <- do.call(svpscale, c(list(svp_ols, d, q = q, seed = 42L, nrep = 1500L,
+                                  reference_distance = 1000000, method = "nystrom",
+                                  landmarks = 40L, landmark_samples = 4L, large_n_seed = 7L), geo))
+sc_cl <- do.call(svpscale, c(list(svp_cl_ols, cl, cluster = "cl", q = 4L, seed = 42L, nrep = 1500L), geo))
+sc_rows <- function(res, case) {
+  data.frame(
+    case = case,
+    term = sub("^\\(Intercept\\)$", "_cons", res$coef_names),
+    kappa_unit = res$stats$kappa_unit,
+    kappa_phys = res$stats$kappa_phys,
+    sigma_delta_beta = res$stats$sigma_delta_beta,
+    psi_hat = res$stats$psi_hat,
+    q = res$q
+  )
+}
+write.csv(rbind(
+  sc_rows(sc_q6, "common_q6"),
+  sc_rows(sc_ny, "nystrom_geo"),
+  sc_rows(sc_cl, "clustered")
 ), "svpscale-r.csv", row.names = FALSE)
 write.csv(data.frame(m = sc_q6$multipliers), "svpscale_mult-r.csv", row.names = FALSE)
 

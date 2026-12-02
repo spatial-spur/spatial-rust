@@ -150,19 +150,38 @@ forvalues j = 1/2 {
       (`levels'[`j',1]) (`levels'[`j',2]) (`levels'[`j',3]) (`levels'[`j',4]) ///
       (`levels'[`j',5]) (`levels'[`j',6]) (`cvlevels'[`j',1])
 }
+preserve
 spurtransform y, prefix(h_) transformation(cluster) clustvar(cl) backend(rust) nthreads(1)
 keep h_y
 save tr_cl_stata.dta, replace
+restore
+tempname svp_h svp_tbl sc_h mult_m
+postfile `svp_h' str20 case str10 term int q double(statistic pvalue cv_10 cv_05 cv_01) using svptest-stata.dta
+postfile `sc_h' str20 case str10 term int q double(kappa_unit kappa_phys sigma_delta_beta psi_hat) using svpscale-stata.dta
+
+quietly svptest, cluster(cl) q(4) latlong backend(rust) nthreads(1)
+matrix `svp_tbl' = r(stats)
+local q_cl_val = r(q)
+forvalues j = 1/2 {
+    local term : word `j' of x _cons
+    post `svp_h' ("clustered") ("`term'") (`q_cl_val') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4]) (`svp_tbl'[`j',5])
+}
+quietly svpscale, cluster(cl) q(4) seed(42) nrep(1500) latlong backend(rust) nthreads(1)
+matrix `svp_tbl' = r(stats)
+local q_cl_sc = r(q)
+forvalues j = 1/2 {
+    local term : word `j' of x _cons
+    post `sc_h' ("clustered") ("`term'") (`q_cl_sc') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4])
+}
+
 import delimited using "common.csv", asdouble clear
 gen double s_1 = lat
 gen double s_2 = lon
 
-tempname svp_h svp_tbl
 quietly regress y x x2
 quietly svptest, latlong backend(rust) nthreads(1)
 matrix `svp_tbl' = r(stats)
 local q_auto_val = r(q)
-postfile `svp_h' str20 case str10 term int q double(statistic pvalue cv_10 cv_05 cv_01) using svptest-stata.dta
 forvalues j = 1/3 {
     local term : word `j' of x x2 _cons
     post `svp_h' ("common_auto") ("`term'") (`q_auto_val') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4]) (`svp_tbl'[`j',5])
@@ -174,17 +193,29 @@ forvalues j = 1/3 {
     local term : word `j' of x x2 _cons
     post `svp_h' ("common_q6") ("`term'") (`q_fix_val') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4]) (`svp_tbl'[`j',5])
 }
+quietly svptest, q(6) method(nystrom) landmarks(40) samples(4) seed(7) latlong backend(rust) nthreads(1)
+matrix `svp_tbl' = r(stats)
+local q_ny_val = r(q)
+forvalues j = 1/3 {
+    local term : word `j' of x x2 _cons
+    post `svp_h' ("nystrom_geo") ("`term'") (`q_ny_val') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4]) (`svp_tbl'[`j',5])
+}
 postclose `svp_h'
 
 quietly svpscale, q(6) seed(42) nrep(5000) refdist(1000000) latlong backend(rust) nthreads(1)
 matrix `svp_tbl' = r(stats)
 local q_sc_val = r(q)
-tempname sc_h mult_m
 matrix `mult_m' = r(multipliers)
-postfile `sc_h' str20 case str10 term int q double(kappa_unit kappa_phys sigma_delta_beta psi_hat) using svpscale-stata.dta
 forvalues j = 1/3 {
     local term : word `j' of x x2 _cons
     post `sc_h' ("common_q6") ("`term'") (`q_sc_val') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4])
+}
+quietly svpscale, q(6) seed(42) nrep(1500) refdist(1000000) method(nystrom) landmarks(40) samples(4) largenseed(7) latlong backend(rust) nthreads(1)
+matrix `svp_tbl' = r(stats)
+local q_ny_sc = r(q)
+forvalues j = 1/3 {
+    local term : word `j' of x x2 _cons
+    post `sc_h' ("nystrom_geo") ("`term'") (`q_ny_sc') (`svp_tbl'[`j',1]) (`svp_tbl'[`j',2]) (`svp_tbl'[`j',3]) (`svp_tbl'[`j',4])
 }
 postclose `sc_h'
 postfile `sc_h' double(m) using svpscale_mult-stata.dta

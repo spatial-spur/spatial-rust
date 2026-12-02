@@ -1,7 +1,7 @@
 //! Section 4.3 nearly median-unbiased scale estimator (`SVP.pdf` §4.3 & Appendix,
 //! Müller & Wang 2019).
 
-use super::imhof::symmetric_pd_factors;
+use super::imhof::validated_symmetric_matrix;
 use super::nystrom_lbm::SvpGeometry;
 use super::{
     prepare_svp_geometry, project_centered_omegas, project_score_column, select_optimal_q,
@@ -15,6 +15,7 @@ use crate::rng::{draw_standard_normal_matrix, RngStream};
 use crate::threads::{collect_mapped, run_with_threads, use_parallel};
 use crate::{basis, checked_len, CoreError};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::f64::consts::PI;
 
 const N_C: usize = 5;
@@ -98,11 +99,12 @@ pub(crate) fn regularized_gamma_p(a: f64, x: f64) -> Result<f64, CoreError> {
     }
     let pref = log_pref.exp();
 
+    let max_steps = 500 + 2 * (a.sqrt() as usize);
     if x < a + 1.0 {
         let mut ap = a;
         let mut del = 1.0 / a;
         let mut sum = del;
-        for _ in 0..500 {
+        for _ in 0..max_steps {
             ap += 1.0;
             del *= x / ap;
             sum += del;
@@ -120,7 +122,7 @@ pub(crate) fn regularized_gamma_p(a: f64, x: f64) -> Result<f64, CoreError> {
         let mut c = 1.0 / tiny;
         let mut d = if b.abs() < tiny { 1.0 / tiny } else { 1.0 / b };
         let mut h = d;
-        for i in 1..=500 {
+        for i in 1..=max_steps {
             let fi = i as f64;
             let an = -fi * (fi - a);
             b += 2.0;
@@ -196,12 +198,18 @@ impl GammaTable {
         })
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn eval(&self, t: f64) -> f64 {
         if t <= 0.0 {
-            return 0.0;
+            0.0
+        } else {
+            self.eval_log(t.ln())
         }
-        let u = t.ln();
+    }
+
+    #[inline]
+    pub(crate) fn eval_log(&self, u: f64) -> f64 {
         if u <= self.u_min {
             return 0.0;
         }
@@ -229,28 +237,86 @@ struct ThetaComponent {
     psi: f64,
     weight: f64,
     sym_sqrt: Vec<f64>,
-    inv: Vec<f64>,
+    vecs: Vec<f64>,
+    inv_vals: Vec<f64>,
     log_det: f64,
+}
+
+impl ThetaComponent {
+    fn from_covariance(psi: f64, weight: f64, omega: &[f64], q: usize) -> Result<Self, CoreError> {
+        let mut sym = validated_symmetric_matrix(omega, q, q)?;
+        let eigen = basis::dense_eigen(&mut sym, q, q)?;
+        let lmax = eigen.values[0];
+        if !lmax.is_finite() || lmax <= 0.0 {
+            return Err(CoreError::degenerate(
+                "SVP covariance matrix is not positive definite",
+            ));
+        }
+        let pd_floor = f64::EPSILON * lmax;
+        if eigen
+            .values
+            .iter()
+            .any(|&v| !v.is_finite() || v <= pd_floor || !v.recip().is_finite())
+        {
+            return Err(CoreError::degenerate(
+                "SVP covariance matrix is singular or indefinite",
+            ));
+        }
+        let mut sym_sqrt = vec![0.0_f64; q * q];
+        let mut inv_vals = Vec::with_capacity(q);
+        let mut log_det = 0.0_f64;
+        for (k, &lam) in eigen.values.iter().enumerate() {
+            let s = lam.sqrt();
+            inv_vals.push(lam.recip());
+            log_det += lam.ln();
+            let vk = &eigen.vectors[k * q..(k + 1) * q];
+            for i in 0..q {
+                let sv_i = s * vk[i];
+                let row = &mut sym_sqrt[i * q..(i + 1) * q];
+                for j in i..q {
+                    row[j] += sv_i * vk[j];
+                }
+            }
+        }
+        for i in 0..q {
+            for j in 0..i {
+                sym_sqrt[i * q + j] = sym_sqrt[j * q + i];
+            }
+        }
+        Ok(Self {
+            psi,
+            weight,
+            sym_sqrt,
+            vecs: eigen.vectors,
+            inv_vals,
+            log_det,
+        })
+    }
+
+    #[inline]
+    fn quad_form(&self, x: &[f64], q: usize) -> f64 {
+        let mut acc = 0.0_f64;
+        for (row, &inv_lam) in self.vecs.chunks_exact(q).zip(&self.inv_vals) {
+            let dot: f64 = row.iter().zip(x).map(|(&v, &xj)| v * xj).sum();
+            acc += inv_lam * dot * dot;
+        }
+        acc
+    }
 }
 
 #[inline]
 fn eval_radial_terms(
     psi: f64,
-    d: f64,
-    q_quad: f64,
+    (d, log_d): (f64, f64),
+    log_half_psi2_qv: f64,
+    inv_sqrt_qv: f64,
     rho_a: f64,
-    tab_a: &GammaTable,
-    tab_ap1: &GammaTable,
+    (tab_a, tab_ap1): (&GammaTable, &GammaTable),
 ) -> (f64, f64) {
-    if d <= 0.0 {
-        return (1.0, psi);
-    }
-    let x = psi / d;
-    let t = 0.5 * x * x * q_quad;
-    let f_val = tab_a.eval(t);
-    let m_val = (2.0 / q_quad).sqrt() * rho_a * tab_ap1.eval(t);
-    let d_a_val = psi * f_val - d * m_val;
-    (f_val, d_a_val)
+    let u = log_half_psi2_qv - 2.0 * log_d;
+    let f_val = tab_a.eval_log(u);
+    let m_val = std::f64::consts::SQRT_2 * inv_sqrt_qv * rho_a * tab_ap1.eval_log(u);
+    (f_val, psi * f_val - d * m_val)
 }
 
 fn eval_exact_profile(
@@ -278,17 +344,33 @@ fn eval_exact_profile(
     Ok(total)
 }
 
-fn quad_form_sym(mat: &[f64], x: &[f64], q: usize) -> f64 {
-    let mut acc = 0.0_f64;
-    for i in 0..q {
-        let row = &mat[i * q..(i + 1) * q];
-        let mut dot = 0.0_f64;
-        for j in 0..q {
-            dot += row[j] * x[j];
+#[allow(clippy::too_many_arguments)]
+fn fill_q_and_weights(
+    components: &[ThetaComponent],
+    y: &[f64],
+    q: usize,
+    half_q: f64,
+    log_prop: &[f64],
+    q_row: &mut [f64],
+    log_f: &mut [f64],
+    r_row: &mut [f64],
+) -> Result<(), CoreError> {
+    let m_grid = components.len();
+    for (i, comp) in components.iter().enumerate() {
+        let qv = comp.quad_form(y, q);
+        if !qv.is_finite() || qv <= 0.0 {
+            return Err(CoreError::numerical_accuracy(
+                "SVP scale quadratic form is non-positive",
+            ));
         }
-        acc += x[i] * dot;
+        q_row[i] = qv;
+        log_f[i] = -0.5 * comp.log_det - half_q * qv.ln();
     }
-    acc
+    let lse = log_sum_exp((0..m_grid).map(|i| log_prop[i] + log_f[i]));
+    for i in 0..m_grid {
+        r_row[i] = (log_f[i] - lse).exp();
+    }
+    Ok(())
 }
 
 fn build_draw_d_grid(
@@ -342,21 +424,20 @@ fn solve_psi_for_obs(
 ) -> Result<f64, CoreError> {
     let m_grid = components.len();
     let half_q = 0.5 * (q as f64);
-    let mut q_vals = Vec::with_capacity(m_grid);
-    let mut log_f = Vec::with_capacity(m_grid);
-    for comp in components {
-        let qv = quad_form_sym(&comp.inv, y_s, q);
-        if !qv.is_finite() || qv <= 0.0 {
-            return Err(CoreError::numerical_accuracy(
-                "SVP scale quadratic form is non-positive",
-            ));
-        }
-        q_vals.push(qv);
-        log_f.push(-0.5 * comp.log_det - half_q * qv.ln());
-    }
-    let lse = log_sum_exp(log_f.iter().copied());
-    let log_m = (m_grid as f64).ln();
-    let r_vals: Vec<f64> = log_f.iter().map(|&lf| (lf - lse + log_m).exp()).collect();
+    let mut q_vals = vec![0.0_f64; m_grid];
+    let mut log_f = vec![0.0_f64; m_grid];
+    let mut r_vals = vec![0.0_f64; m_grid];
+    let uniform_log_prop = vec![-(m_grid as f64).ln(); m_grid];
+    fill_q_and_weights(
+        components,
+        y_s,
+        q,
+        half_q,
+        &uniform_log_prop,
+        &mut q_vals,
+        &mut log_f,
+        &mut r_vals,
+    )?;
 
     let d_grid = build_draw_d_grid(&q_vals, components, q);
     let mut best_k = 0usize;
@@ -368,12 +449,6 @@ fn solve_psi_for_obs(
             best_k = k;
         }
     }
-    let mut lo = if best_k > 0 { d_grid[best_k - 1] } else { 0.0 };
-    let mut hi = if best_k + 1 < D_GRID_POINTS {
-        d_grid[best_k + 1]
-    } else {
-        d_grid[best_k] * 2.0
-    };
     let ln_gamma_a = libm::lgamma(a);
     let eval_deriv = |d: f64| -> Result<f64, CoreError> {
         let mut deriv = 0.0_f64;
@@ -382,15 +457,45 @@ fn solve_psi_for_obs(
             let x = comp.psi / d;
             let t = 0.5 * x * x * qv;
             let m_val = (2.0 / qv).sqrt() * rho_a * regularized_gamma_p(a + 0.5, t)?;
-            let log_pdf = a * t.ln() - t - ln_gamma_a;
-            let f_pdf_scaled = if log_pdf < -745.0 {
+            let f_pdf_scaled = if !t.is_finite() || t > 1e6 {
                 0.0
             } else {
-                (2.0 / d) * log_pdf.exp()
+                let log_pdf = a * t.ln() - t - ln_gamma_a;
+                if log_pdf >= -745.0 {
+                    (2.0 / d) * log_pdf.exp()
+                } else {
+                    0.0
+                }
             };
             deriv += r_vals[i] * (-comp.weight * m_val + lambdas[i] * f_pdf_scaled);
         }
         Ok(deriv)
+    };
+    let mut lo = if best_k > 0 { d_grid[best_k - 1] } else { 0.0 };
+    let mut hi = if best_k + 1 < D_GRID_POINTS {
+        d_grid[best_k + 1]
+    } else {
+        let mut bound = d_grid[best_k] * 2.0;
+        let mut bracketed = false;
+        for _ in 0..40 {
+            if !bound.is_finite() {
+                return Err(CoreError::numerical_accuracy(
+                    "svpscale failed to bracket finite upper minimizer",
+                ));
+            }
+            if eval_deriv(bound)? >= 0.0 {
+                bracketed = true;
+                break;
+            }
+            lo = bound;
+            bound *= 2.0;
+        }
+        if !bracketed {
+            return Err(CoreError::numerical_accuracy(
+                "svpscale failed to bracket upper minimizer",
+            ));
+        }
+        bound
     };
     let lo_probe = lo.max(1e-12);
     let d_lo = eval_deriv(lo_probe)?;
@@ -462,6 +567,11 @@ pub fn run_svp_scale(request: &SvpScaleRequest<'_>) -> Result<SvpScaleOutput, Co
         return Err(CoreError::invalid_input("svpscale draw count too small")
             .with_message(format!("svpscale requires nrep >= {MIN_SCALE_DRAWS}")));
     }
+    if request.max_iter == 0 {
+        return Err(CoreError::invalid_input(
+            "svpscale max_iter must be a positive integer",
+        ));
+    }
     if let Some(ref_d) = request.reference_distance {
         if !ref_d.is_finite() || ref_d <= 0.0 {
             return Err(CoreError::invalid_input(
@@ -470,10 +580,13 @@ pub fn run_svp_scale(request: &SvpScaleRequest<'_>) -> Result<SvpScaleOutput, Co
         }
     }
     if let Some(mult) = request.multipliers {
-        if mult.len() != SVP_SCALE_GRID_LEN || mult.iter().any(|&v| !v.is_finite() || v < 0.0) {
+        if mult.len() != SVP_SCALE_GRID_LEN
+            || mult.iter().any(|&v| !v.is_finite() || v < 0.0)
+            || mult.iter().all(|&v| v == 0.0)
+        {
             return Err(
                 CoreError::invalid_input("invalid svpscale multipliers").with_message(format!(
-                    "svpscale multipliers must have length {SVP_SCALE_GRID_LEN} with finite non-negative entries"
+                    "svpscale multipliers must have length {SVP_SCALE_GRID_LEN} with finite non-negative entries and at least one positive multiplier"
                 )),
             );
         }
@@ -492,15 +605,20 @@ pub fn run_svp_scale(request: &SvpScaleRequest<'_>) -> Result<SvpScaleOutput, Co
         let m = prep.m;
         let q_max = prep.lbm.eigenvalues_raw.len();
 
-        // Determine `q`: use user `q` or select optimal `q*` at alpha = 0.05 (using `run_svp_test` criterion).
-        let q_sel = if let Some(q) = request.q {
-            q
+        // Determine `q`: use user `q` or select optimal `q*` at alpha = 0.05 (reusing calibrated c0).
+        let (q_sel, c0) = if let Some(q) = request.q {
+            (q, calibrate_geometry(&prep.geom, request.avc)?.c_norm)
         } else {
             let mesh = crate::mesh::DecayMesh::build(&prep.geom, request.avc, false)?;
-            let omegas_max =
-                project_centered_omegas(&prep.geom, &prep.lbm.vectors, q_max, &mesh.rates_norm)?;
+            let omegas_max = project_centered_omegas(
+                &prep.geom,
+                &prep.lbm.vectors,
+                q_max,
+                &mesh.rates_norm,
+                true,
+            )?;
             let lambdas_all = super::normalize_lbm_eigenvalues(&prep.lbm.eigenvalues_raw);
-            select_optimal_q(
+            let q_star = select_optimal_q(
                 &omegas_max,
                 q_max,
                 &lambdas_all,
@@ -508,31 +626,43 @@ pub fn run_svp_scale(request: &SvpScaleRequest<'_>) -> Result<SvpScaleOutput, Co
                 0.05,
                 1e-5,
             )?
-            .q
+            .q;
+            let c0_norm = mesh
+                .summary
+                .c0_norm
+                .ok_or_else(|| CoreError::calibration("DecayMesh missing c0_norm"))?;
+            (q_star, c0_norm)
         };
 
         // Slice retained U_q (m x q_sel) and scale-normalize eigenvalues so lambda_1* = 1 / pi^2.
-        let mut u_q = crate::zeroed(&[m, q_sel], "SVP scale basis")?;
-        for i in 0..m {
-            u_q[i * q_sel..(i + 1) * q_sel]
-                .copy_from_slice(&prep.lbm.vectors[i * q_max..i * q_max + q_sel]);
-        }
+        let u_q: Cow<'_, [f64]> = if q_sel == q_max {
+            Cow::Borrowed(&prep.lbm.vectors)
+        } else {
+            let mut sliced = crate::zeroed(&[m, q_sel], "SVP scale basis")?;
+            for i in 0..m {
+                sliced[i * q_sel..(i + 1) * q_sel]
+                    .copy_from_slice(&prep.lbm.vectors[i * q_max..i * q_max + q_sel]);
+            }
+            Cow::Owned(sliced)
+        };
         let tilde_lambda_1 = prep.lbm.eigenvalues_raw[0];
         let s_l = (m as f64) / (PI * PI * tilde_lambda_1);
         let lambdas_star = super::normalize_lbm_eigenvalues(&prep.lbm.eigenvalues_raw[..q_sel]);
 
-        let cal = calibrate_geometry(&prep.geom, request.avc)?;
-        let c0 = cal.c_norm;
         let c_grid: Vec<f64> = (0..N_C)
             .map(|a| c0 * (5.0 * (a as f64) / ((N_C - 1) as f64)).exp())
             .collect();
+        if c_grid.iter().any(|c| !c.is_finite()) {
+            return Err(CoreError::resource_limit(
+                "SVP scale exponential rate grid overflowed finite range",
+            ));
+        }
         let psi_grid: Vec<f64> = (0..N_PSI)
             .map(|b| 0.1 + 49.9 * (b as f64) / ((N_PSI - 1) as f64))
             .collect();
 
         // Project Omega_U(c_a) for the 5 grid points only (skipping final K(inf)).
-        let mut omegas_c = project_centered_omegas(&prep.geom, &u_q, q_sel, &c_grid)?;
-        omegas_c.truncate(N_C);
+        let omegas_c = project_centered_omegas(&prep.geom, &u_q, q_sel, &c_grid, false)?;
 
         let weight = 1.0 / (SVP_SCALE_GRID_LEN as f64);
         let mut components = Vec::with_capacity(SVP_SCALE_GRID_LEN);
@@ -543,14 +673,12 @@ pub fn run_svp_scale(request: &SvpScaleRequest<'_>) -> Result<SvpScaleOutput, Co
                 for r in 0..q_sel {
                     omega_theta[r * q_sel + r] += psi2 * lambdas_star[r];
                 }
-                let pd = symmetric_pd_factors(&omega_theta, q_sel)?;
-                components.push(ThetaComponent {
+                components.push(ThetaComponent::from_covariance(
                     psi,
                     weight,
-                    sym_sqrt: pd.sym_sqrt,
-                    inv: pd.inv,
-                    log_det: pd.log_det,
-                });
+                    &omega_theta,
+                    q_sel,
+                )?);
             }
         }
 
@@ -633,11 +761,11 @@ pub fn run_svp_scale(request: &SvpScaleRequest<'_>) -> Result<SvpScaleOutput, Co
         }
 
         let basis_metadata = basis::rank_metadata(
-            prep.lbm.metadata.kind,
+            prep.lbm.kind,
             request.q.unwrap_or(q_sel),
             q_sel,
             prep.lbm.eigenvalues_raw.len(),
-            prep.lbm.blocks.more_positive,
+            prep.lbm.more_positive,
             &prep.lbm.blocks.ends,
         );
         let mut flags = AdvisoryFlags::for_basis(&basis_metadata);
@@ -684,12 +812,19 @@ fn solve_lagrange_multipliers(
     let tab_a = GammaTable::new(a_param)?;
     let tab_ap1 = GammaTable::new(a_param + 0.5)?;
 
-    // Stratified importance sampling from the equal mixture f_p = (1/m) sum f_{theta_i}.
+    // Stratified importance sampling from f_actual = sum_i (cnt_i / nrep) f_{theta_i}.
     let z_mat = draw_standard_normal_matrix(nrep, q, seed, RngStream::SvpScale)?;
     let base_count = nrep / m_grid;
     let extra = nrep % m_grid;
+    let log_prop: Vec<f64> = (0..m_grid)
+        .map(|i| {
+            let cnt = base_count + usize::from(i < extra);
+            ((cnt as f64) / (nrep as f64)).ln()
+        })
+        .collect();
 
-    // Color draws per component via symmetric sqrt and store unit-sphere draws `Y_s` (nrep x q).
+    // Color draws per component via unique symmetric square root `sym_sqrt = V diag(sqrt(lam)) V^T`,
+    // then normalize onto the unit sphere `Y_s` (nrep x q).
     let mut y_draws = crate::zeroed(&[nrep, q], "SVP importance-sampled draws")?;
     let mut offset = 0usize;
     for (i, comp) in components.iter().enumerate() {
@@ -699,7 +834,6 @@ fn solve_lagrange_multipliers(
         }
         let z_slice = &z_mat[offset * q..(offset + cnt) * q];
         let y_slice = &mut y_draws[offset * q..(offset + cnt) * q];
-        // Y_slice (cnt x q) = Z_slice (cnt x q) * sym_sqrt (q x q) since sym_sqrt is symmetric.
         linalg::multiply(z_slice, &comp.sym_sqrt, y_slice, cnt, q, q, false);
         for row in y_slice.chunks_exact_mut(q) {
             let norm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -718,31 +852,26 @@ fn solve_lagrange_multipliers(
     }
     drop(z_mat);
 
-    // Precompute per-draw packed Q_{j, i} and importance ratios r_{j, i}.
+    // Precompute per-draw packed Q_{j, i} and unbiased importance ratios r_{j, i}.
     let total_pairs = checked_len(&[nrep, m_grid])?;
     let mut q_mat = crate::zeroed(&[total_pairs], "SVP importance quadratic forms")?;
     let mut r_mat = crate::zeroed(&[total_pairs], "SVP importance weights")?;
     let half_q = 0.5 * (q as f64);
-    let log_m = (m_grid as f64).ln();
 
-    let compute_chunk = |j_start: usize, q_out: &mut [f64], r_out: &mut [f64]| {
-        let rows = q_out.len() / m_grid;
-        let mut log_f = vec![0.0_f64; m_grid];
-        for r in 0..rows {
-            let y_row = &y_draws[(j_start + r) * q..(j_start + r + 1) * q];
-            let q_row = &mut q_out[r * m_grid..(r + 1) * m_grid];
-            let r_row = &mut r_out[r * m_grid..(r + 1) * m_grid];
-            for (i, comp) in components.iter().enumerate() {
-                let qv = quad_form_sym(&comp.inv, y_row, q).max(1e-300);
-                q_row[i] = qv;
-                log_f[i] = -0.5 * comp.log_det - half_q * qv.ln();
+    let compute_chunk =
+        |j_start: usize, q_out: &mut [f64], r_out: &mut [f64]| -> Result<(), CoreError> {
+            let rows = q_out.len() / m_grid;
+            let mut log_f = vec![0.0_f64; m_grid];
+            for r in 0..rows {
+                let y_row = &y_draws[(j_start + r) * q..(j_start + r + 1) * q];
+                let q_row = &mut q_out[r * m_grid..(r + 1) * m_grid];
+                let r_row = &mut r_out[r * m_grid..(r + 1) * m_grid];
+                fill_q_and_weights(
+                    components, y_row, q, half_q, &log_prop, q_row, &mut log_f, r_row,
+                )?;
             }
-            let lse = log_sum_exp(log_f.iter().copied());
-            for i in 0..m_grid {
-                r_row[i] = (log_f[i] - lse + log_m).exp();
-            }
-        }
-    };
+            Ok(())
+        };
 
     if use_parallel() && nrep >= 512 {
         let chunk_draws = 512usize;
@@ -751,13 +880,13 @@ fn solve_lagrange_multipliers(
             .par_chunks_mut(stride)
             .zip(r_mat.par_chunks_mut(stride))
             .enumerate()
-            .for_each(|(c_idx, (qc, rc))| compute_chunk(c_idx * chunk_draws, qc, rc));
+            .try_for_each(|(c_idx, (qc, rc))| compute_chunk(c_idx * chunk_draws, qc, rc))?;
     } else {
-        compute_chunk(0, &mut q_mat, &mut r_mat);
+        compute_chunk(0, &mut q_mat, &mut r_mat)?;
     }
     drop(y_draws);
 
-    // Precompute per-draw d-grid once.
+    // Precompute per-draw d-grid once, along with log(d_grid[k]) for fast table lookups.
     let mut d_grids = crate::zeroed(&[checked_len(&[nrep, D_GRID_POINTS])?], "SVP d grids")?;
     for (q_row, grid_out) in q_mat
         .chunks_exact(m_grid)
@@ -769,7 +898,7 @@ fn solve_lagrange_multipliers(
     // Parallel chunking for fixed-order constraint accumulation (thread-count invariant).
     let chunk_draws = 512usize;
     let n_chunks = nrep.div_ceil(chunk_draws);
-    let mut lambdas: Vec<f64> = vec![0.1; m_grid];
+    let mut lambdas = vec![0.1_f64; m_grid];
     let mut m_mom = vec![0.0_f64; m_grid];
     let mut v_mom = vec![0.0_f64; m_grid];
     let tol = (2.5 / (nrep as f64).sqrt()).max(0.005);
@@ -788,10 +917,14 @@ fn solve_lagrange_multipliers(
                 let end = (start + chunk_draws).min(nrep);
                 let mut sum_rf = vec![0.0_f64; m_grid];
                 let mut p_vals = [0.0_f64; D_GRID_POINTS];
+                let mut d_logs = [0.0_f64; D_GRID_POINTS];
                 for j in start..end {
                     let q_row = &q_mat[j * m_grid..(j + 1) * m_grid];
                     let r_row = &r_mat[j * m_grid..(j + 1) * m_grid];
                     let d_grid = &d_grids[j * D_GRID_POINTS..(j + 1) * D_GRID_POINTS];
+                    for k in 1..D_GRID_POINTS {
+                        d_logs[k] = d_grid[k].ln();
+                    }
                     p_vals.fill(0.0);
                     for i in 0..m_grid {
                         let ri = r_row[i];
@@ -801,11 +934,18 @@ fn solve_lagrange_multipliers(
                         let comp = &components[i];
                         let qv = q_row[i];
                         let lam_i = lam[i];
+                        let log_base = (0.5 * comp.psi * comp.psi * qv).ln();
+                        let inv_sqrt_qv = qv.sqrt().recip();
                         p_vals[0] += ri * (comp.weight * comp.psi - 0.5 * lam_i);
                         for k in 1..D_GRID_POINTS {
-                            let d = d_grid[k];
-                            let (f_val, d_a_val) =
-                                eval_radial_terms(comp.psi, d, qv, rho_a, &tab_a, &tab_ap1);
+                            let (f_val, d_a_val) = eval_radial_terms(
+                                comp.psi,
+                                (d_grid[k], d_logs[k]),
+                                log_base,
+                                inv_sqrt_qv,
+                                rho_a,
+                                (&tab_a, &tab_ap1),
+                            );
                             p_vals[k] += ri * (comp.weight * d_a_val + lam_i * (0.5 - f_val));
                         }
                     }
@@ -836,10 +976,11 @@ fn solve_lagrange_multipliers(
                             sum_rf[i] += r_row[i];
                         }
                     } else {
+                        let two_log_d = 2.0 * d_star.ln();
                         for i in 0..m_grid {
-                            let x = components[i].psi / d_star;
-                            let t = 0.5 * x * x * q_row[i];
-                            sum_rf[i] += r_row[i] * tab_a.eval(t);
+                            let u = (0.5 * components[i].psi * components[i].psi * q_row[i]).ln()
+                                - two_log_d;
+                            sum_rf[i] += r_row[i] * tab_a.eval_log(u);
                         }
                     }
                 }

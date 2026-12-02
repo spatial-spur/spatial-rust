@@ -33,8 +33,10 @@
 \title{Spatial Correlation-Robust Inference, SVP Stability Tests, and SPUR Diagnostics}
 \description{
 Calculate spatial correlation-robust intervals for fitted unweighted regressions,
-run spatial unit root diagnostics, invert spatial half-life tests, and transform
-spatial observations. The functions use a shared native numerical engine.
+test for spatially varying coefficients (\code{svptest}) and estimate variation
+scale (\code{svpscale}), run spatial unit root diagnostics, invert spatial
+half-life tests, and transform spatial observations. The functions use a shared
+native numerical engine.
 }
 \usage{
 scpc(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = NULL,
@@ -119,19 +121,18 @@ analysis variables.}
 \item{ncoef}{The number of coefficients to report.}
 \item{avc}{The upper bound on average pairwise correlation.}
 \item{method}{Spatial geometry choice \code{"auto"}, \code{"exact"}, or \code{"nystrom"}.}
-\item{large_n_seed, landmarks, landmark_samples}{Settings for the Nyström ensemble.}
+\item{large_n_seed, landmarks, landmark_samples}{Settings for the Nyström ensemble (\code{landmarks >= 3} for \code{svptest} and \code{svpscale}).}
 \item{uncond, inference}{Select conditional OLS, conditional ordinary 2SLS, or
 unconditional inference.}
 \item{cvs}{Whether to return additional critical values.}
-\item{cv_tolerance}{The critical-value tolerance in t units.}
+\item{cv_tolerance}{The critical-value solver tolerance (in t units for \code{scpc} or \eqn{\xi_q^s} scale units for \code{svptest}).}
 \item{backend}{Native backend selector \code{"rust"} or \code{"auto"}.}
 \item{nthreads}{Optional positive native thread budget.}
 \item{formula}{A regression formula, one-response formula, or supplied variable
 names, depending on the procedure.}
 \item{test}{One of \code{"i0"}, \code{"i1"}, \code{"i0resid"}, or \code{"i1resid"}.}
-\item{q}{The number of low-frequency spatial directions.}
-\item{nrep}{Requested simulation draws. Defaults to 100,000 or the width of
-the supplied draw matrix.}
+\item{q}{The number of low-frequency spatial directions (\code{NULL} selects optimal \code{q} automatically in \code{svptest} and \code{svpscale}).}
+\item{nrep}{Requested simulation draws. Defaults to 100,000 (minimum 500 when fitting multipliers in \code{svpscale}) or the width of the supplied draw matrix.}
 \item{nrep_tune}{Optional tuning draw count when seeding diagnostics in the core.}
 \item{seed}{Unsigned 32-bit integer seed in \code{[0, 2^32 - 1]} for core ChaCha20 simulation draws. Caller R RNG state is never read or modified.}
 \item{h0}{Point-null half-life value in \code{[0, Inf]} for \code{spurhalflife_point}.}
@@ -175,5 +176,7 @@ version and provider.
 \examples{
 d <- load_chetty_data()
 d <- d[complete.cases(d[c("am", "fracblack", "lat", "lon")]), ][1:60, ]
-scpc(lm(am ~ fracblack, d), d, lon = "lon", lat = "lat", nthreads = 1L)
+fit <- lm(am ~ fracblack, d)
+scpc(fit, d, lon = "lon", lat = "lat", nthreads = 1L)
+svptest(fit, d, lon = "lon", lat = "lat", q = 6L, parm = "fracblack", nthreads = 1L)
 }

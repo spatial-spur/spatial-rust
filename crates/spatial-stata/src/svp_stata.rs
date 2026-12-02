@@ -1,6 +1,6 @@
 //! Stata postestimation adapters for `svptest` and `svpscale`.
 
-use spatial_core::svp_op::scale::SVP_SCALE_GRID_LEN;
+use spatial_core::svp_op::SVP_SCALE_GRID_LEN;
 use spatial_core::{run_svp_scale, run_svp_test, SvpGeometry, SvpScaleRequest, SvpTestRequest};
 
 use crate::fitted::{load_fitted_regression, site_scores_subset};
@@ -39,7 +39,7 @@ fn parse_optional_q(raw: &str) -> Result<Option<usize>, String> {
 }
 
 pub fn run_svp_test_cmd(args: &[&str]) -> Result<(), String> {
-    let [d, regressors, report, has_cons, endog, excluded, cluster, geographic, avc, q_arg, alpha, cv_tolerance, method, seed, landmarks, samples, nthreads, estimates, y_scale_hint, table, meta, eigs_file, qsearch_file] =
+    let [_, _, _, _, _, _, _, _, avc, q_arg, alpha, cv_tolerance, method, seed, landmarks, samples, nthreads, estimates, y_scale_hint, table, meta, eigs_file, qsearch_file] =
         *args
     else {
         return Err("invalid SVP test plugin argument count".into());
@@ -50,24 +50,13 @@ pub fn run_svp_test_cmd(args: &[&str]) -> Result<(), String> {
     let q_opt = parse_optional_q(q_arg)?;
     let geometry = parse_svp_geometry(method, seed, landmarks, samples)?;
     let nthreads = parse_nthreads(nthreads)?;
-    let (loaded, d_val, _) = load_fitted_regression(
-        d,
-        regressors,
-        report,
-        has_cons,
-        endog,
-        excluded,
-        cluster,
-        geographic,
-        estimates,
-        y_scale_hint,
-    )?;
+    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint)?;
     let site_scores = site_scores_subset(&loaded)?;
 
     let out = run_svp_test(&SvpTestRequest {
         coords: &loaded.coords,
         n_sites: loaded.n_sites,
-        d: d_val,
+        d: loaded.d,
         metric: loaded.metric,
         site_scores: &site_scores,
         k_coef: loaded.k,
@@ -80,7 +69,11 @@ pub fn run_svp_test_cmd(args: &[&str]) -> Result<(), String> {
     })
     .map_err(format_core_error)?;
 
-    let mut table_rows = Vec::with_capacity(loaded.k * 7);
+    let table_cap = loaded
+        .k
+        .checked_mul(7)
+        .ok_or_else(|| "SVP table size overflow".to_string())?;
+    let mut table_rows = Vec::with_capacity(table_cap);
     for j in 0..loaded.k {
         table_rows.extend_from_slice(&[
             out.statistic[j],
@@ -127,7 +120,7 @@ pub fn run_svp_test_cmd(args: &[&str]) -> Result<(), String> {
 }
 
 pub fn run_svp_scale_cmd(args: &[&str]) -> Result<(), String> {
-    let [d, regressors, report, has_cons, endog, excluded, cluster, geographic, avc, q_arg, ref_dist, seed, nrep, max_iter, mult_in, method, large_n_seed, landmarks, samples, nthreads, estimates, y_scale_hint, table, meta, max_viol_scal, mult_out, cgrid_out, psigrid_out] =
+    let [_, _, _, _, _, _, _, _, avc, q_arg, ref_dist, seed, nrep, max_iter, mult_in, method, large_n_seed, landmarks, samples, nthreads, estimates, y_scale_hint, table, meta, max_viol_scal, mult_out, cgrid_out, psigrid_out] =
         *args
     else {
         return Err("invalid SVP scale plugin argument count".into());
@@ -147,20 +140,12 @@ pub fn run_svp_scale_cmd(args: &[&str]) -> Result<(), String> {
     let seed = parse_seed(seed)?;
     let nrep = parse_usize(nrep, "nrep")?;
     let max_iter = parse_usize(max_iter, "max_iter")?;
+    if max_iter < 1 {
+        return Err("max_iter must be a positive integer".into());
+    }
     let geometry = parse_svp_geometry(method, large_n_seed, landmarks, samples)?;
     let nthreads = parse_nthreads(nthreads)?;
-    let (loaded, d_val, _) = load_fitted_regression(
-        d,
-        regressors,
-        report,
-        has_cons,
-        endog,
-        excluded,
-        cluster,
-        geographic,
-        estimates,
-        y_scale_hint,
-    )?;
+    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint)?;
     let mult_buf = if mult_in == "_" {
         None
     } else {
@@ -171,7 +156,7 @@ pub fn run_svp_scale_cmd(args: &[&str]) -> Result<(), String> {
     let out = run_svp_scale(&SvpScaleRequest {
         coords: &loaded.coords,
         n_sites: loaded.n_sites,
-        d: d_val,
+        d: loaded.d,
         metric: loaded.metric,
         site_scores: &site_scores,
         direction_sq_sums: &loaded.direction_sq_sums[..loaded.k],
@@ -188,7 +173,11 @@ pub fn run_svp_scale_cmd(args: &[&str]) -> Result<(), String> {
     })
     .map_err(format_core_error)?;
 
-    let mut table_rows = Vec::with_capacity(loaded.k * 4);
+    let table_cap = loaded
+        .k
+        .checked_mul(4)
+        .ok_or_else(|| "SVP table size overflow".to_string())?;
+    let mut table_rows = Vec::with_capacity(table_cap);
     for j in 0..loaded.k {
         table_rows.extend_from_slice(&[
             out.kappa_unit[j],
@@ -225,4 +214,45 @@ pub fn run_svp_scale_cmd(args: &[&str]) -> Result<(), String> {
     write_matrix(cgrid_out, 1, out.c_grid.len(), &out.c_grid)?;
     write_matrix(psigrid_out, 1, out.psi_grid.len(), &out.psi_grid)?;
     save_macro("_native_dist_units", out.distance_units.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fitted::LoadedRegression;
+    use crate::StataDesign;
+    use spatial_core::Metric;
+
+    #[test]
+    fn parse_optional_q_and_site_scores_subset_behave_consistently() {
+        assert_eq!(parse_optional_q("0").unwrap(), None);
+        assert_eq!(parse_optional_q("-1").unwrap(), None);
+        assert_eq!(parse_optional_q("5").unwrap(), Some(5));
+        assert!(parse_optional_q("1").is_err());
+
+        let loaded = LoadedRegression {
+            d: 2,
+            endog: 0,
+            n_obs: 3,
+            n_sites: 2,
+            k: 2,
+            p: 3,
+            metric: Metric::Euclidean,
+            coords: vec![0.0, 0.0, 1.0, 1.0],
+            membership: Some(vec![0, 1, 0]),
+            design: StataDesign {
+                x: vec![0.0; 9],
+                z: None,
+                z_cols: 0,
+            },
+            scores: vec![1.0, 2.0, 99.0, 3.0, 4.0, 88.0, 5.0, 6.0, 77.0],
+            bread: vec![0.0; 9],
+            direction_sq_sums: vec![1.0; 3],
+            estimates: vec![0.0; 3],
+        };
+        assert_eq!(
+            site_scores_subset(&loaded).unwrap(),
+            vec![6.0, 8.0, 3.0, 4.0]
+        );
+    }
 }

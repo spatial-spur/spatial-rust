@@ -668,9 +668,9 @@ mod tests {
     fn dispatch_checks_the_unified_abi() {
         assert!(dispatch(&["ping_unified_v1"]).is_ok());
         assert!(dispatch(&["result_metadata"]).is_ok());
-        assert!(dispatch(&["fitted_scpc"])
-            .unwrap_err()
-            .contains("argument count"));
+        for cmd in ["fitted_scpc", "svp_test", "svp_scale"] {
+            assert!(dispatch(&[cmd]).unwrap_err().contains("argument count"));
+        }
         for command in ["model_exact_scpc", "model_approx_scpc", "ping_v7"] {
             assert!(dispatch(&[command])
                 .unwrap_err()

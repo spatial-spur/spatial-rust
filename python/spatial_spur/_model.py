@@ -27,6 +27,7 @@ class Fit:
     host: str
     fe_id: NDArray[np.int64] | None = None
     residualize: Callable[[FloatMatrix], FloatMatrix] | None = None
+    direction: FloatMatrix | None = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,7 @@ def _extract_statsmodels(model) -> Fit:
         labels,
         frame,
         "statsmodels",
+        direction=x,
     )
 
 
@@ -245,6 +247,7 @@ def _extract_pyfixest(model) -> Fit:
         "pyfixest",
         fe_id,
         residualize,
+        direction,
     )
 
 
@@ -445,3 +448,50 @@ def spatial_sites(
     if np.any(coordinates != sites[codes]):
         raise ValueError("Coordinates must be constant within each spatial cluster")
     return Sites(sites, levels, codes, geographic, units)
+
+
+def prepare_fit_sites(
+    fit: Fit,
+    data: pd.DataFrame | None,
+    *,
+    lon: str | None,
+    lat: str | None,
+    coords_euclidean: Sequence[str] | None,
+    coords: Any,
+    geographic: bool,
+    units: str | None,
+    cluster: str | Sequence | None,
+    row_id: str | None,
+) -> tuple[Sites, pd.Index]:
+    if coords is None:
+        if coords_euclidean is not None and geographic:
+            raise ValueError("Do not set geographic=True with Euclidean coordinates")
+        columns = coordinate_columns(lon, lat, coords_euclidean)
+        keys = (*columns, cluster) if isinstance(cluster, str) else columns
+        sample, obs = align_frame(fit, data, row_id, keys)
+        coordinates = coordinates_from_frame(sample, columns)
+        geographic = lon is not None
+        if isinstance(cluster, str):
+            if cluster not in sample:
+                raise ValueError(f"Spatial cluster column {cluster!r} is missing")
+            cluster = sample[cluster]
+    else:
+        if any(value is not None for value in (lon, lat, coords_euclidean, row_id, data)):
+            raise ValueError(
+                "With explicit coords, supply coordinates and labels in fitted row order"
+            )
+        if isinstance(cluster, str):
+            raise ValueError("With explicit coords, supply cluster as fitted-order labels")
+        coordinates = numeric_matrix(coords, "Coordinates")
+        obs = fit.labels if fit.labels is not None else pd.RangeIndex(len(fit.design))
+    return spatial_sites(coordinates, obs, cluster, geographic, units), obs
+
+
+def resolve_geometry_method(method: str, n_sites: int) -> str:
+    if method == "approx":
+        method = "nystrom"
+    if method not in {"auto", "exact", "nystrom"}:
+        raise ValueError("method must be 'auto', 'exact', or 'nystrom'")
+    if method == "auto":
+        return "nystrom" if n_sites >= 4500 else "exact"
+    return method

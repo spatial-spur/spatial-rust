@@ -6,57 +6,6 @@ program svptest, rclass sortpreserve
         SAMples(integer 20) TOLerance(real 1e-5) CLuster(varname) ///
         BACKend(string) NThreads(integer -1)]
 
-    local estimator "`e(cmd)'"
-    if !inlist("`estimator'", "regress", "areg", "ivregress") {
-        di as error "svptest supports unweighted regress, one-way areg, and ivregress 2sls"
-        exit 198
-    }
-    if "`e(wtype)'" != "" {
-        di as error "svptest requires an unweighted fit"
-        exit 198
-    }
-    if `"`e(offset)'"' != "" | `"`e(offset1)'"' != "" {
-        di as error "svptest does not support regression offsets"
-        exit 198
-    }
-    if "`estimator'" == "ivregress" {
-        if "`e(absvar)'" != "" {
-            di as error "svptest does not support ivregress with absorb()"
-            exit 198
-        }
-        if "`e(estimator)'" != "2sls" {
-            di as error "svptest supports ordinary ivregress 2sls"
-            exit 198
-        }
-    }
-    if "`estimator'" == "areg" {
-        local fe "`e(absvar)'"
-        local count : word count `fe'
-        if `count' != 1 {
-            di as error "svptest supports areg with one plain categorical absorb() variable"
-            exit 198
-        }
-        capture confirm variable `fe', exact
-        if _rc {
-            di as error "svptest supports areg with one plain categorical absorb() variable"
-            exit 198
-        }
-    }
-
-    local method = lower(trim(`"`method'"'))
-    if ("`exact'" != "" & "`approx'" != "") | ///
-        ("`method'" != "" & ("`exact'" != "" | "`approx'" != "")) {
-        di as error "Specify the geometry method once"
-        exit 198
-    }
-    if "`exact'" != "" local method exact
-    if "`approx'" != "" local method nystrom
-    if "`method'" == "approx" local method nystrom
-    if "`method'" == "" local method auto
-    if !inlist("`method'", "auto", "exact", "nystrom") | `k' == 0 | `k' < -1 {
-        di as error "Use method(auto), method(exact), or method(nystrom) and a positive k()"
-        exit 198
-    }
     if !(`avc' > 0 & `avc' < 1) {
         di as error "avc() must be strictly between 0 and 1"
         exit 198
@@ -79,157 +28,33 @@ program svptest, rclass sortpreserve
     }
 
     _spatial_spur load, backend(`"`backend'"') nthreads(`nthreads')
-    foreach key in provider specification rng_id {
-        local `key' "`r(`key')'"
-    }
+    local provider "`r(provider)'"
+    local specification "`r(specification)'"
     local profile_id "`r(profile)'"
 
-    tempvar esample residual
-    quietly gen byte `esample' = e(sample)
-    _spatial_spur coords, sample(`esample') `latlong' minobs(3)
-    local coords `r(coords)'
-    local d = r(d)
-    local n_sites = r(n)
-    if "`cluster'" == "" {
-        local cluster `e(clustvar)'
-        if `: word count `cluster'' > 1 {
-            di as error "Supply one actual spatial site identifier using cluster()"
-            exit 198
-        }
-    }
-    local groups
-    if "`cluster'" != "" {
-        tempvar group_id
-        quietly count if `esample' & missing(`cluster')
-        if r(N) {
-            di as error "Cluster labels must be present for all fitted observations"
-            exit 198
-        }
-        quietly egen long `group_id' = group(`cluster') if `esample'
-        quietly summarize `group_id', meanonly
-        local n_sites = r(max)
-        local groups `group_id'
-    }
-    if "`method'" == "auto" local method = cond(`n_sites' >= 4500, "nystrom", "exact")
-    quietly predict double `residual' if `esample', residuals
-    tempvar squared_residual
-    quietly gen double `squared_residual' = `residual'^2 if `esample'
-    quietly summarize `squared_residual', meanonly
-    if r(N) != e(N) | reldif(r(sum), e(rss)) > 1e-9 {
-        di as error "The current observations no longer reproduce the fitted regression residuals"
-        exit 198
-    }
-
-    tempname estimates omitted subset
-    matrix `estimates' = e(b)
-    quietly _ms_omit_info `estimates'
-    matrix `omitted' = r(omit)
-    local columns : colnames `estimates'
-    local indices
-    local actual_names
-    local regressors
-    local has_cons = 0
-    local j = 0
-    local endog_count = 0
-    local endog `"`e(instd)'"'
-    local endog : subinstr local endog "bn." ".", all
-    local exog_terms
-    foreach term of local columns {
-        local ++j
-        if `omitted'[1,`j'] != 0 continue
-        if `has_cons' {
-            di as error "_cons must be the last fitted column"
-            exit 198
-        }
-        if "`term'" == "_cons" {
-            if "`estimator'" == "areg" continue
-            local has_cons = 1
-        }
-        else {
-            local normalized : subinstr local term "bn." ".", all
-            local is_endog : list normalized in endog
-            if `is_endog' {
-                if "`exog_terms'" != "" {
-                    di as error "Fitted endogenous and exogenous columns cannot be aligned"
-                    exit 198
-                }
-                local ++endog_count
-            }
-            else local exog_terms `exog_terms' `normalized'
-            quietly fvrevar `term' if `esample'
-            local materialized `r(varlist)'
-            if `: word count `materialized'' != 1 {
-                di as error "Cannot identify fitted regressor `term'"
-                exit 198
-            }
-            local regressors `regressors' `materialized'
-        }
-        local indices `indices' `j'
-        local actual_names `actual_names' `term'
-    }
-    local p : word count `indices'
-    if `p' == 0 {
-        di as error "svptest requires at least one estimable coefficient"
-        exit 198
-    }
-    local report = cond(`k' == -1, `p', min(`k', `p'))
-    mata: st_matrix("`subset'", st_matrix("`estimates'")[1, strtoreal(tokens("`indices'"))])
-
-    local excluded
-    if "`estimator'" == "ivregress" {
-        if `endog_count' == 0 {
-            di as error "Cannot identify fitted endogenous regressors"
-            exit 198
-        }
-        local instruments `"`e(insts)'"'
-        foreach term of local instruments {
-            quietly _ms_parse_parts `term'
-            if r(omit) continue
-            local normalized : subinstr local term "bn." ".", all
-            local is_exog : list normalized in exog_terms
-            if `is_exog' continue
-            quietly fvrevar `term' if `esample'
-            local materialized `r(varlist)'
-            if `: word count `materialized'' != 1 {
-                di as error "Cannot identify excluded instrument `term'"
-                exit 198
-            }
-            local excluded `excluded' `materialized'
-        }
-    }
-    if "`estimator'" == "areg" {
-        local within
-        foreach var of local regressors {
-            tempvar mean centered
-            quietly egen double `mean' = mean(`var') if `esample', by(`fe')
-            quietly gen double `centered' = `var' - `mean' if `esample'
-            local within `within' `centered'
-        }
-        local regressors `within'
-    }
-
-    local nz : word count `excluded'
-    local ll = "`latlong'" != ""
-    local cl = "`groups'" != ""
     local q_arg = cond(`q' == -1, 0, `q')
     local seed_arg = trim(string(`seed', "%15.0f"))
     local avc_arg = trim(string(`avc', "%21.16g"))
     local alpha_arg = trim(string(`alpha', "%21.16g"))
     local tol_arg = trim(string(`tolerance', "%21.16g"))
-    quietly fvrevar `e(depvar)' if `esample'
-    local depvar_mat `r(varlist)'
-    quietly summarize `depvar_mat' if `esample', meanonly
-    local y_scale = cond(missing(r(min)) | missing(r(max)), 0, max(abs(r(min)), abs(r(max))))
-    local y_scale_arg = trim(string(`y_scale', "%21.16g"))
+    local clopt = cond("`cluster'" != "", "cluster(`cluster')", "")
 
     tempname table meta eigs qsearch
-    matrix `table' = J(`report', 7, .)
-    matrix `meta' = J(1, 12, .)
     tempfile eigs_file qsearch_file
-    _spatial_spur invoke, vars("`coords' `residual' `groups' `regressors' `excluded'") sample(`esample') ///
-        command(`"svp_test `d' `p' `report' `has_cons' `endog_count' `nz' `cl' `ll' `avc_arg' `q_arg' `alpha_arg' `tol_arg' `method' `seed_arg' `landmarks' `samples' "`nthreads'" `subset' `y_scale_arg' `table' `meta' "`eigs_file'" "`qsearch_file'""')
+    _spatial_spur svp_invoke, cmdname(svptest) subcmd(svp_test) k(`k') `latlong' `exact' `approx' ///
+        method(`"`method'"') `clopt' ///
+        prefix(`"`avc_arg' `q_arg' `alpha_arg' `tol_arg'"') ///
+        suffix(`"`seed_arg' `landmarks' `samples' "`nthreads'""') ///
+        outputs(`"`table' `meta' "`eigs_file'" "`qsearch_file'""')
+
+    local report = r(report)
+    local endog_count = r(endog_count)
+    local actual_names `"`r(actual_names)'"'
+    local method `"`r(method)'"'
+    local cluster `"`r(cluster)'"'
     local native_dist_units "`r(dist_units)'"
     local native_rate_units "`r(rate_units)'"
+    local ll = "`latlong'" != ""
 
     _spatial_spur loadmat, matrix(`eigs') file("`eigs_file'") colnames("eigenvalue")
     _spatial_spur loadmat, matrix(`qsearch') file("`qsearch_file'") colnames("q kappa_50")

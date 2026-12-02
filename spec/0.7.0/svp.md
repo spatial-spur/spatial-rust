@@ -4,7 +4,7 @@ This chapter is normative for methods **0.7.0**, together with the
 [scope and geometry contract](../0.6.0/README.md) and
 [numerical profile](../0.6.0/numerics.md).
 
-Provenance labels follow [0.6.0 conventions](README.md): **[P]** published
+Provenance labels follow [0.6.0 conventions](../0.6.0/README.md): **[P]** published
 definition/result, **[R]** published recommendation, **[A]** author-software
 convention, **[D]** package decision, and **[I]** algebraic consequence.
 
@@ -95,12 +95,15 @@ $\times$ $20$ linearly spaced $\psi_b = 0.1 + 49.9b/19$, equal weights $w_i = 1/
 covariance $\Omega_{\theta_i} = \Omega_U(c_a) + \psi_b^2 \Lambda_q$ is factored
 symmetrically.
 
-Using `N` stratified draws (default `100_000`) from the equal mixture
-$f_p(y_s) = m_{\text{grid}}^{-1}\sum_i f_{\theta_i}(y_s)$ via `ChaCha20Rng`
-(`RngStream::SvpScale`), the dual solver minimizes expected excess loss subject
-to $P_{\theta_i}(\Psi(Y_s) U > \psi_i) \le 1/2$. Pre-solved multipliers may be
-supplied directly to evaluate additional regressions on the same spatial map
-deterministically. Final evaluation uses exact regularized incomplete gamma
+Using $N \ge 500$ (`MIN_SCALE_DRAWS`, default `100_000`) stratified draws from the
+equal mixture $f_p(y_s) = m_{\text{grid}}^{-1}\sum_i f_{\theta_i}(y_s)$ via
+`ChaCha20Rng` (`RngStream::SvpScale`), the dual solver minimizes expected shortfall
+loss $\frac{1}{m_{\text{grid}}}\sum_i \mathbb{E}_{\theta_i}[(\psi_i - \Psi(Y_s) U)_+]$
+subject to $P_{\theta_i}(\Psi(Y_s) U > \psi_i) \le 1/2$, emitting
+`SVP_MULTIPLIERS_UNCONVERGED` if tolerance is not met within `max_iter` (≥ 1).
+Zero or orthogonal projected scores fail with `DegenerateVariance`. Pre-solved
+multipliers may be supplied directly to evaluate additional regressions on the same
+spatial map deterministically. Final evaluation uses exact regularized incomplete gamma
 $P(a, x)$ (`libm::lgamma`) and reports:
 
 $$

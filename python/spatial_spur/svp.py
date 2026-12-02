@@ -14,15 +14,17 @@ from ._model import (
     Fit,
     FloatMatrix,
     Sites,
-    align_frame,
-    coordinate_columns,
-    coordinates_from_frame,
+    prepare_fit_sites,
+    resolve_geometry_method,
     extract_fit,
-    fitted_directions,
-    numeric_matrix,
-    spatial_sites,
 )
-from .scpc import _resolve_parm_indices, integer, native_info, real_float
+from .scpc import _resolve_parm_indices, _SampleResult, integer, native_info, real_float
+
+
+def _lexsorted_coords(coords: FloatMatrix) -> FloatMatrix:
+    if len(coords) <= 1:
+        return coords
+    return coords[np.lexsort(coords[:, ::-1].T)]
 
 
 def _prepare_svp_inputs(
@@ -42,45 +44,34 @@ def _prepare_svp_inputs(
     large_n_seed: int,
     landmarks: int,
     landmark_samples: int,
-) -> tuple[Fit, Sites, pd.Index, tuple[str, ...], FloatMatrix, FloatMatrix, str, int | None]:
+    need_dir_sq: bool,
+) -> tuple[Fit, Sites, pd.Index, tuple[str, ...], FloatMatrix, FloatMatrix | None, str, int | None]:
     if not isinstance(geographic, (bool, np.bool_)):
         raise TypeError("geographic must be a boolean")
     geographic = bool(geographic)
-    landmarks = integer(landmarks, "landmarks", 3)
-    landmark_samples = integer(landmark_samples, "landmark_samples", 1)
+    integer(landmarks, "landmarks", 3)
+    integer(landmark_samples, "landmark_samples", 1)
     fit = extract_fit(model)
     idx = _resolve_parm_indices(fit.names, parm)
+    if not idx:
+        raise ValueError("parm must select at least one coefficient")
+    if len(set(idx)) != len(idx):
+        raise ValueError("parm must not contain duplicate coefficients")
     coef_names = tuple(fit.names[i] for i in idx)
 
-    if coords is None:
-        if coords_euclidean is not None and geographic:
-            raise ValueError("Do not set geographic=True with Euclidean coordinates")
-        columns = coordinate_columns(lon, lat, coords_euclidean)
-        keys = (*columns, cluster) if isinstance(cluster, str) else columns
-        sample, obs = align_frame(fit, data, row_id, keys)
-        coordinates = coordinates_from_frame(sample, columns)
-        geographic = lon is not None
-        if isinstance(cluster, str):
-            if cluster not in sample:
-                raise ValueError(f"Spatial cluster column {cluster!r} is missing")
-            cluster = sample[cluster]
-    else:
-        if any(value is not None for value in (lon, lat, coords_euclidean, row_id, data)):
-            raise ValueError(
-                "With explicit coords, supply coordinates and labels in fitted row order"
-            )
-        if isinstance(cluster, str):
-            raise ValueError("With explicit coords, supply cluster as fitted-order labels")
-        coordinates = numeric_matrix(coords, "Coordinates")
-        obs = fit.labels if fit.labels is not None else pd.RangeIndex(len(fit.design))
-
-    sites = spatial_sites(coordinates, obs, cluster, geographic, units)
-    if method == "approx":
-        method = "nystrom"
-    if method not in {"auto", "exact", "nystrom"}:
-        raise ValueError("method must be 'auto', 'exact', or 'nystrom'")
-    if method == "auto":
-        method = "nystrom" if len(sites.ids) >= 4500 else "exact"
+    sites, obs = prepare_fit_sites(
+        fit,
+        data,
+        lon=lon,
+        lat=lat,
+        coords_euclidean=coords_euclidean,
+        coords=coords,
+        geographic=geographic,
+        units=units,
+        cluster=cluster,
+        row_id=row_id,
+    )
+    method = resolve_geometry_method(method, len(sites.ids))
     seed = integer(large_n_seed, "large_n_seed", 0, 2**32 - 1) if method == "nystrom" else None
 
     obs_scores = fit.scores[:, idx]
@@ -90,13 +81,44 @@ def _prepare_svp_inputs(
         site_scores = np.zeros((len(sites.ids), len(idx)), dtype=float)
         np.add.at(site_scores, sites.membership, obs_scores)
 
-    directions = fitted_directions(fit.design, fit.instruments)[:, idx]
-    direction_sq_sums = np.sum(directions * directions, axis=0)
-    return fit, sites, obs, coef_names, site_scores, direction_sq_sums, method, seed
+    dir_sq = None
+    if need_dir_sq:
+        directions = (fit.direction if fit.direction is not None else fit.design)[:, idx]
+        dir_sq = np.sum(directions * directions, axis=0)
+    return fit, sites, obs, coef_names, site_scores, dir_sq, method, seed
+
+
+def _site_result_kwargs(
+    fit: Fit,
+    sites: Sites,
+    obs: pd.Index,
+    method: str,
+    seed: int | None,
+    landmarks: int,
+    landmark_samples: int,
+    execution: dict,
+) -> dict[str, Any]:
+    return {
+        "estimator": "ols" if fit.instruments is None else "2sls",
+        "method": method,
+        "large_n_seed": seed,
+        "landmarks": min(landmarks, len(sites.ids)) if seed is not None else None,
+        "landmark_samples": landmark_samples if seed is not None else None,
+        "observations": obs.copy(),
+        "sites": sites.ids.copy(),
+        "site_membership": (
+            tuple(range(len(obs)))
+            if sites.membership is None
+            else tuple(map(int, sites.membership))
+        ),
+        "coordinates": sites.coordinates.copy(),
+        "coordinate_units": sites.units,
+        "execution": execution,
+    }
 
 
 @dataclass(frozen=True)
-class SVPTestResult:
+class SVPTestResult(_SampleResult):
     coef_names: tuple[str, ...]
     statistic: FloatMatrix
     pvalue: FloatMatrix
@@ -138,12 +160,14 @@ class SVPTestResult:
     execution: dict = field(default_factory=dict)
 
     @property
-    def n_obs(self) -> int:
-        return len(self.observations)
-
-    @property
     def n_sites(self) -> int:
         return len(self.sites)
+
+    def __repr__(self) -> str:
+        return (
+            f"SVPTestResult(ncoef={len(self.coef_names)}, q={self.q}, "
+            f"avc={self.avc!r}, method={self.method!r}, estimator={self.estimator!r})"
+        )
 
     @property
     def stats(self) -> pd.DataFrame:
@@ -176,17 +200,20 @@ class SVPTestResult:
             f"avc={self.avc:g}, {self.n_obs} obs at {self.n_sites} sites, "
             f"backend=rust ({provider})"
         )
-        lines = [header, self.stats.to_string()]
+        lines = [header]
+        if self.method == "nystrom":
+            lines.append(
+                f"Nystrom: seed={self.large_n_seed}, landmarks={self.landmarks}, "
+                f"samples={self.landmark_samples}"
+            )
+        lines.append(self.stats.to_string())
         if self.advisories:
             lines.extend(["", f"Advisories: {', '.join(self.advisories)}"])
         return "\n".join(lines)
 
-    def __str__(self) -> str:
-        return self.summary()
-
 
 @dataclass(frozen=True)
-class SVPScaleResult:
+class SVPScaleResult(_SampleResult):
     coef_names: tuple[str, ...]
     kappa_unit: FloatMatrix
     kappa_phys: FloatMatrix
@@ -221,12 +248,15 @@ class SVPScaleResult:
     execution: dict = field(default_factory=dict)
 
     @property
-    def n_obs(self) -> int:
-        return len(self.observations)
-
-    @property
     def n_sites(self) -> int:
         return len(self.sites)
+
+    def __repr__(self) -> str:
+        return (
+            f"SVPScaleResult(ncoef={len(self.coef_names)}, q={self.q}, "
+            f"avc={self.avc!r}, reference_distance={self.reference_distance!r}, "
+            f"converged={self.converged!r}, method={self.method!r})"
+        )
 
     @property
     def stats(self) -> pd.DataFrame:
@@ -248,13 +278,16 @@ class SVPScaleResult:
             f"avc={self.avc:g}, ref_dist={self.reference_distance:g} {self.distance_units}, "
             f"converged={self.converged} (iters={self.iterations}), backend=rust ({provider})"
         )
-        lines = [header, self.stats.to_string()]
+        lines = [header]
+        if self.method == "nystrom":
+            lines.append(
+                f"Nystrom: seed={self.large_n_seed}, landmarks={self.landmarks}, "
+                f"samples={self.landmark_samples}"
+            )
+        lines.append(self.stats.to_string())
         if self.advisories:
             lines.extend(["", f"Advisories: {', '.join(self.advisories)}"])
         return "\n".join(lines)
-
-    def __str__(self) -> str:
-        return self.summary()
 
 
 def svptest(
@@ -304,6 +337,7 @@ def svptest(
         large_n_seed=large_n_seed,
         landmarks=landmarks,
         landmark_samples=landmark_samples,
+        need_dir_sq=False,
     )
     out = _native.run_svp_test(
         sites.coordinates,
@@ -314,55 +348,30 @@ def svptest(
         cv_tolerance=cv_tolerance,
         method=method,
         seed=seed,
-        landmarks=min(landmarks, len(sites.ids)),
+        landmarks=landmarks,
         samples=landmark_samples,
         latlong=sites.geographic,
         nthreads=execution["nthreads_requested"],
     )
+    for key in (
+        "reject_10",
+        "reject_05",
+        "reject_01",
+        "reject_alpha",
+        "worst_mesh_index",
+        "cv_alpha_bracket",
+        "q_candidates",
+        "advisories",
+    ):
+        out[key] = tuple(out[key])
     return SVPTestResult(
         coef_names=coef_names,
-        statistic=out["statistic"],
-        pvalue=out["pvalue"],
-        reject_10=tuple(out["reject_10"]),
-        reject_05=tuple(out["reject_05"]),
-        reject_01=tuple(out["reject_01"]),
-        reject_alpha=tuple(out["reject_alpha"]),
-        worst_mesh_index=tuple(out["worst_mesh_index"]),
-        q=out["q"],
-        q_auto=out["q_auto"],
         avc=avc,
-        alpha=out["alpha"],
-        cv_10=out["cv_10"],
-        cv_05=out["cv_05"],
-        cv_01=out["cv_01"],
-        cv_alpha=out["cv_alpha"],
-        cv_alpha_bracket=tuple(out["cv_alpha_bracket"]),
         cv_tolerance=cv_tolerance,
-        eigenvalues=out["eigenvalues"],
-        q_candidates=tuple(out["q_candidates"]),
-        q_kappa_50=out["q_kappa_50"],
-        estimator="ols" if fit.instruments is None else "2sls",
-        method=method,
-        large_n_seed=seed,
-        landmarks=min(landmarks, len(sites.ids)) if seed is not None else None,
-        landmark_samples=landmark_samples if seed is not None else None,
-        observations=obs.copy(),
-        sites=sites.ids.copy(),
-        site_membership=(
-            tuple(range(len(obs)))
-            if sites.membership is None
-            else tuple(map(int, sites.membership))
+        **_site_result_kwargs(
+            fit, sites, obs, method, seed, landmarks, landmark_samples, execution
         ),
-        coordinates=sites.coordinates.copy(),
-        coordinate_units=sites.units,
-        diameter=out["diameter"],
-        distance_units=out["distance_units"],
-        rate_units=out["rate_units"],
-        basis_metadata=out["basis_metadata"],
-        mesh_summary=out["mesh_summary"],
-        advisory_flags=out["advisory_flags"],
-        advisories=tuple(out["advisories"]),
-        execution=execution,
+        **out,
     )
 
 
@@ -422,6 +431,7 @@ def svpscale(
         large_n_seed=large_n_seed,
         landmarks=landmarks,
         landmark_samples=landmark_samples,
+        need_dir_sq=True,
     )
 
     mult_arr: Any = None
@@ -434,9 +444,30 @@ def svpscale(
             q_val = multipliers.q
         elif q_val != multipliers.q:
             raise ValueError(f"Supplied SVPScaleResult has q={multipliers.q}, expected q={q_val}")
+        if multipliers.method != method:
+            raise ValueError(
+                f"Supplied SVPScaleResult uses method={multipliers.method!r}, expected {method!r}"
+            )
+        if (
+            multipliers.n_sites != len(sites.ids)
+            or multipliers.coordinate_units != sites.units
+            or multipliers.coordinates.shape != sites.coordinates.shape
+            or not np.allclose(
+                _lexsorted_coords(multipliers.coordinates),
+                _lexsorted_coords(sites.coordinates),
+                rtol=0.0,
+                atol=1e-12,
+            )
+        ):
+            raise ValueError("Supplied SVPScaleResult was fit on a different spatial map")
         mult_arr = multipliers.multipliers
     elif multipliers is not None:
-        mult_arr = np.asarray(multipliers, dtype=float)
+        raw_mult = np.asarray(multipliers)
+        if raw_mult.dtype == bool or (
+            raw_mult.dtype == object and any(isinstance(v, (bool, np.bool_)) for v in raw_mult.flat)
+        ):
+            raise TypeError("multipliers must be real numeric values or an SVPScaleResult")
+        mult_arr = np.asarray(raw_mult, dtype=float)
 
     out = _native.run_svp_scale(
         sites.coordinates,
@@ -451,7 +482,7 @@ def svpscale(
         multipliers=mult_arr,
         method=method,
         large_n_seed=l_seed,
-        landmarks=min(landmarks, len(sites.ids)),
+        landmarks=landmarks,
         samples=landmark_samples,
         latlong=sites.geographic,
         nthreads=execution["nthreads_requested"],
@@ -463,41 +494,12 @@ def svpscale(
             stacklevel=2,
         )
 
+    out["advisories"] = tuple(out["advisories"])
     return SVPScaleResult(
         coef_names=coef_names,
-        kappa_unit=out["kappa_unit"],
-        kappa_phys=out["kappa_phys"],
-        sigma_delta_beta=out["sigma_delta_beta"],
-        psi_hat=out["psi_hat"],
-        reference_distance=out["reference_distance"],
-        q=out["q"],
-        q_auto=out["q_auto"],
         avc=avc,
-        diameter=out["diameter"],
-        distance_units=out["distance_units"],
-        c_grid=out["c_grid"],
-        psi_grid=out["psi_grid"],
-        multipliers=out["multipliers"],
-        max_constraint_violation=out["max_constraint_violation"],
-        iterations=out["iterations"],
-        converged=out["converged"],
-        estimator="ols" if fit.instruments is None else "2sls",
-        method=method,
-        large_n_seed=l_seed,
-        landmarks=min(landmarks, len(sites.ids)) if l_seed is not None else None,
-        landmark_samples=landmark_samples if l_seed is not None else None,
-        observations=obs.copy(),
-        sites=sites.ids.copy(),
-        site_membership=(
-            tuple(range(len(obs)))
-            if sites.membership is None
-            else tuple(map(int, sites.membership))
+        **_site_result_kwargs(
+            fit, sites, obs, method, l_seed, landmarks, landmark_samples, execution
         ),
-        coordinates=sites.coordinates.copy(),
-        coordinate_units=sites.units,
-        basis_metadata=out["basis_metadata"],
-        draw_provenance=out["draw_provenance"],
-        advisory_flags=out["advisory_flags"],
-        advisories=tuple(out["advisories"]),
-        execution=execution,
+        **out,
     )

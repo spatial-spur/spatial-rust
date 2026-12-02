@@ -76,38 +76,15 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
     stop("The requested inference is incompatible with this fitted ", estimator, " model",
          call. = FALSE)
   }
-  rows <- fit$rows
-  if (is.null(coords)) {
-    if (!is.null(coords_euclidean) && geographic) {
-      stop("Do not set geographic = TRUE with Euclidean coordinates", call. = FALSE)
-    }
-    columns <- .coordinate_columns(lon, lat, coords_euclidean)
-    cluster_column <- is.character(cluster) && length(cluster) == 1L
-    aligned <- .match_frame(fit, data, row_id, c(columns, if (cluster_column) cluster))
-    rows <- aligned$rows
-    geographic <- !is.null(lon)
-    coords <- .read_coordinates(aligned$data, columns, geographic)
-    if (cluster_column) {
-      if (!cluster %in% names(aligned$data)) {
-        stop("Spatial cluster column '", cluster, "' is missing", call. = FALSE)
-      }
-      cluster <- aligned$data[[cluster]]
-    }
-  } else {
-    if (!all(vapply(list(data, lon, lat, coords_euclidean, row_id), is.null, logical(1)))) {
-      stop("With explicit coords, supply coordinates and labels in fitted row order", call. = FALSE)
-    }
-    coords <- .canonical_coordinates(coords, geographic)
-  }
-  sites <- .make_sites(coords, rows, cluster)
-  if (identical(method, "approx")) method <- "nystrom"
-  method <- match.arg(method, c("auto", "exact", "nystrom"))
-  if (method == "auto") method <- if (nrow(sites$coords) >= 4500L) "nystrom" else "exact"
+  loc <- .prepare_fit_sites(fit, data, lon, lat, coords_euclidean, coords,
+                            geographic, units, cluster, row_id)
+  sites <- loc$sites
+  rows <- loc$rows
+  geographic <- loc$geographic
+  method <- .resolve_geometry_method(method, nrow(sites$coords))
   approximate <- method == "nystrom"
   seed <- if (approximate) .uint32_option(large_n_seed, "large_n_seed")
-  if (approximate) {
-    landmarks_val <- min(landmarks_val, nrow(sites$coords))
-  }
+  landmarks_reported <- if (approximate) min(landmarks_val, nrow(sites$coords)) else landmarks_val
   use <- seq_len(if (is.null(ncoef)) length(fit$estimates) else {
     .integer_option(ncoef, "ncoef", 1, length(fit$estimates))
   })
@@ -134,11 +111,9 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
     method = method, avc = avc, observations = rows, sites = sites$ids, coordinates = sites$coords,
     site_membership = if (is.null(sites$group)) seq_along(rows) else sites$group,
     n_obs = length(rows), n_sites = length(sites$ids),
-    coordinate_units = if (is.null(units)) {
-      if (geographic) "meters" else "coordinate units"
-    } else units)
+    coordinate_units = loc$units)
   approximation <- if (approximate) {
-    list(approximation = list(seed = seed, landmarks = landmarks_val, samples = samples_val))
+    list(approximation = list(seed = seed, landmarks = landmarks_reported, samples = samples_val))
   }
   out[c("wfin", "cvfin")] <- NULL
   structure(c(out, metadata, approximation, list(cv_tolerance = cv_tolerance,

@@ -1,6 +1,6 @@
 v 3
 d Spatial SPUR for Stata
-d SCPC inference, SPUR diagnostics, transformations, and half-life confidence sets.
+d SCPC inference, SVP testing/scale estimation, SPUR diagnostics, transformations, and half-life confidence sets.
 d Version: 0.7.0
 d Distribution-Date: 20261201
 d Requires: Stata version 16

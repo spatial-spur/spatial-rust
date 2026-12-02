@@ -1198,6 +1198,14 @@ fn parse_r_svp_geometry(
     }
 }
 
+fn parse_r_svp_q(q: Option<i32>) -> Result<Option<usize>, String> {
+    match q {
+        None => Ok(None),
+        Some(qv) if qv >= 2 => Ok(Some(qv as usize)),
+        Some(_) => Err("q must be an integer >= 2".into()),
+    }
+}
+
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn wrap__rust_run_svp_test(
@@ -1234,11 +1242,7 @@ pub unsafe extern "C" fn wrap__rust_run_svp_test(
         if scores.nrows != n_sites || scores.ncols == 0 {
             return Err("site_scores dimensions do not match coordinates".into());
         }
-        let q_opt = match q {
-            None => None,
-            Some(qv) if qv >= 2 => Some(qv as usize),
-            Some(_) => return Err("q must be an integer >= 2".into()),
-        };
+        let q_opt = parse_r_svp_q(q)?;
 
         let coord_rm = coords.row_major()?;
         let scores_rm = scores.row_major()?;
@@ -1347,11 +1351,7 @@ pub unsafe extern "C" fn wrap__rust_run_svp_scale(
         if scores.nrows != n_sites || scores.ncols == 0 || dir_sq.len() != scores.ncols {
             return Err("site_scores or direction_sq_sums dimensions mismatch".into());
         }
-        let q_opt = match q {
-            None => None,
-            Some(qv) if qv >= 2 => Some(qv as usize),
-            Some(_) => return Err("q must be an integer >= 2".into()),
-        };
+        let q_opt = parse_r_svp_q(q)?;
 
         let coord_rm = coords.row_major()?;
         let scores_rm = scores.row_major()?;

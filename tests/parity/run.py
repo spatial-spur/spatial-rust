@@ -87,6 +87,16 @@ def common_inputs(directory, full_chetty):
     common_ols = sm.OLS.from_formula("y ~ x + x2", common).fit()
     svp_auto = svptest(common_ols, common, **GEO)
     svp_q6 = svptest(common_ols, common, q=6, **GEO)
+    svp_ny = svptest(
+        common_ols,
+        common,
+        q=6,
+        method="nystrom",
+        landmarks=40,
+        landmark_samples=4,
+        large_n_seed=7,
+        **GEO,
+    )
     scale_q6 = svpscale(
         common_ols,
         common,
@@ -96,27 +106,18 @@ def common_inputs(directory, full_chetty):
         reference_distance=1_000_000.0,
         **GEO,
     )
-    svp_test_df = pd.concat(
-        [
-            res.stats[["statistic", "pvalue", "cv_10", "cv_05", "cv_01"]]
-            .assign(
-                case=case,
-                term=[("_cons" if n == "Intercept" else n) for n in res.coef_names],
-                q=res.q,
-            )
-            .reset_index(drop=True)
-            for case, res in (("common_auto", svp_auto), ("common_q6", svp_q6))
-        ],
-        ignore_index=True,
-    )
-    svp_scale_df = (
-        scale_q6.stats[["kappa_unit", "kappa_phys", "sigma_delta_beta", "psi_hat"]]
-        .assign(
-            case="common_q6",
-            term=[("_cons" if n == "Intercept" else n) for n in scale_q6.coef_names],
-            q=scale_q6.q,
-        )
-        .reset_index(drop=True)
+    scale_ny = svpscale(
+        common_ols,
+        common,
+        q=6,
+        seed=42,
+        nrep=1500,
+        reference_distance=1_000_000.0,
+        method="nystrom",
+        landmarks=40,
+        landmark_samples=4,
+        large_n_seed=7,
+        **GEO,
     )
     svp_mult = scale_q6.multipliers
     half = spurhalflife("y", common, q=6, draws=half_normals, normdist=True, **GEO)
@@ -157,14 +158,48 @@ def common_inputs(directory, full_chetty):
     )
     clustered.to_csv(directory / "clustered.csv", index=False, float_format="%.17g")
     clustered = pd.read_csv(directory / "clustered.csv", float_precision="round_trip")
-    cl_fit = scpc(
-        sm.OLS(clustered.y, sm.add_constant(clustered[["x"]])).fit(),
-        clustered,
-        cluster="cl",
-        **GEO,
-    )
+    clustered_ols = sm.OLS(clustered.y, sm.add_constant(clustered[["x"]])).fit()
+    cl_fit = scpc(clustered_ols, clustered, cluster="cl", **GEO)
     cl_summary = summary(cl_fit, "clustered", "levels")
     cl_summary["term"] = ["_cons" if t == "const" else t for t in cl_summary["term"]]
+
+    svp_cl = svptest(clustered_ols, clustered, cluster="cl", q=4, **GEO)
+    scale_cl = svpscale(clustered_ols, clustered, cluster="cl", q=4, seed=42, nrep=1500, **GEO)
+    svp_test_df = pd.concat(
+        [
+            res.stats[["statistic", "pvalue", "cv_10", "cv_05", "cv_01"]]
+            .assign(
+                case=case,
+                term=[("_cons" if n in ("Intercept", "const") else n) for n in res.coef_names],
+                q=res.q,
+            )
+            .reset_index(drop=True)
+            for case, res in (
+                ("common_auto", svp_auto),
+                ("common_q6", svp_q6),
+                ("nystrom_geo", svp_ny),
+                ("clustered", svp_cl),
+            )
+        ],
+        ignore_index=True,
+    )
+    svp_scale_df = pd.concat(
+        [
+            res.stats[["kappa_unit", "kappa_phys", "sigma_delta_beta", "psi_hat"]]
+            .assign(
+                case=case,
+                term=[("_cons" if n in ("Intercept", "const") else n) for n in res.coef_names],
+                q=res.q,
+            )
+            .reset_index(drop=True)
+            for case, res in (
+                ("common_q6", scale_q6),
+                ("nystrom_geo", scale_ny),
+                ("clustered", scale_cl),
+            )
+        ],
+        ignore_index=True,
+    )
 
     ny_fit = scpc(
         sm.OLS(common.y, sm.add_constant(common[["x", "x2"]])).fit(),
