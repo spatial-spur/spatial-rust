@@ -176,32 +176,40 @@ even at `N = 20,000`.
 
 ## Performance compared with the original packages
 
-The table shows median wall-clock seconds for the original package and the
-0.6.0 release candidate, with the speedup in parentheses. Both ran on the same
-Apple Silicon Mac with CPython 3.11, R 4.4.3, and StataNow/SE 19.5. We requested
-one BLAS thread for both versions and used one Rust worker for the candidate.
-Each case had one warmup and three timed calls, excluding imports, data loading,
-and the initial regression for standalone SCPC.
+The table shows median wall-clock seconds for the pinned original packages and
+Spatial SPUR 0.7.0, with the speedup in parentheses. Both ran on the same Apple
+M4 Mac (`CPython 3.11.15`, `R 4.6.2`, `StataNow/SE 19.5`) using each version's
+default threading (without artificial single-thread caps). Each cell ran in an
+isolated child process, excluding imports, data loading, and the initial OLS
+regression for standalone SCPC.
 
-| Workload | Python old → new | R old → new | Stata old → new |
+| Workload | Python old → 0.7.0 | R old → 0.7.0 | Stata old → 0.7.0 |
 | --- | ---: | ---: | ---: |
-| Exact SCPC, 200 sites | 0.126 → 0.079 (1.60×) | 0.191 → 0.084 (2.27×) | 0.199 → 0.079 (2.52×) |
-| Exact SCPC, 1,000 sites | 0.568 → 0.329 (1.73×) | 1.246 → 0.326 (3.82×) | 1.180 → 0.332 (3.55×) |
-| Approximate SCPC, 4,500 sites | 8.764 → 5.999 (1.46×) | 57.880 → 6.246 (9.27×) | 43.534 → 5.998 (7.26×) |
-| Full SPUR workflow | 1.583 → 0.349 (4.54×) | 10.247 → 0.354 (28.95×) | 11.132 → 0.365 (30.50×) |
-| Half-life confidence set | 0.400 → 0.419 (0.96×) | 1.519 → 0.427 (3.56×) | 1.891 → 0.421 (4.49×) |
-| LBM GLS transformation | 0.0323 → 0.0339 (0.95×) | 0.461 → 0.031 (14.87×) | 0.778 → 0.029 (26.83×) |
+| Exact SCPC, 200 sites | 0.12 → 0.037 (3.22×) | 0.13 → 0.039 (3.33×) | 0.16 → 0.041 (4.00×) |
+| Exact SCPC, 1,000 sites | 0.50 → 0.12 (4.10×) | 1.05 → 0.12 (9.02×) | 0.99 → 0.14 (7.34×) |
+| Approximate SCPC, 4,500 sites | 8.16 → 1.62 (5.03×) | 55.11 → 1.95 (28.32×) | 41.06 → 1.87 (22.01×) |
+| Full SPUR workflow, 693 sites | 1.72 → 0.19 (8.83×) | 10.99 → 0.19 (56.67×) | 11.74 → 0.22 (54.34×) |
+| Half-life confidence set, 693 sites | 0.51 → 0.14 (3.65×) | 1.37 → 0.14 (10.06×) | 2.04 → 0.14 (14.85×) |
+| LBM-GLS transformation, 693 sites | 0.039 → 0.025 (1.53×) | 0.48 → 0.024 (19.83×) | 0.89 → 0.030 (29.53×) |
+| LBM-GLS transformation, 5,000 sites | 16.17 → 2.40 (6.75×) | >180 → 1.94 (>93.0×) | >180 → 2.01 (>89.5×) |
+| LBM-GLS transformation, 10,000 sites | 132.51 → 7.26 (18.24×) | >180 → 4.72 (>38.2×) | >180 → 4.73 (>38.1×) |
+| Full SPUR workflow, 5,000 sites | >180 → 9.96 (>18.1×) | >180 → 12.65 (>14.2×) | >180 → 10.48 (>17.2×) |
 
-The SCPC cases used `avc = 0.03`. The 4,500-site case used 20 landmark samples
-of 1,000 sites with seed 1. The SPUR cases used 693 contiguous-US commuting
-zones, with `q = 10`, seed 42, and 500 inference draws for the simulations. The 0.6.0
-workflow also used 500 independent tuning draws. Each version ran its own
-statistical methods. The two ratios below 1 reflect small slowdowns on the
-short Python workloads. At the Python defaults of 100,000 draws and `q = 15`,
-the half-life confidence set on 200 sites took 18.58 → 5.05 seconds (3.68×).
+The first six workloads ran one warmup plus three timed calls; the three large-`N`
+workloads used a 180-second per-cell timeout (`>180`) with one warmup plus three
+timed calls when warmup took under 5 s, one warmup plus one timed call for 5–30 s,
+and one timed call otherwise. SCPC used `avc = 0.03` and `cvs = FALSE` on
+synthetic Euclidean data (`y ~ x1`), with 20 samples of 1,000 landmarks (`seed = 1`)
+at 4,500 sites. The 693-site SPUR cases used the contiguous-US commuting zones
+(`am ~ fracblack`, geographic coordinates) with `q = 10`, `seed = 42`, and `500`
+inference draws (`0.7.0` also drew `500` independent `nrep_tune` draws). The
+5,000- and 10,000-site cases used synthetic Euclidean data (`y ~ x1`) at default
+settings (`q = 15`, `100,000` simulation draws, `avc = 0.03`, `seed = 42`,
+`cvs = FALSE`; plus `100,000` tuning draws in `0.7.0`). Peak RSS stayed within
+248–534 MiB across all large-`N` `0.7.0` runs, whereas original large-`N` runs
+reached 1.0–4.1 GiB before finishing or hitting the 180-second limit.
 
-The original versions are pinned here. The [candidate revision][benchmark-candidate]
-and the [0.6.0 release][release] share the same numerical and adapter code.
+The original versions are pinned at the revisions below:
 
 | Runtime | SCPC baseline | SPUR baseline |
 | --- | --- | --- |
@@ -209,13 +217,12 @@ and the [0.6.0 release][release] share the same numerical and adapter code.
 | R | [scpcR `e6e451c`][old-scpcr] | [spuR `ca70e08`][old-spur-r] |
 | Stata | [scpc-stata `064a622`][old-scpc-stata] | [spur-stata `faaac27`][old-spur-stata] |
 
-In a separate local rerun based on [spuR issue #2][spur-issue], the 1,000-site
-workload used `q = 15` and 100,000 inference draws. The 0.6.0 SPUR workflow and
-residual test also used 100,000 tuning draws. With four Rust workers, the full
-workflow took 0.739 seconds versus 33.253 seconds in public spuR (45.0×) and
-9.223 seconds in the issue's Rcpp fork (12.5×). The `i0resid` test took 0.227
-seconds versus 20.708 seconds in public spuR (91.2×). These are local timings
-on the same machine after warmup. [Rcpp fork revision][issue-fork]
+In an earlier 0.6.0 local rerun based on [spuR issue #2][spur-issue], a 1,000-site
+workload used `q = 15` and 100,000 inference draws (plus 100,000 tuning draws).
+With four Rust workers, the full workflow took 0.739 seconds versus 33.253 seconds
+in public spuR (45.0×) and 9.223 seconds in the issue's Rcpp fork (12.5×). The
+`i0resid` test took 0.227 seconds versus 20.708 seconds in public spuR (91.2×).
+These were local timings on the same machine after warmup. [Rcpp fork revision][issue-fork]
 
 ## Citation and data attribution
 
@@ -264,7 +271,6 @@ The software is [MIT licensed][license]. The bundled example data carry
 [stata-windows-build]: https://github.com/spatial-spur/spatial-rust/blob/main/crates/spatial-stata/build_windows.ps1
 [build]: https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md
 [methods]: https://github.com/spatial-spur/spatial-rust/tree/main/spec/0.7.0
-[benchmark-candidate]: https://github.com/spatial-spur/spatial-rust/commit/b311b2bc252a50bbd3d2b7fa48739577825f1f13
 [old-scpc-python]: https://github.com/spatial-spur/scpc-python/tree/83716a88de329d834b7b981d9bab7d58791b1633
 [old-spur-python]: https://github.com/spatial-spur/spur-python/tree/8c1a3b7b4f0151299f57d1283c2692cf92318ac5
 [old-scpcr]: https://github.com/spatial-spur/scpcR/tree/e6e451cafacdfc6337e3ba398efc3eaecdf9b350
