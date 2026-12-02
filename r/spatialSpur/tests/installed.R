@@ -450,7 +450,7 @@ if (requireNamespace("fixest", quietly = TRUE)) {
             length(svp_fe$statistic) == 2L, length(sc_fe$kappa_unit) == 2L)
   # Absorbed FE matches explicit dummy-variable lm() on within-demeaned x.
   fe_ols <- fixest::feols(y ~ x | g, d, demeaned = TRUE, data.save = TRUE, notes = FALSE)
-  d_within <- transform(d, x_within = x - ave(x, g))
+  d_within <- transform(d[!is.na(d$y), ], x_within = x - ave(x, g))
   dum_ols <- lm(y ~ x_within + factor(g), d_within)
   t_fe <- svptest(fe_ols, d, lon = "lon", lat = "lat", parm = "x", q = 4L, nthreads = 1L)
   t_dum <- svptest(dum_ols, d_within, lon = "lon", lat = "lat", parm = "x_within", q = 4L, nthreads = 1L)
