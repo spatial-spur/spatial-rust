@@ -53,7 +53,17 @@ pub(crate) enum Kernel {
 }
 
 impl Kernel {
-    fn fill(self, distance: &[f64], out: &mut [f64]) {
+    pub(crate) fn scpc_centered(scale: f64) -> Self {
+        if scale == 0.0 {
+            Self::Brownian
+        } else if scale < 0.01 {
+            Self::CenteredSmallDecay(scale)
+        } else {
+            Self::Exponential(scale)
+        }
+    }
+
+    pub(crate) fn fill(self, distance: &[f64], out: &mut [f64]) {
         match self {
             Self::Exponential(rate) => linalg::exp_scaled(distance, -rate, out),
             Self::ProjectedSmallDecay(rate) => {
@@ -64,11 +74,7 @@ impl Kernel {
             Self::CenteredSmallDecay(rate) => {
                 for (value, &d) in out.iter_mut().zip(distance) {
                     let x = rate * d;
-                    *value = if x == 0.0 {
-                        0.0
-                    } else {
-                        -d * rate * phi_neg_exp(x)
-                    };
+                    *value = if x == 0.0 { 0.0 } else { -x * phi_neg_exp(x) };
                 }
             }
             Self::HalfLifeShort(half_life) => {

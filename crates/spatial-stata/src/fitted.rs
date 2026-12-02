@@ -19,6 +19,8 @@ use crate::{
 };
 
 pub(crate) struct LoadedRegression {
+    pub(crate) d: usize,
+    pub(crate) endog: usize,
     pub(crate) n_obs: usize,
     pub(crate) n_sites: usize,
     pub(crate) k: usize,
@@ -33,19 +35,14 @@ pub(crate) struct LoadedRegression {
     pub(crate) estimates: Vec<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_fitted_regression(
-    d: &str,
-    regressors: &str,
-    report: &str,
-    has_cons: &str,
-    endog: &str,
-    excluded: &str,
-    cluster: &str,
-    geographic: &str,
+    header: &[&str],
     estimates_name: &str,
     y_scale_hint: &str,
-) -> Result<(LoadedRegression, usize, usize), String> {
+) -> Result<LoadedRegression, String> {
+    let &[d, regressors, report, has_cons, endog, excluded, cluster, geographic] = header else {
+        return Err("invalid fitted header argument count".into());
+    };
     let d_val = parse_usize(d, "coordinate width")?;
     let p = parse_usize(regressors, "regressor count")?;
     let k = parse_usize(report, "coefficient count")?;
@@ -122,24 +119,22 @@ pub(crate) fn load_fitted_regression(
         y_scale_hint,
     )?;
 
-    Ok((
-        LoadedRegression {
-            n_obs,
-            n_sites,
-            k,
-            p,
-            metric,
-            coords,
-            membership,
-            design,
-            scores,
-            bread,
-            direction_sq_sums,
-            estimates,
-        },
-        d_val,
+    Ok(LoadedRegression {
+        d: d_val,
         endog,
-    ))
+        n_obs,
+        n_sites,
+        k,
+        p,
+        metric,
+        coords,
+        membership,
+        design,
+        scores,
+        bread,
+        direction_sq_sums,
+        estimates,
+    })
 }
 
 pub(crate) fn site_scores_subset(loaded: &LoadedRegression) -> Result<Vec<f64>, String> {
@@ -166,7 +161,7 @@ pub(crate) fn site_scores_subset(loaded: &LoadedRegression) -> Result<Vec<f64>, 
 }
 
 pub fn run_scpc(args: &[&str]) -> Result<(), String> {
-    let [d, regressors, report, has_cons, endog, excluded, cluster, geographic, avc, uncond, cvs, nthreads, method, seed, landmarks, samples, tolerance, estimates, table, cutoffs, effective, meta, weights_file, y_scale_hint] =
+    let [_, _, _, _, _, _, _, _, avc, uncond, cvs, nthreads, method, seed, landmarks, samples, tolerance, estimates, table, cutoffs, effective, meta, weights_file, y_scale_hint] =
         *args
     else {
         return Err("invalid fitted SCPC plugin argument count".into());
@@ -187,21 +182,11 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let cv_tolerance = tolerance
         .parse()
         .map_err(|_| "invalid critical-value tolerance")?;
-    let (loaded, d_val, endog_count) = load_fitted_regression(
-        d,
-        regressors,
-        report,
-        has_cons,
-        endog,
-        excluded,
-        cluster,
-        geographic,
-        estimates,
-        y_scale_hint,
-    )?;
+    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint)?;
+    let d_val = loaded.d;
     let inference = if uncond {
         ScpcInference::Unconditional
-    } else if endog_count > 0 {
+    } else if loaded.endog > 0 {
         ScpcInference::ConditionalTwoStageLeastSquares
     } else {
         ScpcInference::ConditionalOls

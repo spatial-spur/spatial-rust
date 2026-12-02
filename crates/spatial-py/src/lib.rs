@@ -1406,6 +1406,9 @@ fn run_svp_scale<'py>(
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if max_iter < 1 {
+        return Err(PyValueError::new_err("max_iter must be a positive integer"));
+    }
     let geometry = parse_svp_geometry(method, large_n_seed, landmarks, samples)?;
     let nthreads_usize = parse_nthreads(nthreads)?;
     let ref_dist = reference_distance.as_ref().map(extract_f64).transpose()?;

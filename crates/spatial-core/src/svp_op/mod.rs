@@ -1,8 +1,8 @@
 //! Spatially Varying Parameters (`SVP.pdf`, Müller & Watson 2025) test and scale estimator.
 
-pub mod imhof;
+mod imhof;
 mod nystrom_lbm;
-pub mod scale;
+mod scale;
 
 #[cfg(test)]
 mod tests;
@@ -18,7 +18,7 @@ use imhof::{eval_max_pvalue, prepare_family, solve_critical_value, solve_kappa_5
 use nystrom_lbm::{compute_lbm_basis, LbmBasis};
 
 pub use nystrom_lbm::SvpGeometry;
-pub use scale::{run_svp_scale, SvpScaleOutput, SvpScaleRequest};
+pub use scale::{run_svp_scale, SvpScaleOutput, SvpScaleRequest, SVP_SCALE_GRID_LEN};
 
 const MAX_AUTO_Q: usize = 50;
 const STANDARD_ALPHAS: [f64; 3] = [0.10, 0.05, 0.01];
@@ -64,10 +64,10 @@ pub struct SvpTestOutput {
     pub cv_01: f64,
     pub cv_alpha: f64,
     pub cv_alpha_bracket: [f64; 2],
-    /// Paper-scaled eigenvalues `lambda_j = tilde_lambda_j / m` for `j = 1..=q`.
+    /// Normalized eigenvalues `lambda_j = tilde_lambda_j / (pi^2 * tilde_lambda_1)` (`lambda_1 = 1 / pi^2`) for `j = 1..=q`.
     pub eigenvalues: Vec<f64>,
     pub q_candidates: Vec<usize>,
-    /// `kappa_50(q) = tilde_kappa_50 / sqrt(m)` for each candidate in `q_candidates` (when `q_auto`).
+    /// `kappa_50(q)` in the `lambda_1 = 1 / pi^2` location model for each candidate in `q_candidates` (when `q_auto`).
     pub q_kappa_50: Vec<f64>,
     pub basis_metadata: BasisMetadata,
     pub mesh_summary: DecayMeshSummary,
@@ -100,7 +100,7 @@ pub(crate) fn prepare_svp_geometry<'a>(
     }
     let cache_dense = matches!(geometry, SvpGeometry::Exact) && n_sites <= 4096;
     let geom = UnitDiameterGeometry::new(coords, n_sites, d, metric, cache_dense)?;
-    let lbm = compute_lbm_basis(coords, n_sites, d, metric, &geom, q_fixed, q_cap, geometry)?;
+    let lbm = compute_lbm_basis(&geom, q_fixed, q_cap, geometry)?;
     Ok(PreparedSvpGeometry {
         geom,
         lbm,
@@ -113,16 +113,24 @@ pub(crate) fn project_centered_omegas(
     basis_u: &[f64],
     width: usize,
     rates_norm: &[f64],
+    include_inf: bool,
 ) -> Result<Vec<Vec<f64>>, CoreError> {
     if rates_norm.is_empty() {
-        let exact = covariance::independence_limit(geom.locations(), basis_u, width)?;
-        return Ok(vec![exact]);
+        return if include_inf {
+            Ok(vec![covariance::independence_limit(
+                geom.locations(),
+                basis_u,
+                width,
+            )?])
+        } else {
+            Ok(Vec::new())
+        };
     }
     let kernels: Vec<Kernel> = rates_norm
         .iter()
         .map(|&c| {
             if c < 0.01 {
-                Kernel::ProjectedSmallDecay(c)
+                Kernel::CenteredSmallDecay(c)
             } else {
                 Kernel::Exponential(c)
             }
@@ -136,21 +144,17 @@ pub(crate) fn project_centered_omegas(
         |i, j, ni, nj, tile| geom.fill_tile_norm(i, j, ni, nj, tile),
     )?;
     let mat_len = width * width;
-    let mut omegas = Vec::with_capacity(rates_norm.len() + 1);
-    for (&c, chunk) in rates_norm.iter().zip(grid.chunks_exact(mat_len)) {
-        if c < 0.01 {
-            // ProjectedSmallDecay evaluates 0.5 * (exp(-c d) - 1) / c; multiply by 2c for U' K(c) U.
-            let scale = 2.0 * c;
-            omegas.push(chunk.iter().map(|&v| v * scale).collect());
-        } else {
-            omegas.push(chunk.to_vec());
-        }
+    let mut omegas = Vec::with_capacity(rates_norm.len() + usize::from(include_inf));
+    for chunk in grid.chunks_exact(mat_len) {
+        omegas.push(chunk.to_vec());
     }
-    omegas.push(covariance::independence_limit(
-        geom.locations(),
-        basis_u,
-        width,
-    )?);
+    if include_inf {
+        omegas.push(covariance::independence_limit(
+            geom.locations(),
+            basis_u,
+            width,
+        )?);
+    }
     Ok(omegas)
 }
 
@@ -199,11 +203,10 @@ pub(crate) fn project_score_column(
                 )),
         );
     }
-    let inv_s_max = s_max.recip();
     let mut s_norm_sq = 0.0_f64;
     let mut y_q = vec![0.0_f64; q];
     for i in 0..m {
-        let s = site_scores[i * k_coef + col_j] * inv_s_max;
+        let s = site_scores[i * k_coef + col_j] / s_max;
         s_norm_sq += s * s;
         let u_row = &u[i * u_stride..i * u_stride + q];
         for (dst, &u_val) in y_q.iter_mut().zip(u_row) {
@@ -259,7 +262,7 @@ pub(crate) fn select_optimal_q(
         let lam_q = &lambdas_all[..q_cand];
         let family = prepare_family(omegas_max, q_max, lam_q, q_cand)?;
         let mut work = Vec::new();
-        let (cv_a, bracket_a, _) =
+        let (cv_a, bracket_a) =
             solve_critical_value(&family, lam_q, alpha, cv_tolerance, &mut work)?;
         let kappa = solve_kappa_50(lam_q, cv_a)?;
         Ok((q_cand, kappa, family, cv_a, bracket_a))
@@ -322,7 +325,7 @@ pub fn run_svp_test(request: &SvpTestRequest<'_>) -> Result<SvpTestOutput, CoreE
         let q_max = prep.lbm.eigenvalues_raw.len();
         let mesh = DecayMesh::build(&prep.geom, request.avc, false)?;
         let omegas_max =
-            project_centered_omegas(&prep.geom, &prep.lbm.vectors, q_max, &mesh.rates_norm)?;
+            project_centered_omegas(&prep.geom, &prep.lbm.vectors, q_max, &mesh.rates_norm, true)?;
 
         let lambdas_all = normalize_lbm_eigenvalues(&prep.lbm.eigenvalues_raw);
 
@@ -330,7 +333,7 @@ pub fn run_svp_test(request: &SvpTestRequest<'_>) -> Result<SvpTestOutput, CoreE
             if let Some(q) = request.q {
                 let family = prepare_family(&omegas_max, q_max, &lambdas_all[..q], q)?;
                 let mut work = Vec::new();
-                let (cv_a, bracket_a, _) = solve_critical_value(
+                let (cv_a, bracket_a) = solve_critical_value(
                     &family,
                     &lambdas_all[..q],
                     request.alpha,
@@ -408,11 +411,11 @@ pub fn run_svp_test(request: &SvpTestRequest<'_>) -> Result<SvpTestOutput, CoreE
         }
 
         let basis_metadata = basis::rank_metadata(
-            prep.lbm.metadata.kind,
+            prep.lbm.kind,
             request.q.unwrap_or(q_sel),
             q_sel,
             prep.lbm.eigenvalues_raw.len(),
-            prep.lbm.blocks.more_positive,
+            prep.lbm.more_positive,
             &prep.lbm.blocks.ends,
         );
         let mut flags = AdvisoryFlags::for_basis(&basis_metadata);

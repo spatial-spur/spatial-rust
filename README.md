@@ -21,7 +21,7 @@ python -c "from spatial_spur import scpc, spur"
 To install the optional PyFixest support, run
 `python -m pip install "spatial-spur[pyfixest]" --extra-index-url https://spatial-spur.github.io/wheels/`.
 On Intel Macs, that extra requires Python 3.11–3.13. You can also download a
-platform wheel or source archive directly from the [0.6.0 GitHub release][release]:
+platform wheel or source archive directly from the [0.7.0 GitHub release][release]:
 [macOS ARM64][wheel-mac-arm], [macOS Intel][wheel-mac-intel],
 [Linux ARM64][wheel-linux-arm], [Linux x86-64][wheel-linux-x64],
 [Windows x64][wheel-windows-x64], or [Python source][python-source] (source builds
@@ -44,7 +44,7 @@ Rust 1.93 or newer, and R's compilation tools; on Windows use
 for ARM64):
 
 ```sh
-R CMD INSTALL spatialSpur_0.6.0.tar.gz
+R CMD INSTALL spatialSpur_0.7.0.tar.gz
 ```
 
 ### Stata
@@ -186,7 +186,7 @@ half-life confidence sets, also cite Müller and Watson (2024). For `svptest` or
 `svpscale`, also cite Müller and Watson (2025) and (for `svpscale`) Müller and Wang (2019).
 
 - Becker, Sascha O., P. David Boll, and Hans-Joachim Voth (2026). “Testing and correcting for spatial unit roots in regression analysis.” *The Stata Journal* 26(2), 177–202. [DOI](https://doi.org/10.1177/1536867X261449932)
-- Müller, Ulrich K., and Yulong Wang (2019). “A Framework for Nearly Median-Unbiased Estimation.” Working Paper.
+- Müller, Ulrich K., and Yulong Wang (2019). “Nearly Weighted Risk Minimal Unbiased Estimation.” *Journal of Econometrics* 209(1), 18–34.
 - Müller, Ulrich K., and Mark W. Watson (2022). “Spatial Correlation Robust Inference.” *Econometrica* 90(6), 2901–2935. [DOI](https://doi.org/10.3982/ECTA19465)
 - Müller, Ulrich K., and Mark W. Watson (2023). “Spatial Correlation Robust Inference in Linear Regression and Panel Models.” *Journal of Business & Economic Statistics* 41(4), 1050–1064. [DOI](https://doi.org/10.1080/07350015.2022.2127737)
 - Müller, Ulrich K., and Mark W. Watson (2024). “Spatial Unit Roots and Spurious Regression.” *Econometrica* 92(5), 1661–1695. [DOI](https://doi.org/10.3982/ECTA21654)
@@ -211,20 +211,20 @@ from the workbook in the Müller and Watson (2024) replication materials.
 The software is [MIT licensed][license]. The bundled example data carry
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Data notices][data-notices]
 
-[release]: https://github.com/spatial-spur/spatial-rust/releases/tag/v0.6.0
-[wheel-mac-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-macosx_11_0_arm64.whl
-[wheel-mac-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-macosx_10_12_x86_64.whl
-[wheel-linux-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-manylinux_2_28_aarch64.whl
-[wheel-linux-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-manylinux_2_28_x86_64.whl
-[wheel-windows-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0-cp311-abi3-win_amd64.whl
-[python-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial_spur-0.6.0.tar.gz
-[r-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatialSpur_0.6.0.tar.gz
-[stata-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial-spur-stata-macos-arm64.zip
-[stata-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.6.0/spatial-spur-stata-macos-x86_64.zip
+[release]: https://github.com/spatial-spur/spatial-rust/releases/tag/v0.7.0
+[wheel-mac-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-macosx_11_0_arm64.whl
+[wheel-mac-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-macosx_10_12_x86_64.whl
+[wheel-linux-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-manylinux_2_28_aarch64.whl
+[wheel-linux-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-manylinux_2_28_x86_64.whl
+[wheel-windows-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-win_amd64.whl
+[python-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0.tar.gz
+[r-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatialSpur_0.7.0.tar.gz
+[stata-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-macos-arm64.zip
+[stata-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-macos-x86_64.zip
 [stata-unix-build]: https://github.com/spatial-spur/spatial-rust/blob/main/scripts/build_stata_bundle.sh
 [stata-windows-build]: https://github.com/spatial-spur/spatial-rust/blob/main/crates/spatial-stata/build_windows.ps1
 [build]: https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md
-[methods]: https://github.com/spatial-spur/spatial-rust/tree/v0.6.0/spec/0.6.0
+[methods]: https://github.com/spatial-spur/spatial-rust/tree/main/spec/0.7.0
 [benchmark-candidate]: https://github.com/spatial-spur/spatial-rust/commit/b311b2bc252a50bbd3d2b7fa48739577825f1f13
 [old-scpc-python]: https://github.com/spatial-spur/scpc-python/tree/83716a88de329d834b7b981d9bab7d58791b1633
 [old-spur-python]: https://github.com/spatial-spur/spur-python/tree/8c1a3b7b4f0151299f57d1283c2692cf92318ac5
@@ -236,5 +236,5 @@ The software is [MIT licensed][license]. The bundled example data carry
 [issue-fork]: https://github.com/rariariari/spuR/tree/3904af4953633e08af2d2dd70b3042fa05a632b3
 [scpc-bib]: https://github.com/spatial-spur/scpcR/blob/e6e451cafacdfc6337e3ba398efc3eaecdf9b350/CITATION.bib
 [spur-bib]: https://github.com/spatial-spur/spuR/blob/ca70e08d1b80d2dc04205e654da6f7485e8af442/CITATION.bib
-[license]: https://github.com/spatial-spur/spatial-rust/blob/v0.6.0/LICENSE
-[data-notices]: https://github.com/spatial-spur/spatial-rust/blob/v0.6.0/python/spatial_spur/data/COPYRIGHTS.txt
+[license]: https://github.com/spatial-spur/spatial-rust/blob/main/LICENSE
+[data-notices]: https://github.com/spatial-spur/spatial-rust/blob/main/python/spatial_spur/data/COPYRIGHTS.txt

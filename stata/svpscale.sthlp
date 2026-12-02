@@ -41,7 +41,7 @@
 {synopt :{opt approx}}alias for {cmd:method(nystrom)}{p_end}
 {synopt :{opt largen:seed(#)}}integer seed in {cmd:[0, 2^32)} for Nyström landmark selection; default is {cmd:1}{p_end}
 {synopt :{opt land:marks(#)}}number of Nyström landmarks ({cmd:>= 3}); default is {cmd:1000}{p_end}
-{synopt :{opt sam:ples(#)}}number of spatial averages sampled per landmark ({cmd:>= 1}); default is {cmd:20}{p_end}
+{synopt :{opt sam:ples(#)}}number of Nyström landmark subsets ({cmd:>= 1}); default is {cmd:20}{p_end}
 
 {syntab:Runtime}
 {synopt :{opt back:end(string)}}native backend ({cmd:rust} or {cmd:auto}){p_end}
@@ -58,6 +58,19 @@
 
 {pstd}
 Because the 100 Lagrange multipliers depend only on the spatial geometry and {opt q}/{opt avc}, you can save {cmd:r(multipliers)} and pass it to subsequent {cmd:svpscale} calls via {opt multipliers()} on the same spatial layout without re-running Monte Carlo optimization.
+
+
+{marker options}{...}
+{title:Options}
+
+{phang}
+{opt refdist(#)} sets the physical distance {it:d_0} for {cmd:sigma_delta_beta} (default {cmd:1000000} meters with {opt latlong} or {cmd:1.0} otherwise).
+
+{phang}
+{opt avc(#)}, {opt q(#)}, {opt seed(#)}, {opt nrep(#)}, {opt maxiter(#)}, and {opt multipliers(name)} control the calibration mesh, LBM dimension (omitting {opt q} runs automatic {cmd:svptest} selection), Monte Carlo importance sampling, dual iteration cap, and multiplier reuse.
+
+{phang}
+{opt latlong}, {opt cluster(varname)}, {opt method()}, {opt exact}, {opt approx}, {opt largenseed(#)}, {opt landmarks(#)}, {opt samples(#)}, {opt k(#)}, {opt backend()}, and {opt nthreads(#)} configure coordinates, site clustering (inheriting {cmd:e(clustvar)} when omitted), Nyström approximation, and native execution.
 
 
 {marker examples}{...}
@@ -88,7 +101,7 @@ Because the 100 Lagrange multipliers depend only on the spatial geometry and {op
 {synopt:{cmd:r(converged)}}1 if multipliers converged within tolerance, 0 otherwise{p_end}
 {synopt:{cmd:r(n_obs)}, {cmd:r(n_sites)}}number of observations and distinct spatial sites{p_end}
 {synopt:{cmd:r(advisory_flags)}}core advisory bitmask{p_end}
-{synopt:{cmd:r(seed)}, {cmd:r(nrep)}, {cmd:r(max_iter)}}simulation seed, draw count, and iteration cap{p_end}
+{synopt:{cmd:r(seed)}, {cmd:r(nrep)}, {cmd:r(max_iter)}}simulation seed, draw count, and iteration cap (omitted when {opt multipliers()} is supplied){p_end}
 {synopt:{cmd:r(nthreads_requested)}}requested Rust thread count ({cmd:-1} for default runtime policy){p_end}
 {synopt:{cmd:r(large_n_seed)}, {cmd:r(landmarks)}, {cmd:r(landmark_samples)}}Nyström settings (stored when {cmd:method(nystrom)} is used){p_end}
 
@@ -118,7 +131,7 @@ Paul David Boll, Daniel Goettlich, Sascha O. Becker, Ulrich K. Müller, Mark W. 
 {title:References}
 
 {marker mwang2019}{...}
-{phang}Müller, Ulrich K. and Yulong Wang (2019). "A Framework for Nearly Median-Unbiased Estimation." Working Paper.
+{phang}Müller, Ulrich K. and Yulong Wang (2019). "Nearly Weighted Risk Minimal Unbiased Estimation." {it:Journal of Econometrics} 209(1), 18–34.
 
 {marker mw2025}{...}
 {phang}Müller, Ulrich K. and Mark W. Watson (2025). "Testing Coefficient Variability in Spatial Regression." Working Paper, Princeton University.

@@ -1,9 +1,10 @@
 //! Exact and pooled Nyström demeaned Lévy–Brownian motion eigenbasis (`SVP.pdf` §2, §4.1).
 
 use crate::basis::{self, positive_blocks, PositiveBlocks};
-use crate::contract::{BasisKind, BasisMetadata};
-use crate::distance::{symmetric_distances, Metric, UnitDiameterGeometry};
-use crate::nystrom::{generate_landmarks, normalize_coords};
+use crate::contract::BasisKind;
+use crate::covariance::Kernel;
+use crate::distance::{symmetric_distances, UnitDiameterGeometry};
+use crate::nystrom::generate_landmarks;
 use crate::spur_op::double_demean;
 use crate::threads::{collect_mapped, use_parallel};
 use crate::{linalg, CoreError};
@@ -12,12 +13,14 @@ const ROW_TILE: usize = 128;
 
 #[derive(Clone, Debug)]
 pub(crate) struct LbmBasis {
-    /// Raw descending positive eigenvalues `tilde_lambda` of `M_1 (-0.5 d) M_1` (`lambda_paper = tilde_lambda / m`).
+    /// Raw descending positive eigenvalues `tilde_lambda` of `M_1 (-0.5 d) M_1`
+    /// (`lambda_paper = tilde_lambda / (pi^2 * tilde_lambda_1)`).
     pub(crate) eigenvalues_raw: Vec<f64>,
     /// Row-major `m x q` orthonormal centered eigenvectors `U_q` (`U_q' U_q = I_q`, `U_q' 1 = 0`).
     pub(crate) vectors: Vec<f64>,
     pub(crate) blocks: PositiveBlocks,
-    pub(crate) metadata: BasisMetadata,
+    pub(crate) kind: BasisKind,
+    pub(crate) more_positive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,28 +33,42 @@ pub enum SvpGeometry {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_lbm_basis(
-    coords: &[f64],
-    m: usize,
-    d: usize,
-    metric: Metric,
     geom: &UnitDiameterGeometry<'_>,
     q_fixed: Option<usize>,
     q_cap: usize,
     geometry: SvpGeometry,
 ) -> Result<LbmBasis, CoreError> {
+    let m = geom.n();
     if m < 3 {
         return Err(CoreError::invalid_input(
             "SVP requires at least 3 spatial sites",
         ));
     }
-    let max_rank = m - 1;
+    if let SvpGeometry::Nystrom {
+        landmarks, samples, ..
+    } = geometry
+    {
+        if landmarks < 3 {
+            return Err(CoreError::invalid_input(
+                "Nyström SVP requires at least 3 landmarks",
+            ));
+        }
+        if samples == 0 {
+            return Err(CoreError::invalid_input(
+                "Nyström SVP requires at least 1 landmark sample",
+            ));
+        }
+    }
+    let max_rank = match geometry {
+        SvpGeometry::Nystrom { landmarks, .. } if landmarks < m => landmarks - 1,
+        _ => m - 1,
+    };
     let q_target = match q_fixed {
         Some(q) => {
             if q < 2 || q > max_rank {
                 return Err(CoreError::invalid_input(
-                    "requested q is outside supported SVP range [2, n_sites - 1]",
+                    "requested q is outside supported SVP range [2, min(n_sites, landmarks) - 1]",
                 )
                 .with_message(format!(
                     "Requested q={q} must lie in [2, {max_rank}] for {m} spatial sites."
@@ -69,32 +86,11 @@ pub(crate) fn compute_lbm_basis(
             landmarks,
             samples,
         } => {
-            if landmarks < 3 {
-                return Err(CoreError::invalid_input(
-                    "Nyström SVP requires at least 3 landmarks",
-                ));
-            }
-            if samples == 0 {
-                return Err(CoreError::invalid_input(
-                    "Nyström SVP requires at least 1 landmark sample",
-                ));
-            }
             if landmarks >= m {
-                return exact_lbm_basis(geom, q_fixed, q_target, BasisKind::Nystrom);
+                exact_lbm_basis(geom, q_fixed, q_target, BasisKind::Nystrom)
+            } else {
+                nystrom_lbm_basis(geom, q_fixed, q_target, seed, landmarks, samples)
             }
-            if let Some(q) = q_fixed {
-                if q >= landmarks {
-                    return Err(CoreError::invalid_input(
-                        "requested q exceeds Nyström landmark capacity",
-                    )
-                    .with_message(format!(
-                        "Requested q={q} must be strictly less than landmarks={landmarks}."
-                    )));
-                }
-            }
-            nystrom_lbm_basis(
-                coords, m, d, metric, q_fixed, q_target, seed, landmarks, samples,
-            )
         }
     }
 }
@@ -111,12 +107,14 @@ fn exact_lbm_basis(
         double_demean(&mut sigdm, m);
         basis::symmetric_eigenpairs_with_op_size(&sigdm, m, q_target, m)?
     } else {
-        crate::spur_op::tiled_lbm_eigenpairs(geom, q_target, |block, k| {
+        basis::projected_kernel_eigenpairs(geom, Kernel::Brownian, q_target, m, |block, k| {
             linalg::center_columns(block, m, k);
+            Ok(())
         })?
     };
     let blocks = positive_blocks(&eigen.values, eigen.next_value, m);
-    let q_avail = finalize_q_selection(q_fixed, &eigen.values, eigen.next_value, &blocks, m)?;
+    let (q_avail, observed_pos) =
+        finalize_q_selection(q_fixed, &eigen.values, eigen.next_value, &blocks, m)?;
 
     let mut vectors = crate::zeroed(&[m, q_avail], "SVP exact LBM eigenvectors")?;
     for (col_idx, vec_col) in eigen.vectors.chunks_exact(m).take(q_avail).enumerate() {
@@ -125,48 +123,37 @@ fn exact_lbm_basis(
         }
     }
     // Re-center and MGS-orthonormalize retained columns to eliminate O(sqrt(m)*eps) drift.
-    let kept = basis::orthonormalize_centered(&mut vectors, m, q_avail);
+    let kept = basis::orthonormalize_centered(&mut vectors, m, q_avail)?;
     if kept < q_avail {
         return Err(CoreError::numerical_accuracy(
             "LBM eigenvector orthonormalization lost rank",
         ));
     }
+    canonicalize_lbm_signs(&mut vectors, m, q_avail, &geom.coordinate_order());
 
-    let n_eigen = eigen.values.len();
     let mut eigenvalues_raw = eigen.values;
     eigenvalues_raw.truncate(q_avail);
-    let metadata = basis::rank_metadata(
-        kind,
-        q_target,
-        q_avail,
-        q_avail,
-        blocks.more_positive || (q_avail < n_eigen.min(blocks.ends.last().copied().unwrap_or(0))),
-        &blocks.ends,
-    );
+    let more_positive = blocks.more_positive || q_avail < observed_pos;
     Ok(LbmBasis {
         eigenvalues_raw,
         vectors,
         blocks,
-        metadata,
+        kind,
+        more_positive,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn nystrom_lbm_basis(
-    coords: &[f64],
-    m: usize,
-    d: usize,
-    metric: Metric,
+    geom: &UnitDiameterGeometry<'_>,
     q_fixed: Option<usize>,
     q_target: usize,
     seed: u32,
     landmarks: usize,
     samples: usize,
 ) -> Result<LbmBasis, CoreError> {
-    let (canon_coords, order) = normalize_coords(coords, m, d, metric)?;
-    let canon_geom = UnitDiameterGeometry::new(&canon_coords, m, d, metric, false)?;
+    let m = geom.n();
+    let order = geom.coordinate_order();
     let subsets = generate_landmarks(m, landmarks, samples, seed)?;
-    let k_local = (q_target + 10).min(landmarks - 1);
 
     let extend_one = |idx: usize| -> Result<(Vec<f64>, usize, bool), CoreError> {
         let subset = &subsets[idx];
@@ -174,12 +161,21 @@ fn nystrom_lbm_basis(
             landmarks,
             "SVP Nyström landmark Brownian",
             false,
-            |i, j| -0.5 * canon_geom.dist_norm(subset[i], subset[j]),
+            |i, j| -0.5 * geom.dist_norm(order[subset[i]], order[subset[j]]),
         )?;
         double_demean(&mut b_rr, landmarks);
 
-        let local = basis::symmetric_eigenpairs_with_op_size(&b_rr, landmarks, k_local, landmarks)?;
-        let local_blocks = positive_blocks(&local.values, local.next_value, landmarks);
+        let mut k_local = (q_target + 10).min(landmarks - 1);
+        let (local, local_blocks) = loop {
+            let local =
+                basis::symmetric_eigenpairs_with_op_size(&b_rr, landmarks, k_local, landmarks)?;
+            let local_blocks = positive_blocks(&local.values, local.next_value, landmarks);
+            if local_blocks.cutoff_tied && k_local < landmarks - 1 {
+                k_local = (k_local * 2).min(landmarks - 1);
+                continue;
+            }
+            break (local, local_blocks);
+        };
         let r_kept = local_blocks.retained_rank();
         if r_kept == 0 {
             let lmax = local.values.first().copied().unwrap_or(0.0);
@@ -211,9 +207,9 @@ fn nystrom_lbm_basis(
                 .chunks_exact_mut(landmarks)
                 .enumerate()
             {
-                let gi = block_idx * ROW_TILE + r;
+                let gi = order[block_idx * ROW_TILE + r];
                 for (val, &sj) in row_buf.iter_mut().zip(subset) {
-                    *val = -0.5 * canon_geom.dist_norm(gi, sj);
+                    *val = -0.5 * geom.dist_norm(gi, order[sj]);
                 }
             }
             linalg::multiply(
@@ -267,13 +263,15 @@ fn nystrom_lbm_basis(
 
     let mut gram = crate::zeroed(&[total_cols, total_cols], "SVP pooled landmark Gram")?;
     linalg::multiply(&psi, &psi, &mut gram, total_cols, m, total_cols, true);
+    linalg::symmetrize(&mut gram, total_cols, f64::midpoint);
     let fetch = q_target.min(total_cols);
     let eigen = basis::symmetric_eigenpairs_with_op_size(&gram, total_cols, fetch, m)?;
     let mut blocks = positive_blocks(&eigen.values, eigen.next_value, m);
     if blocks.retained_rank() == fetch && any_local_more {
         blocks.more_positive = true;
     }
-    let q_avail = finalize_q_selection(q_fixed, &eigen.values, eigen.next_value, &blocks, m)?;
+    let (q_avail, observed_pos) =
+        finalize_q_selection(q_fixed, &eigen.values, eigen.next_value, &blocks, m)?;
 
     // Right map R = G_V * diag(tilde_lambda^{-1/2}) of size total_cols x q_avail.
     let mut right = crate::zeroed(&[total_cols, q_avail], "SVP pooled right factor")?;
@@ -289,7 +287,7 @@ fn nystrom_lbm_basis(
     drop(psi);
     drop(right);
 
-    let kept = basis::orthonormalize_centered(&mut u_canon, m, q_avail);
+    let kept = basis::orthonormalize_centered(&mut u_canon, m, q_avail)?;
     if kept < q_avail {
         return Err(CoreError::calibration(
             "pooled Nyström LBM basis lost orthogonality",
@@ -302,22 +300,17 @@ fn nystrom_lbm_basis(
         vectors[orig_idx * q_avail..(orig_idx + 1) * q_avail]
             .copy_from_slice(&u_canon[canon_idx * q_avail..(canon_idx + 1) * q_avail]);
     }
+    canonicalize_lbm_signs(&mut vectors, m, q_avail, &order);
 
     let mut eigenvalues_raw = eigen.values;
     eigenvalues_raw.truncate(q_avail);
-    let metadata = basis::rank_metadata(
-        BasisKind::Nystrom,
-        q_target,
-        q_avail,
-        q_avail,
-        blocks.more_positive || any_local_more,
-        &blocks.ends,
-    );
+    let more_positive = blocks.more_positive || any_local_more || q_avail < observed_pos;
     Ok(LbmBasis {
         eigenvalues_raw,
         vectors,
         blocks,
-        metadata,
+        kind: BasisKind::Nystrom,
+        more_positive,
     })
 }
 
@@ -327,7 +320,7 @@ fn finalize_q_selection(
     next_val: Option<f64>,
     blocks: &PositiveBlocks,
     m: usize,
-) -> Result<usize, CoreError> {
+) -> Result<(usize, usize), CoreError> {
     let lead = values.first().copied().unwrap_or(0.0);
     let thresh = basis::positive_eigen_threshold(lead, m);
     let observed_pos = values.iter().take_while(|&&v| v > thresh).count();
@@ -350,7 +343,7 @@ fn finalize_q_selection(
                 )),
             );
         }
-        Ok(q)
+        Ok((q, observed_pos))
     } else {
         let rank = blocks.retained_rank();
         if rank < 2 {
@@ -362,6 +355,29 @@ fn finalize_q_selection(
                 blocks.ends
             )));
         }
-        Ok(rank)
+        Ok((rank, observed_pos))
+    }
+}
+
+/// Canonicalize LBM eigenvector signs deterministically using `coordinate_order`.
+fn canonicalize_lbm_signs(vectors: &mut [f64], m: usize, q: usize, order: &[usize]) {
+    for col in 0..q {
+        let max_abs = (0..m)
+            .map(|row| vectors[row * q + col].abs())
+            .fold(0.0_f64, f64::max);
+        if max_abs <= 0.0 {
+            continue;
+        }
+        let threshold = 0.5 * max_abs;
+        if let Some(&pivot) = order
+            .iter()
+            .find(|&&row| vectors[row * q + col].abs() >= threshold)
+        {
+            if vectors[pivot * q + col] < 0.0 {
+                for row in 0..m {
+                    vectors[row * q + col] = -vectors[row * q + col];
+                }
+            }
+        }
     }
 }

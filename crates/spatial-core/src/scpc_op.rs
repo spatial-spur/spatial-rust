@@ -749,6 +749,21 @@ pub(crate) fn run_scpc_prepared(
             let distmat = use_dense.then(|| geom.dense_norm_matrix()).transpose()?;
 
             let mut qmax = q_limit.min(INITIAL_PREFIX_LIMIT);
+            let next_qmax = |cur: usize| -> Result<usize, CoreError> {
+                let next = q_limit.min(cur * 2);
+                if distmat.is_none()
+                    && subsets_opt.is_none()
+                    && !crate::basis::can_solve_tiled(n, next)
+                {
+                    return Err(CoreError::resource_limit(
+                        "exact tiled SCPC prefix expansion exceeded partial eigensolver capacity",
+                    )
+                    .with_message(format!(
+                        "Tiled exact SCPC cannot expand prefix to q={next} for n={n}; use Nystrom geometry instead."
+                    )));
+                }
+                Ok(next)
+            };
             let (weights, blocks, selected) = loop {
                 let (weights, blocks) = match (distmat.as_deref(), subsets_opt.as_deref()) {
                     (Some(dm), None) => scpc_basis(dm, n, c0_norm, qmax)?.into_prefix(),
@@ -760,7 +775,7 @@ pub(crate) fn run_scpc_prepared(
                 };
                 if blocks.cutoff_tied {
                     if qmax < q_limit {
-                        qmax = q_limit.min(qmax * 2);
+                        qmax = next_qmax(qmax)?;
                         continue;
                     }
                     return Err(if exact {
@@ -787,7 +802,7 @@ pub(crate) fn run_scpc_prepared(
                     )));
                 };
                 if selected.q == blocks.retained_rank() && blocks.more_positive && qmax < q_limit {
-                    qmax = q_limit.min(qmax * 2);
+                    qmax = next_qmax(qmax)?;
                     continue;
                 }
                 break (weights, blocks, selected);

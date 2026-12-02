@@ -2210,7 +2210,9 @@ fn tiled_residual_and_levels_lbm_match_dense() {
     let mut rng = ChaCha20Rng::seed_from_u64(9001);
     let coords: Vec<f64> = (0..n * 2).map(|_| rng.gen_range(-3.0..3.0)).collect();
     let x_in: Vec<f64> = coords
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .flat_map(|c| [1.0, c[0], c[1]])
         .collect();
     let geom = UnitDiameterGeometry::for_spur(&coords, n, 2, Metric::Euclidean).unwrap();
@@ -2227,9 +2229,9 @@ fn tiled_residual_and_levels_lbm_match_dense() {
     linalg::symmetrize(&mut om_dense, q, |a, b| 0.5 * (a + b));
 
     // Tiled residual basis
-    let proj_scratch = std::cell::RefCell::new((Vec::new(), Vec::new()));
-    let eigen = tiled_lbm_eigenpairs(&geom, q, |block, cols| {
-        residual_project_twice_in_place(block, &qx, n, 3, cols, &proj_scratch);
+    let mut proj_scratch = (Vec::new(), Vec::new());
+    let eigen = basis::projected_kernel_eigenpairs(&geom, Kernel::Brownian, q, n, |block, cols| {
+        residual_project_twice_in_place(block, &qx, n, 3, cols, &mut proj_scratch)
     })
     .unwrap();
     let (r_tiled, _) =
@@ -2268,9 +2270,14 @@ fn tiled_residual_and_levels_lbm_match_dense() {
         .fold(0.0_f64, f64::max);
     assert!(max_om_diff < 1e-10, "residual Omega diff={max_om_diff}");
 
-    // Verify levels tiled_lbm_eigenpairs also matches dense sigma_lbm_dm.
+    // Verify levels projected_kernel_eigenpairs also matches dense sigma_lbm_dm.
     let (r_lvl_dense, _) = select_leading_basis(&geom.sigma_lbm_dm().unwrap(), &geom, q).unwrap();
-    let lvl_eigen = tiled_lbm_eigenpairs(&geom, q, |block, k| center_columns(block, n, k)).unwrap();
+    let lvl_eigen =
+        basis::projected_kernel_eigenpairs(&geom, Kernel::Brownian, q, n, |block, k| {
+            center_columns(block, n, k);
+            Ok(())
+        })
+        .unwrap();
     let (r_lvl_tiled, _) = select_leading_subspace(
         &lvl_eigen.values,
         &lvl_eigen.vectors,
@@ -2290,4 +2297,35 @@ fn tiled_residual_and_levels_lbm_match_dense() {
             );
         }
     }
+
+    // Exact residual_df boundary (n = 80, k_x = 76 -> residual_df = 4, q = 4).
+    let n_res = 80usize;
+    let k_x = 76usize;
+    let q_res = 4usize;
+    let coords_res: Vec<f64> = (0..n_res * 2).map(|_| rng.gen_range(-2.0..2.0)).collect();
+    let geom_res =
+        UnitDiameterGeometry::for_spur(&coords_res, n_res, 2, Metric::Euclidean).unwrap();
+    let mut x_res = vec![0.0_f64; n_res * k_x];
+    for r in 0..n_res {
+        x_res[r * k_x] = 1.0;
+        for c in 1..k_x {
+            x_res[r * k_x + c] = if r + 1 == c {
+                1.0
+            } else {
+                rng.gen_range(-0.1..0.1)
+            };
+        }
+    }
+    let qx_res = orthonormal_design_basis(&x_res, n_res, k_x).unwrap();
+    let mut scratch = (Vec::new(), Vec::new());
+    let eigen_res = basis::projected_kernel_eigenpairs(
+        &geom_res,
+        Kernel::Brownian,
+        q_res,
+        n_res,
+        |blk, cols| residual_project_twice_in_place(blk, &qx_res, n_res, k_x, cols, &mut scratch),
+    )
+    .unwrap();
+    assert_eq!(eigen_res.values.len(), q_res);
+    assert_eq!(eigen_res.next_value, Some(0.0));
 }

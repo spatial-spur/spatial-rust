@@ -296,3 +296,43 @@
   }
   list(coords = sites, ids = ids, group = group_id)
 }
+
+.prepare_fit_sites <- function(fit, data, lon, lat, coords_euclidean, coords,
+                               geographic, units, cluster, row_id) {
+  rows <- fit$rows
+  if (is.null(coords)) {
+    if (!is.null(coords_euclidean) && geographic) {
+      stop("Do not set geographic = TRUE with Euclidean coordinates", call. = FALSE)
+    }
+    columns <- .coordinate_columns(lon, lat, coords_euclidean)
+    cluster_column <- is.character(cluster) && length(cluster) == 1L
+    aligned <- .match_frame(fit, data, row_id, c(columns, if (cluster_column) cluster))
+    rows <- aligned$rows
+    geographic <- !is.null(lon)
+    coords <- .read_coordinates(aligned$data, columns, geographic)
+    if (cluster_column) {
+      if (!cluster %in% names(aligned$data)) {
+        stop("Spatial cluster column '", cluster, "' is missing", call. = FALSE)
+      }
+      cluster <- aligned$data[[cluster]]
+    }
+  } else {
+    if (!all(vapply(list(data, lon, lat, coords_euclidean, row_id), is.null, logical(1)))) {
+      stop("With explicit coords, supply coordinates and labels in fitted row order", call. = FALSE)
+    }
+    coords <- .canonical_coordinates(coords, geographic)
+  }
+  sites <- .make_sites(coords, rows, cluster)
+  coord_units <- if (is.null(units)) {
+    if (geographic) "meters" else "coordinate units"
+  } else {
+    units
+  }
+  list(sites = sites, rows = rows, geographic = geographic, units = coord_units)
+}
+
+.resolve_geometry_method <- function(method, n_sites) {
+  if (identical(method, "approx")) method <- "nystrom"
+  method <- match.arg(method, c("auto", "exact", "nystrom"))
+  if (method == "auto") if (n_sites >= 4500L) "nystrom" else "exact" else method
+}

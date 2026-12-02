@@ -390,6 +390,7 @@ assert rowsof(r(q_search)) >= 2 & colsof(r(q_search)) == 2
 svpscale, k(2) q(6) nrep(5000) seed(42) refdist(2) nthreads(1)
 assert "`e(cmd)'" == "regress"
 assert r(q) == 6 & r(converged) == 1
+assert r(seed) == 42 & r(nrep) == 5000 & r(max_iter) == 200
 assert "`c(rngstate)'" == "`rng_before'"
 matrix svp_stats1 = r(stats)
 matrix svp_mult = r(multipliers)
@@ -398,8 +399,17 @@ assert abs(svp_stats1[1, 3] - svp_stats1[1, 1] * sqrt(2 / r(diameter))) < 1e-12
 svpscale, k(2) q(6) multipliers(svp_mult) refdist(2) nthreads(1)
 assert mreldif(r(stats), svp_stats1) < 1e-12
 assert r(iterations) == 0 & missing(r(max_constraint_violation))
+assert missing(r(seed))
 
-// Clustered, Nystrom, areg, and 2SLS coverage for svptest / svpscale
+// Auto-q, Nystrom, and unconverged warning in svpscale
+svpscale, k(1) nrep(600) seed(42) nthreads(1)
+assert r(q_auto) == 1 & inrange(r(q), 2, 50)
+svpscale, k(1) q(5) method(nystrom) landmarks(40) samples(4) largenseed(7) nrep(600) nthreads(1)
+assert "`r(method)'" == "nystrom" & r(landmarks) == 40
+svpscale, k(1) q(5) nrep(500) maxiter(1) nthreads(1)
+assert r(converged) == 0
+
+// Clustered, Nystrom, areg (matching dummy OLS), and 2SLS coverage for svptest / svpscale
 preserve
 replace s_1 = g / 8
 replace s_2 = g^2 / 64
@@ -412,9 +422,19 @@ quietly regress y x
 quietly svptest, method(nystrom) landmarks(40) samples(4) seed(7) q(5) nthreads(1)
 assert "`r(method)'" == "nystrom" & r(landmarks) == 40
 
+preserve
+quietly egen double _mx = mean(x), by(g)
+quietly egen double _mz = mean(z), by(g)
+quietly gen double x_w = x - _mx
+quietly gen double z_w = z - _mz
+quietly regress y x_w z_w i.g
+svptest, k(2) q(4) nthreads(1)
+matrix dum_svp = r(stats)
+restore
 quietly areg y x z, absorb(g)
 svptest, q(4) nthreads(1)
 assert rowsof(r(stats)) == 2 & "`r(estimator)'" == "ols"
+assert mreldif(r(stats), dum_svp) < 1e-10
 svpscale, q(4) nrep(1500) seed(7) nthreads(1)
 assert rowsof(r(stats)) == 2
 

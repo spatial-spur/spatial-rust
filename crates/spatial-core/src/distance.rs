@@ -481,6 +481,10 @@ impl<'a> UnitDiameterGeometry<'a> {
     }
 
     #[inline]
+    pub(crate) fn coordinate_order(&self) -> Vec<usize> {
+        self.distances.coordinate_order()
+    }
+
     pub(crate) fn dist_norm(&self, i: usize, j: usize) -> f64 {
         if i == j || self.locations.ids[i] == self.locations.ids[j] {
             return 0.0;
@@ -502,7 +506,15 @@ impl<'a> UnitDiameterGeometry<'a> {
     ) {
         let ids = &self.locations.ids;
         let has_coloc = self.locations.distinct_count() < self.n;
-        if let Some(cache) = &self.pair_cache {
+        #[inline]
+        fn fill_with(
+            tile: &mut [f64],
+            ids: &[usize],
+            has_coloc: bool,
+            (i, j): (usize, usize),
+            (ni, nj): (usize, usize),
+            mut eval: impl FnMut(usize, usize) -> f64,
+        ) {
             for r in 0..ni {
                 let row = &mut tile[r * nj..(r + 1) * nj];
                 let gi = i + r;
@@ -512,41 +524,32 @@ impl<'a> UnitDiameterGeometry<'a> {
                     *slot = if gi == gj || (has_coloc && loc_i == ids[gj]) {
                         0.0
                     } else {
-                        let (hi, lo) = if gi > gj { (gi, gj) } else { (gj, gi) };
-                        cache[hi * (hi - 1) / 2 + lo]
+                        eval(gi, gj)
                     };
                 }
             }
+        }
+        if let Some(cache) = &self.pair_cache {
+            fill_with(tile, ids, has_coloc, (i, j), (ni, nj), |gi, gj| {
+                let (hi, lo) = if gi > gj { (gi, gj) } else { (gj, gi) };
+                cache[hi * (hi - 1) / 2 + lo]
+            });
         } else if let Some(points) = &self.distances.geographic {
             let scale = self.distances.multiplier / self.diameter;
-            for r in 0..ni {
-                let row = &mut tile[r * nj..(r + 1) * nj];
-                let gi = i + r;
-                let loc_i = ids[gi];
-                let p_i = points[gi];
-                for (c, slot) in row.iter_mut().enumerate() {
-                    let gj = j + c;
-                    *slot = if gi == gj || (has_coloc && loc_i == ids[gj]) {
-                        0.0
-                    } else {
-                        p_i.half_angle(points[gj]) * scale
-                    };
-                }
+            if scale.is_finite() {
+                fill_with(tile, ids, has_coloc, (i, j), (ni, nj), |gi, gj| {
+                    points[gi].half_angle(points[gj]) * scale
+                });
+            } else {
+                let inv_scale = self.diameter / self.distances.multiplier;
+                fill_with(tile, ids, has_coloc, (i, j), (ni, nj), |gi, gj| {
+                    points[gi].half_angle(points[gj]) / inv_scale
+                });
             }
         } else {
-            for r in 0..ni {
-                let row = &mut tile[r * nj..(r + 1) * nj];
-                let gi = i + r;
-                let loc_i = ids[gi];
-                for (c, slot) in row.iter_mut().enumerate() {
-                    let gj = j + c;
-                    *slot = if gi == gj || (has_coloc && loc_i == ids[gj]) {
-                        0.0
-                    } else {
-                        self.distances.pair(gi, gj) / self.diameter
-                    };
-                }
-            }
+            fill_with(tile, ids, has_coloc, (i, j), (ni, nj), |gi, gj| {
+                self.distances.pair(gi, gj) / self.diameter
+            });
         }
     }
 
@@ -807,5 +810,16 @@ mod tests {
                 }
             }
         }
+
+        // Tiny-diameter geographic coordinates where `multiplier / diameter` overflows f64::MAX
+        // must still produce finite normalized tiles matching `dist_norm`.
+        let tiny_geo = [0.0, 0.0, 1e-307, 0.0, 0.0, 1e-307];
+        let geom_tiny =
+            UnitDiameterGeometry::new(&tiny_geo, 3, 2, Metric::GreatCircleLatLon, false).unwrap();
+        let mut tiny_tile = vec![0.0; 9];
+        geom_tiny.fill_tile_norm(0, 0, 3, 3, &mut tiny_tile);
+        assert!(tiny_tile.iter().all(|v| v.is_finite()));
+        assert!((tiny_tile[1] - geom_tiny.dist_norm(0, 1)).abs() < 1e-15);
+        assert!((tiny_tile[5] - 1.0).abs() < 1e-12);
     }
 }

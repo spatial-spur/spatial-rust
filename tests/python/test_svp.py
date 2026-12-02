@@ -4,7 +4,6 @@ import numpy as np
 import pandas as pd
 import pytest
 import statsmodels.formula.api as smf
-
 from spatial_spur import (
     TiedEigenspaceError,
     build_info,
@@ -43,6 +42,8 @@ def test_svptest_ols_auto_q_and_imhof_scipy_crosscheck():
     assert res.reject_05 == (True,)
     assert res.cv_01 > res.cv_05 > res.cv_10
     assert len(res.q_candidates) >= 1
+    assert res.backend == "rust"
+    assert repr(res).startswith("SVPTestResult(")
     assert "SVP stability test" in res.summary()
 
     # Fixed q and explicit coords match frame-matched result.
@@ -51,41 +52,52 @@ def test_svptest_ols_auto_q_and_imhof_scipy_crosscheck():
     np.testing.assert_allclose(res_q.statistic, res_coords.statistic, rtol=1e-12)
     np.testing.assert_allclose(res_q.pvalue, res_coords.pvalue, rtol=1e-9)
 
-    # SciPy independent numerical cross-check of Imhof integral on F_{4,2} ratio:
-    # P(sum_{i=1}^4 Z_i^2 - r sum_{j=1}^2 W_j^2 > 0) = (1 + 2r)/(1 + r)^2.
+    # Independent SciPy Imhof cross-check using actual returned svptest eigenvalues & statistic.
     scipy_integrate = pytest.importorskip("scipy.integrate")
-    r = 2.5
-    weights = np.array([1.0, 1.0, 1.0, 1.0, -r, -r])
 
-    def integrand(t):
-        return np.sin(0.5 * np.sum(np.arctan(weights * t))) / (
-            t * np.prod((1.0 + (weights * t) ** 2) ** 0.25)
-        )
+    def imhof_exceeds(weights: np.ndarray) -> float:
+        def integrand(t: float) -> float:
+            return float(
+                np.sin(0.5 * np.sum(np.arctan(weights * t)))
+                / (t * np.prod((1.0 + (weights * t) ** 2) ** 0.25))
+            )
 
-    val, _ = scipy_integrate.quad(integrand, 1e-10, 5000.0, limit=200)
-    assert abs((0.5 + val / np.pi) - (1.0 + 2.0 * r) / (1.0 + r) ** 2) < 1e-7
+        val, _ = scipy_integrate.quad(integrand, 1e-10, 5000.0, limit=300)
+        return float(0.5 + val / np.pi)
+
+    for j in range(len(res_q.statistic)):
+        p_inf = imhof_exceeds(res_q.eigenvalues - res_q.statistic[j])
+        assert res_q.pvalue[j] >= p_inf - 1e-8
+    # At the independence limit (c -> inf), Omega_q = I_q must also have exceedance <= alpha.
+    assert imhof_exceeds(res_q.eigenvalues - res_q.cv_05) <= 0.05 + 1e-7
+
+    # alpha != 0.05 populates cv_alpha / reject_alpha matching standard level.
+    res_a10 = svptest(fit, df, coords_euclidean=("c1", "c2"), parm="x", q=6, alpha=0.10)
+    assert abs(res_a10.cv_alpha - res_a10.cv_10) < 1e-12
+    assert res_a10.reject_alpha == res_a10.reject_10
+
+    # Duplicate and empty parm fail fast before native call.
+    with pytest.raises(ValueError, match="duplicate"):
+        svptest(fit, df, coords_euclidean=("c1", "c2"), parm=["x", "x"])
+    with pytest.raises(ValueError, match="at least one"):
+        svptest(fit, df, coords_euclidean=("c1", "c2"), parm=[])
 
 
 def test_svptest_clustering_nystrom_and_tied_error():
     df = _synthetic_ols_df(40, seed=19)
     # Two observations per spatial site -> 20 sites.
-    df2 = pd.concat(
-        [
-            df.assign(
-                site=np.arange(40) % 20,
-                c1=df["c1"].iloc[np.arange(40) % 20].to_numpy(),
-                c2=df["c2"].iloc[np.arange(40) % 20].to_numpy(),
-            )
-        ],
-        ignore_index=True,
-    )
+    df2 = df.assign(
+        site=np.arange(40) % 20,
+        c1=df["c1"].iloc[np.arange(40) % 20].to_numpy(),
+        c2=df["c2"].iloc[np.arange(40) % 20].to_numpy(),
+    ).reset_index(drop=True)
     fit = smf.ols("y ~ x", df2).fit()
     res_cl = svptest(fit, df2, coords_euclidean=("c1", "c2"), cluster="site", parm="x", q=4)
     assert res_cl.n_obs == 40
     assert res_cl.n_sites == 20
     assert res_cl.q == 4
 
-    # Nyström mode matches exact when landmarks >= n_sites.
+    # Nyström mode matches exact when landmarks >= n_sites and reports Nyström settings.
     res_ny = svptest(
         fit,
         df2,
@@ -97,6 +109,7 @@ def test_svptest_clustering_nystrom_and_tied_error():
         landmarks=20,
         landmark_samples=3,
     )
+    assert "Nystrom:" in res_ny.summary()
     np.testing.assert_allclose(res_cl.statistic, res_ny.statistic, rtol=1e-11)
 
     # Regular 3D cube has 3-way leading LBM eigenvalue tie -> q=2 raises TiedEigenspaceError.
@@ -126,10 +139,31 @@ def test_svpscale_and_multiplier_reuse_and_chetty():
         nthreads=1,
     )
     assert s1.converged
+    assert s1.backend == "rust"
+    assert repr(s1).startswith("SVPScaleResult(")
     assert s1.multipliers.shape == (100,)
     assert np.all(s1.multipliers >= 0.0)
     assert s1.kappa_unit[0] > 0.0
     assert "SVP variation scale" in s1.summary()
+
+    # Auto-q, Nyström mode, and unconverged warning.
+    s_auto = svpscale(fit, df, coords_euclidean=("c1", "c2"), parm="x", nrep=1000, nthreads=1)
+    assert s_auto.q_auto and 2 <= s_auto.q <= 50
+    s_ny = svpscale(
+        fit,
+        df,
+        coords_euclidean=("c1", "c2"),
+        parm="x",
+        q=5,
+        nrep=600,
+        method="nystrom",
+        landmarks=25,
+        landmark_samples=3,
+    )
+    assert "Nystrom:" in s_ny.summary()
+    with pytest.warns(UserWarning, match="did not reach full convergence"):
+        s_unconv = svpscale(fit, df, coords_euclidean=("c1", "c2"), parm="x", q=5, nrep=500, max_iter=1)
+    assert not s_unconv.converged
 
     # Reuse multipliers via SVPScaleResult and raw array.
     s2 = svpscale(
@@ -152,11 +186,20 @@ def test_svpscale_and_multiplier_reuse_and_chetty():
     np.testing.assert_allclose(s1.kappa_unit, s2.kappa_unit, rtol=1e-12)
     np.testing.assert_allclose(s1.sigma_delta_beta, s3.sigma_delta_beta, rtol=1e-12)
 
-    # Mismatched avc or q when reusing SVPScaleResult fails fast.
+    # Mismatched avc, q, spatial map, or boolean multipliers fail fast.
     with pytest.raises(ValueError, match="avc"):
         svpscale(fit, df, coords_euclidean=("c1", "c2"), avc=0.02, multipliers=s1)
     with pytest.raises(ValueError, match="q"):
         svpscale(fit, df, coords_euclidean=("c1", "c2"), q=6, multipliers=s1)
+    with pytest.raises(ValueError, match="different spatial map"):
+        svpscale(
+            fit,
+            df.assign(c1=df["c1"] + 0.1),
+            coords_euclidean=("c1", "c2"),
+            multipliers=s1,
+        )
+    with pytest.raises(TypeError, match="real numeric"):
+        svpscale(fit, df, coords_euclidean=("c1", "c2"), q=5, multipliers=[True] * 100)
 
     # Chetty commuting-zone geographic smoke test.
     chetty = (
@@ -191,3 +234,12 @@ def test_svp_pyfixest_fe_and_2sls():
     sc_iv = svpscale(iv, df, coords_euclidean=("c1", "c2"), parm="x", q=5, nrep=1500)
     assert sc_iv.estimator == "2sls"
     assert np.isfinite(sc_iv.kappa_unit[0])
+
+    # Absorbed one-way FE matches explicit dummy-variable OLS on within-demeaned x.
+    fe_ols = pf.feols("y ~ x | fe", data=df)
+    x_within = df["x"] - df.groupby("fe")["x"].transform("mean")
+    dummy_ols = smf.ols("y ~ x_within + C(fe)", df.assign(x_within=x_within)).fit()
+    t_fe = svptest(fe_ols, df, coords_euclidean=("c1", "c2"), parm="x", q=5)
+    t_dum = svptest(dummy_ols, df, coords_euclidean=("c1", "c2"), parm="x_within", q=5)
+    np.testing.assert_allclose(t_fe.statistic, t_dum.statistic, rtol=1e-12)
+    np.testing.assert_allclose(t_fe.pvalue, t_dum.pvalue, rtol=1e-10)

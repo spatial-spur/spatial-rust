@@ -33,10 +33,7 @@ fn imhof_matches_closed_form_chi2_and_f_laws() {
         assert!((p - exact).abs() < 1e-8, "c={c}, p={p}, exact={exact}");
     }
 
-    // 4. F_{4, 2}: P( (chi2_4 / 4) / (chi2_2 / 2) > c ) = (1 + 2c) / (1 + 2c)^2? No:
-    // For X ~ chi2_4, Y ~ chi2_2, P(X / Y > r) = (1 + 2*r/(?)): X ~ Exp(1/2) sum of 2 = Gamma(2, 1/2), Y ~ Exp(1/2)
-    // P(X > r Y) = E[ (1 + r * 0.5 ... ) ]: for G1 ~ Gamma(2, 1), G2 ~ Gamma(1, 1),
-    // P(G1 > r G2) = \int_0^\infty e^{-y} (1 + r y) e^{-r y} dy = 1/(1+r) + r/(1+r)^2 = (1 + 2r)/(1+r)^2!
+    // 4. F_{4, 2}: P(sum_{i=1}^4 Z_i^2 > r sum_{j=1}^2 W_j^2) = (1 + 2r) / (1 + r)^2.
     for r in [0.5, 1.0, 2.5, 5.0] {
         let (p, _) = imhof_prob(&[1.0, 1.0, 1.0, 1.0, -r, -r]).unwrap();
         let exact = (1.0 + 2.0 * r) / (1.0 + r).powi(2);
@@ -333,5 +330,142 @@ fn svpscale_converges_reuses_multipliers_and_respects_equivariance() {
     assert!(
         (out_reuse.sigma_delta_beta[0] - (b / c) * out1.sigma_delta_beta[0]).abs()
             < 1e-11 * (b / c) * out1.sigma_delta_beta[0]
+    );
+
+    // Row-permutation invariance: reversing site order leaves multipliers and kappa_unit invariant.
+    let perm_coords: Vec<f64> = coords
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rev()
+        .flatten()
+        .copied()
+        .collect();
+    let perm_scores: Vec<f64> = scores.iter().rev().copied().collect();
+    let out_perm = run_svp_scale(&SvpScaleRequest {
+        coords: &perm_coords,
+        site_scores: &perm_scores,
+        ..req
+    })
+    .unwrap();
+    for (m1, m2) in out1.multipliers.iter().zip(&out_perm.multipliers) {
+        assert!((m1 - m2).abs() < 1e-11, "multiplier mismatch: {m1} vs {m2}");
+    }
+    assert!(
+        (out1.kappa_unit[0] - out_perm.kappa_unit[0]).abs() < 1e-11 * out1.kappa_unit[0],
+        "permuted kappa mismatch: {} vs {}",
+        out1.kappa_unit[0],
+        out_perm.kappa_unit[0]
+    );
+}
+
+#[test]
+fn svp_edge_cases_subnormal_tiny_weights_and_nystrom_cap() {
+    // 1. Extreme weight ratio (1e-14): 2-mode atan formula matches O(10^-7), not silently dropped.
+    let (p_extreme, err_extreme) = imhof_prob(&[1.0, -1e-14]).unwrap();
+    let expected = std::f64::consts::FRAC_2_PI * (1e7_f64).atan();
+    assert!((p_extreme - expected).abs() < 1e-12 && err_extreme < 1e-12);
+    // 3-mode extreme weight stays within truncation_limit without dropping -1e-14.
+    let (p_3mode, _) = imhof_prob(&[1.0, -1e-14, -1e-14]).unwrap();
+    assert!(p_3mode < 1.0 - 1e-8, "p_3mode={p_3mode} dropped -1e-14");
+
+    // 2. Subnormal site_scores stay scale-invariant rather than overflowing s_max.recip() to inf.
+    let n = 24;
+    let coords = synthetic_sites(n);
+    let base_scores: Vec<f64> = (0..n).map(|i| (coords[2 * i] - 5.0) * 0.4).collect();
+    let subnormal_scores: Vec<f64> = base_scores.iter().map(|&v| v * 1e-314).collect();
+    let req_base = SvpTestRequest {
+        coords: &coords,
+        n_sites: n,
+        d: 2,
+        metric: Metric::Euclidean,
+        site_scores: &base_scores,
+        k_coef: 1,
+        avc: 0.01,
+        q: Some(4),
+        alpha: 0.05,
+        cv_tolerance: 1e-5,
+        geometry: SvpGeometry::Exact,
+        nthreads: Some(1),
+    };
+    let out_base = run_svp_test(&req_base).unwrap();
+    let out_sub = run_svp_test(&SvpTestRequest {
+        site_scores: &subnormal_scores,
+        ..req_base
+    })
+    .unwrap();
+    assert!((out_base.statistic[0] - out_sub.statistic[0]).abs() < 1e-12);
+    assert!((out_base.pvalue[0] - out_sub.pvalue[0]).abs() < 1e-10);
+
+    // 3. Auto-q Nystrom caps q* < landmarks so svptest -> svpscale round-trips cleanly.
+    let test_ny = run_svp_test(&SvpTestRequest {
+        q: None,
+        geometry: SvpGeometry::Nystrom {
+            seed: 1,
+            landmarks: 12,
+            samples: 4,
+        },
+        ..req_base
+    })
+    .unwrap();
+    assert!(test_ny.q < 12, "auto q={} must stay < 12", test_ny.q);
+    let scale_ny = run_svp_scale(&SvpScaleRequest {
+        coords: &coords,
+        n_sites: n,
+        d: 2,
+        metric: Metric::Euclidean,
+        site_scores: &base_scores,
+        direction_sq_sums: &[n as f64],
+        k_coef: 1,
+        avc: 0.01,
+        q: Some(test_ny.q),
+        reference_distance: None,
+        seed: 42,
+        nrep: 550,
+        max_iter: 200,
+        multipliers: None,
+        geometry: SvpGeometry::Nystrom {
+            seed: 1,
+            landmarks: 12,
+            samples: 4,
+        },
+        nthreads: Some(2),
+    })
+    .unwrap();
+    assert!(scale_ny.kappa_unit[0].is_finite() && scale_ny.kappa_unit[0] > 0.0);
+
+    // 4. Invalid max_iter=0 and all-zero multipliers are rejected immediately.
+    let zero_mult = [0.0_f64; SVP_SCALE_GRID_LEN];
+    let scale_base = SvpScaleRequest {
+        coords: &coords,
+        n_sites: n,
+        d: 2,
+        metric: Metric::Euclidean,
+        site_scores: &base_scores,
+        direction_sq_sums: &[n as f64],
+        k_coef: 1,
+        avc: 0.01,
+        q: Some(4),
+        reference_distance: None,
+        seed: 42,
+        nrep: 550,
+        max_iter: 0,
+        multipliers: None,
+        geometry: SvpGeometry::Exact,
+        nthreads: Some(1),
+    };
+    assert_eq!(
+        run_svp_scale(&scale_base).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        run_svp_scale(&SvpScaleRequest {
+            max_iter: 10,
+            multipliers: Some(&zero_mult),
+            ..scale_base
+        })
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidInput
     );
 }

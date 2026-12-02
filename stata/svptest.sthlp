@@ -37,7 +37,7 @@
 {synopt :{opt approx}}alias for {cmd:method(nystrom)}{p_end}
 {synopt :{opt seed(#)}}integer seed in {cmd:[0, 2^32)} for Nyström landmark selection; default is {cmd:1}{p_end}
 {synopt :{opt land:marks(#)}}number of Nyström landmarks ({cmd:>= 3}); default is {cmd:1000}{p_end}
-{synopt :{opt sam:ples(#)}}number of spatial averages sampled per landmark ({cmd:>= 1}); default is {cmd:20}{p_end}
+{synopt :{opt sam:ples(#)}}number of Nyström landmark subsets ({cmd:>= 1}); default is {cmd:20}{p_end}
 {synopt :{opt tol:erance(#)}}critical-value solver tolerance ({cmd:> 0}); default is {cmd:1e-5}{p_end}
 
 {syntab:Runtime}
@@ -55,6 +55,22 @@
 
 {pstd}
 {cmd:svptest} supports unweighted {cmd:regress}, one-way {cmd:areg}, and ordinary {cmd:ivregress 2sls}, reads coordinates from {cmd:s_1}, {cmd:s_2}, ..., and leaves the caller's {cmd:e()} estimation results completely unchanged.
+
+
+{marker options}{...}
+{title:Options}
+
+{phang}
+{opt avc(#)}, {opt q(#)}, and {opt alpha(#)} control the exponential decay calibration mesh, LBM subspace dimension, and nominal test size (omitting {opt q} selects the power-maximizing complete LBM block in {cmd:[2, 50]} at level {opt alpha}).
+
+{phang}
+{opt latlong} and {opt cluster(varname)} specify geographic distances (in meters from {cmd:s_1} latitude and {cmd:s_2} longitude) and site clustering (inheriting {cmd:e(clustvar)} when {opt cluster()} is omitted).
+
+{phang}
+{opt method()}, {opt exact}, {opt approx}, {opt seed(#)}, {opt landmarks(#)}, and {opt samples(#)} control the exact vs. pooled Nyström LBM basis (auto-switching at 4,500 spatial sites).
+
+{phang}
+{opt k(#)}, {opt tolerance(#)}, {opt backend()}, and {opt nthreads(#)} limit reported coefficients, set critical-value solver precision, and configure the native Rust engine.
 
 
 {marker examples}{...}

@@ -4,7 +4,7 @@ use crate::{basis, CoreError};
 use bilby::{AdaptiveIntegrator, GKPair};
 use std::f64::consts::{FRAC_1_PI, FRAC_2_PI, PI};
 
-const ZERO_WEIGHT_REL_TOL: f64 = 1e-14;
+const ZERO_WEIGHT_REL_TOL: f64 = 1e-24;
 const SMALL_T_TAYLOR: f64 = 1e-7;
 const IMHOF_TAIL_TARGET: f64 = 1e-11;
 const IMHOF_ABS_TOL: f64 = 1e-10;
@@ -161,17 +161,53 @@ fn truncation_limit(sorted_desc_abs: &[f64], tail_target: f64) -> Result<f64, Co
             "failed to bound Imhof tail integral truncation limit",
         ));
     }
-    // Clamp below exp(700) so `expm1(u)` stays finite; `ln(1+T) <= 50` for all weights > 1e-14.
+    // Clamp below exp(700) so `expm1(u)` stays finite; `ln(1+T) <= 55` for weights > 1e-24.
     Ok(best_log_t.min(60.0).exp().max(1.0))
+}
+
+/// Validate symmetry and finiteness of the top-left `q x q` block of `full` (stride `stride`),
+/// returning an exactly symmetrized `q x q` buffer.
+pub(crate) fn validated_symmetric_matrix(
+    full: &[f64],
+    stride: usize,
+    q: usize,
+) -> Result<Vec<f64>, CoreError> {
+    let mut sym = crate::zeroed(&[q, q], "SVP symmetric covariance")?;
+    let mut max_diag = 0.0_f64;
+    for i in 0..q {
+        let d = full[i * stride + i];
+        if !d.is_finite() {
+            return Err(CoreError::numerical_accuracy(
+                "SVP covariance matrix contains non-finite entries",
+            ));
+        }
+        max_diag = max_diag.max(d.abs());
+    }
+    let sym_tol = 32.0 * (q as f64) * f64::EPSILON * max_diag.max(f64::MIN_POSITIVE);
+    for i in 0..q {
+        for j in 0..=i {
+            let a = full[i * stride + j];
+            let b = full[j * stride + i];
+            if !a.is_finite() || !b.is_finite() || (a - b).abs() > sym_tol {
+                return Err(CoreError::numerical_accuracy(
+                    "SVP covariance matrix is not symmetric or finite",
+                ));
+            }
+            let mid = a.midpoint(b);
+            sym[i * q + j] = mid;
+            sym[j * q + i] = mid;
+        }
+    }
+    Ok(sym)
 }
 
 /// Prepared projected covariance `Omega_q(c)` for fast Imhof evaluations across cutoffs `cv`.
 pub(crate) struct PreparedSvpCovariance {
-    /// Eigenvalues `mu_r >= 0` of `Omega_q(c)`.
+    /// Strictly positive eigenvalues `mu_r > 0` of `Omega_q(c)`.
     mu: Vec<f64>,
-    /// Symmetric `q x q` matrix `S_Lambda = D_mu^{1/2} V' Lambda_q V D_mu^{1/2}`.
+    /// Symmetric `rank x rank` matrix `S_Lambda = D_mu^{1/2} V' Lambda_q V D_mu^{1/2}`.
     s_lambda: Vec<f64>,
-    q: usize,
+    rank: usize,
 }
 
 impl PreparedSvpCovariance {
@@ -182,38 +218,7 @@ impl PreparedSvpCovariance {
         q: usize,
         point_idx: usize,
     ) -> Result<Self, CoreError> {
-        let mut sym = crate::zeroed(&[q, q], "SVP projected covariance")?;
-        let mut max_diag = 0.0_f64;
-        for i in 0..q {
-            let d = omega_full[i * stride + i];
-            if !d.is_finite() {
-                return Err(CoreError::numerical_accuracy(
-                    "SVP projected covariance contains non-finite entries",
-                ));
-            }
-            max_diag = max_diag.max(d.abs());
-        }
-        let sym_tol = 32.0 * (q as f64) * f64::EPSILON * max_diag.max(f64::MIN_POSITIVE);
-        for i in 0..q {
-            for j in 0..=i {
-                let a = omega_full[i * stride + j];
-                let b = omega_full[j * stride + i];
-                if !a.is_finite() || !b.is_finite() {
-                    return Err(CoreError::numerical_accuracy(
-                        "SVP projected covariance contains non-finite entries",
-                    ));
-                }
-                if (a - b).abs() > sym_tol {
-                    return Err(CoreError::numerical_accuracy(
-                        "SVP projected covariance is materially asymmetric",
-                    ));
-                }
-                let mid = a.midpoint(b);
-                sym[i * q + j] = mid;
-                sym[j * q + i] = mid;
-            }
-        }
-
+        let mut sym = validated_symmetric_matrix(omega_full, stride, q)?;
         let eigen = basis::dense_eigen(&mut sym, q, q)?;
         let mu_max = eigen.values[0];
         if !mu_max.is_finite() || mu_max <= 0.0 {
@@ -235,36 +240,27 @@ impl PreparedSvpCovariance {
             ));
         }
 
-        let mu: Vec<f64> = eigen
-            .values
-            .iter()
-            .map(|&v| if v > 0.0 { v } else { 0.0 })
-            .collect();
-        // `eigen.vectors` holds row-wise eigenvectors v_r (r = 0..q).
+        let rank = eigen.values.iter().take_while(|&&v| v > 0.0).count();
+        let mu = eigen.values[..rank].to_vec();
+        // `eigen.vectors` holds row-wise eigenvectors v_r (r = 0..rank).
         // `W_{r, j} = sqrt(mu_r) * v_{r, j}` gives S_Lambda = W Lambda_q W'.
-        let mut s_lambda = crate::zeroed(&[q, q], "SVP weighted Lambda form")?;
-        for r in 0..q {
+        let mut s_lambda = crate::zeroed(&[rank, rank], "SVP weighted Lambda form")?;
+        for r in 0..rank {
             let vr = &eigen.vectors[r * q..(r + 1) * q];
             let sr = mu[r].sqrt();
-            if sr == 0.0 {
-                continue;
-            }
-            for s in r..q {
+            for s in r..rank {
                 let vs = &eigen.vectors[s * q..(s + 1) * q];
                 let ss = mu[s].sqrt();
-                if ss == 0.0 {
-                    continue;
-                }
                 let mut dot = 0.0_f64;
                 for j in 0..q {
                     dot += vr[j] * lambdas[j] * vs[j];
                 }
                 let val = sr * ss * dot;
-                s_lambda[r * q + s] = val;
-                s_lambda[s * q + r] = val;
+                s_lambda[r * rank + s] = val;
+                s_lambda[s * rank + r] = val;
             }
         }
-        Ok(Self { mu, s_lambda, q })
+        Ok(Self { mu, s_lambda, rank })
     }
 
     pub(crate) fn prob_exceeds(
@@ -272,13 +268,13 @@ impl PreparedSvpCovariance {
         cv: f64,
         work: &mut Vec<f64>,
     ) -> Result<(f64, f64), CoreError> {
-        let q = self.q;
-        work.resize(q * q, 0.0);
+        let rank = self.rank;
+        work.resize(rank * rank, 0.0);
         work.copy_from_slice(&self.s_lambda);
-        for r in 0..q {
-            work[r * q + r] -= cv * self.mu[r];
+        for r in 0..rank {
+            work[r * rank + r] -= cv * self.mu[r];
         }
-        let eigen = basis::dense_eigen(work, q, q)?;
+        let eigen = basis::dense_eigen(work, rank, rank)?;
         imhof_prob(&eigen.values)
     }
 }
@@ -323,14 +319,17 @@ pub(crate) fn eval_max_pvalue(
 }
 
 /// Bisect critical value `cv in (lambda_q, lambda_1)` so `max_{c} P_c(xi_q^s > cv) <= alpha`.
-/// Returns `(cv, [lo, hi], worst_mesh_idx)`.
+/// Returns `(cv, [lo, hi])`.
 pub(crate) fn solve_critical_value(
     family: &[PreparedSvpCovariance],
     lambdas: &[f64],
     alpha: f64,
     cv_tol: f64,
     work: &mut Vec<f64>,
-) -> Result<(f64, [f64; 2], usize), CoreError> {
+) -> Result<(f64, [f64; 2]), CoreError> {
+    if family.is_empty() {
+        return Err(CoreError::invalid_input("empty SVP covariance mesh"));
+    }
     let q = lambdas.len();
     let mut lo = lambdas[q - 1];
     let mut hi = lambdas[0];
@@ -341,7 +340,6 @@ pub(crate) fn solve_critical_value(
     }
     let abs_tol = cv_tol.max(16.0 * f64::EPSILON * hi);
     let mut active: Vec<usize> = (0..family.len()).collect();
-    let mut worst_idx = 0usize;
 
     for _ in 0..80 {
         if hi - lo <= abs_tol {
@@ -351,24 +349,15 @@ pub(crate) fn solve_critical_value(
         let mut max_hi = -1.0_f64;
         let mut max_lo = -1.0_f64;
         let mut evals = Vec::with_capacity(active.len());
-        let mut mid_worst = active[0];
         for &idx in &active {
             let (p, err) = family[idx].prob_exceeds(mid, work)?;
-            let p_hi = p + err;
-            let p_lo = p - err;
-            if p_hi > max_hi {
-                max_hi = p_hi;
-                mid_worst = idx;
-            }
-            if p_lo > max_lo {
-                max_lo = p_lo;
-            }
-            evals.push((idx, p_hi));
+            max_hi = max_hi.max(p + err);
+            max_lo = max_lo.max(p - err);
+            evals.push((idx, p + err));
         }
-        worst_idx = mid_worst;
         if max_hi <= alpha {
             hi = mid;
-        } else {
+        } else if max_lo > alpha {
             // Only drop indices already guaranteed <= alpha at mid, since P_c(cv) decreases in cv.
             active.clear();
             for (idx, p_hi) in evals {
@@ -377,9 +366,12 @@ pub(crate) fn solve_critical_value(
                 }
             }
             lo = mid;
+        } else {
+            // Quadrature error band overlaps target size alpha; stop at the current conservative bracket.
+            break;
         }
     }
-    Ok((hi, [lo, hi], worst_idx))
+    Ok((hi, [lo, hi]))
 }
 
 /// Solve `P_kappa(xi_q^s > cv) = 0.5` in the i.i.d. location model (`Section 4.2`)
@@ -412,11 +404,17 @@ pub(crate) fn solve_kappa_50(lambdas: &[f64], cv: f64) -> Result<f64, CoreError>
         Ok(imhof_prob(w)?.0)
     };
 
+    if eval_at(0.0, &mut weights)? >= 0.5 {
+        return Ok(0.0);
+    }
+
     let mut lo = 0.0_f64;
     let mut hi = (lambdas[0].recip()).sqrt().max(1.0);
+    let mut bracketed = false;
     for _ in 0..64 {
         let p = eval_at(hi, &mut weights)?;
         if p >= 0.5 {
+            bracketed = true;
             break;
         }
         lo = hi;
@@ -425,7 +423,7 @@ pub(crate) fn solve_kappa_50(lambdas: &[f64], cv: f64) -> Result<f64, CoreError>
             return Ok(f64::INFINITY);
         }
     }
-    if eval_at(hi, &mut weights)? < 0.5 {
+    if !bracketed {
         return Ok(f64::INFINITY);
     }
     for _ in 0..50 {
@@ -440,75 +438,4 @@ pub(crate) fn solve_kappa_50(lambdas: &[f64], cv: f64) -> Result<f64, CoreError>
         }
     }
     Ok(0.5 * (lo + hi))
-}
-
-pub(crate) struct PdFactors {
-    pub(crate) sym_sqrt: Vec<f64>,
-    pub(crate) inv: Vec<f64>,
-    pub(crate) log_det: f64,
-}
-
-/// Symmetric eigendecomposition of a `q x q` matrix returning `(sym_sqrt, inv, log_det)`.
-pub(crate) fn symmetric_pd_factors(omega: &[f64], q: usize) -> Result<PdFactors, CoreError> {
-    let mut work = omega.to_vec();
-    let max_diag = (0..q)
-        .map(|i| work[i * q + i].abs())
-        .fold(0.0_f64, f64::max);
-    let sym_tol = 32.0 * (q as f64) * f64::EPSILON * max_diag.max(f64::MIN_POSITIVE);
-    for i in 0..q {
-        for j in 0..=i {
-            let a = work[i * q + j];
-            let b = work[j * q + i];
-            if !a.is_finite() || !b.is_finite() || (a - b).abs() > sym_tol {
-                return Err(CoreError::numerical_accuracy(
-                    "SVP covariance matrix is not symmetric or finite",
-                ));
-            }
-            let mid = a.midpoint(b);
-            work[i * q + j] = mid;
-            work[j * q + i] = mid;
-        }
-    }
-    let eigen = basis::dense_eigen(&mut work, q, q)?;
-    let lmax = eigen.values[0];
-    if !lmax.is_finite() || lmax <= 0.0 {
-        return Err(CoreError::degenerate(
-            "SVP covariance matrix is not positive definite",
-        ));
-    }
-    let pd_floor = f64::EPSILON * lmax;
-    if eigen
-        .values
-        .iter()
-        .any(|&v| !v.is_finite() || v <= pd_floor)
-    {
-        return Err(CoreError::degenerate(
-            "SVP covariance matrix is singular or indefinite",
-        ));
-    }
-    let mut sym_sqrt = vec![0.0_f64; q * q];
-    let mut inv = vec![0.0_f64; q * q];
-    let mut log_det = 0.0_f64;
-    for (k, &lam) in eigen.values.iter().enumerate() {
-        let s = lam.sqrt();
-        let inv_l = lam.recip();
-        log_det += lam.ln();
-        let vk = &eigen.vectors[k * q..(k + 1) * q];
-        for i in 0..q {
-            for j in 0..=i {
-                let sv = sym_sqrt[i * q + j] + s * vk[i] * vk[j];
-                sym_sqrt[i * q + j] = sv;
-                sym_sqrt[j * q + i] = sv;
-
-                let iv = inv[i * q + j] + inv_l * vk[i] * vk[j];
-                inv[i * q + j] = iv;
-                inv[j * q + i] = iv;
-            }
-        }
-    }
-    Ok(PdFactors {
-        sym_sqrt,
-        inv,
-        log_det,
-    })
 }
