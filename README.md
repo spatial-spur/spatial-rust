@@ -86,10 +86,10 @@ from spatial_spur import load_chetty_data, scpc, spur, svpscale, svptest
 data = load_chetty_data().query("state not in ['AK', 'HI']")
 data = data.dropna(subset=["am", "fracblack", "lat", "lon"])
 fit = smf.ols("am ~ fracblack", data).fit()
-print(scpc(fit, data, lon="lon", lat="lat", backend="rust"))
+print(scpc(fit, data, lon="lon", lat="lat"))
 print(svptest(fit, data, lon="lon", lat="lat"))
-print(svpscale(fit, data, lon="lon", lat="lat", nrep=5000))
-result = spur("am ~ fracblack", data, lon="lon", lat="lat", q=6, nrep=400)
+print(svpscale(fit, data, lon="lon", lat="lat"))
+result = spur("am ~ fracblack", data, lon="lon", lat="lat")
 print(result.summary())
 ```
 
@@ -100,10 +100,10 @@ library(spatialSpur)
 d <- subset(load_chetty_data(), !(state %in% c("AK", "HI")))
 d <- d[complete.cases(d[c("am", "fracblack", "lat", "lon")]), ]
 fit <- lm(am ~ fracblack, d)
-scpc(fit, d, lon = "lon", lat = "lat", backend = "rust")
+scpc(fit, d, lon = "lon", lat = "lat")
 svptest(fit, d, lon = "lon", lat = "lat")
-svpscale(fit, d, lon = "lon", lat = "lat", nrep = 5000L)
-p <- spur(am ~ fracblack, d, lon = "lon", lat = "lat", q = 6, nrep = 400)
+svpscale(fit, d, lon = "lon", lat = "lat")
+p <- spur(am ~ fracblack, d, lon = "lon", lat = "lat")
 p$transformed
 ```
 
@@ -116,10 +116,10 @@ latitude in `s_1` and the longitude in `s_2`.
 generate double s_1 = lat
 generate double s_2 = lon
 regress am fracblack
-scpc, latlong backend(rust) weights
+scpc, latlong weights
 svptest, latlong
-svpscale, latlong nrep(5000)
-spur am fracblack, latlong q(6) nrep(400)
+svpscale, latlong
+spur am fracblack, latlong
 ```
 
 The adapters use the fitted sample. For matching Python and R data frames,

@@ -178,5 +178,5 @@ d <- load_chetty_data()
 d <- d[complete.cases(d[c("am", "fracblack", "lat", "lon")]), ][1:60, ]
 fit <- lm(am ~ fracblack, d)
 scpc(fit, d, lon = "lon", lat = "lat", nthreads = 1L)
-svptest(fit, d, lon = "lon", lat = "lat", q = 6L, parm = "fracblack", nthreads = 1L)
+svptest(fit, d, lon = "lon", lat = "lat", parm = "fracblack", nthreads = 1L)
 }
