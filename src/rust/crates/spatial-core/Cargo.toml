@@ -1,0 +1,30 @@
+[package]
+name = "spatial-core"
+version = "0.7.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Shared numerical core for spatial SCPC and SPUR"
+license = "MIT"
+
+[lints]
+workspace = true
+
+[features]
+portable = ["dep:faer"]
+
+[dependencies]
+bilby = "0.3.0"
+faer = { version = "0.24", default-features = false, features = ["std"], optional = true }
+libm = "0.2.16"
+rand = { version = "0.8.8", default-features = false, features = ["std"] }
+rand_chacha = { version = "0.3.1", default-features = false }
+rand_distr = { version = "0.4.3", default-features = false, features = ["std"] }
+rayon = "1.10"
+transpose = "0.2.3"
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+faer = { version = "0.24", default-features = false, features = ["std"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+cblas-sys = "0.3"
+lapack-sys = "0.15"

@@ -1,0 +1,18 @@
+[package]
+name = "spatial-r"
+version = "0.7.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Native R bindings for Spatial SPUR"
+license = "MIT"
+
+[lib]
+name = "spatial_r"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+spatial-core = { path = "../spatial-core" }
+transpose = "0.2.3"
+
+[lints]
+workspace = true

@@ -1,0 +1,39 @@
+Package: spatialSpur
+Type: Package
+Title: Spatial Correlation-Robust Inference and Unit Root Diagnostics
+Version: 0.7.0
+Authors@R: c(
+    person("Paul David", "Boll", email = "david.boll@warwick.ac.uk", role = c("aut", "cre", "cph")),
+    person("Daniel", "Goettlich", role = c("aut", "cph")),
+    person("Sascha O.", "Becker", role = c("aut", "cph")),
+    person("Hans-Joachim", "Voth", role = c("aut", "cph")),
+    person("Ulrich K.", "Mueller", role = "ctb"),
+    person("Mark W.", "Watson", role = "ctb"),
+    person("Authors of vendored Rust crates and bundled example data", role = "cph", comment = "see inst/COPYRIGHTS"))
+Description: Spatial correlation-robust regression inference, spatial unit
+    root diagnostics, half-life confidence sets, spatial transformations, and
+    spatial coefficient-variability testing and scale estimation using the
+    methods of Mueller and Watson (2022) <doi:10.3982/ECTA19465>, Mueller and
+    Watson (2023) <doi:10.1080/07350015.2022.2127737>, Mueller and Watson
+    (2024) <doi:10.3982/ECTA21654>, and Mueller and Watson (2025).
+License: MIT + file LICENSE
+Copyright: file inst/COPYRIGHTS
+URL: https://github.com/spatial-spur/spatial-rust
+BugReports: https://github.com/spatial-spur/spatial-rust/issues
+Encoding: UTF-8
+Depends: R (>= 4.2)
+Imports: stats, utils
+Suggests: fixest (>= 0.14.0)
+SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.93),
+        GNU make
+NeedsCompilation: yes
+Packaged: 2026-12-02 16:45:53 UTC; runner
+Author: Paul David Boll [aut, cre, cph],
+  Daniel Goettlich [aut, cph],
+  Sascha O. Becker [aut, cph],
+  Hans-Joachim Voth [aut, cph],
+  Ulrich K. Mueller [ctb],
+  Mark W. Watson [ctb],
+  Authors of vendored Rust crates and bundled example data [cph] (see
+    inst/COPYRIGHTS)
+Maintainer: Paul David Boll <david.boll@warwick.ac.uk>
