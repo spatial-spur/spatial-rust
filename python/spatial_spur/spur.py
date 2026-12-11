@@ -316,15 +316,20 @@ def _spur_sites(data, sample, lon, lat, coords_euclidean, cluster):
             raise TypeError("cluster must be a column name or a sequence of site labels")
         if np.ndim(cluster) != 1:
             raise ValueError("Spatial cluster must be a one-dimensional vector of site labels")
-        if len(cluster) != len(data):
-            raise ValueError("Cluster labels must have one entry per row of data")
-        if sample is data:
+        if len(cluster) == len(data):
+            if sample is data:
+                labels = cluster
+            else:
+                pos = data.index.get_indexer(sample.index)
+                labels = (
+                    cluster.iloc[pos]
+                    if isinstance(cluster, pd.Series)
+                    else pd.Index(cluster).take(pos)
+                )
+        elif len(cluster) == len(sample):
             labels = cluster
         else:
-            pos = data.index.get_indexer(sample.index)
-            labels = (
-                cluster.iloc[pos] if isinstance(cluster, pd.Series) else pd.Index(cluster).take(pos)
-            )
+            raise ValueError("Cluster labels must have one entry per row of data or fitted sample")
     return spatial_sites(coordinates, sample.index, labels, geographic)
 
 

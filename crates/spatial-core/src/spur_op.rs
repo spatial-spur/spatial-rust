@@ -827,15 +827,17 @@ pub(super) fn site_mean_responses(
             buf.sort_unstable_by(f64::total_cmp);
             // Exact Shewchuk grow_expansion + compress: preserves arbitrarily small
             // remainders behind cancelling large terms independent of input order.
+            let two_sum = |q: f64, a: f64| -> (f64, f64) {
+                let s = q + a;
+                let v = s - q;
+                (s, (q - (s - v)) + (a - v))
+            };
             exp.clear();
             for &z in &buf {
                 let mut q = z;
                 let mut out = 0usize;
                 for k in 0..exp.len() {
-                    let a = exp[k];
-                    let s = q + a;
-                    let v = s - q;
-                    let e = (q - (s - v)) + (a - v);
+                    let (s, e) = two_sum(q, exp[k]);
                     if e != 0.0 {
                         exp[out] = e;
                         out += 1;
@@ -851,10 +853,7 @@ pub(super) fn site_mean_responses(
                 let mut q = exp[exp.len() - 1];
                 let mut bottom = exp.len() - 1;
                 for k in (0..exp.len() - 1).rev() {
-                    let a = exp[k];
-                    let s = q + a;
-                    let v = s - q;
-                    let e = (q - (s - v)) + (a - v);
+                    let (s, e) = two_sum(q, exp[k]);
                     if e != 0.0 {
                         exp[bottom] = s;
                         bottom -= 1;
@@ -867,10 +866,7 @@ pub(super) fn site_mean_responses(
                 let mut top = 0usize;
                 let mut q = exp[bottom];
                 for k in (bottom + 1)..exp.len() {
-                    let a = exp[k];
-                    let s = q + a;
-                    let v = s - q;
-                    let e = (q - (s - v)) + (a - v);
+                    let (s, e) = two_sum(q, exp[k]);
                     if e != 0.0 {
                         exp[top] = e;
                         top += 1;
@@ -941,37 +937,53 @@ fn orient_basis_blocks(
             if t == 0 {
                 block_scale = max_norm;
             }
-            if max_norm <= 1e-12 * block_scale || max_norm == 0.0 {
+            let mut accepted = false;
+            if max_norm > 1e-12 * block_scale && max_norm > 0.0 {
+                let cutoff = (1.0 - 1e-9) * max_norm;
+                let chosen = (0..m)
+                    .find(|&g| {
+                        proj.copy_from_slice(&mr[g * q + start..g * q + end]);
+                        orth_in_place(&mut proj, &q_rows, built) >= cutoff
+                    })
+                    .unwrap_or(0);
+                // Two-pass orthogonalization for machine-precision orthonormal Q.
+                proj.copy_from_slice(&mr[chosen * q + start..chosen * q + end]);
+                orth_in_place(&mut proj, &q_rows, built);
+                let norm = orth_in_place(&mut proj, &q_rows, built);
+                if norm > 1e-12 * block_scale && norm.is_finite() {
+                    for (dst, &v) in q_rows[built * d..(built + 1) * d].iter_mut().zip(&proj) {
+                        *dst = v / norm;
+                    }
+                    built += 1;
+                    accepted = true;
+                }
+            }
+            if !accepted {
+                // Degenerate/rank-drop fallback: pick the canonical axis maximizing orthogonal
+                // norm (guaranteed >= 1/sqrt(d) for all d >= 1).
+                let mut best_axis = 0usize;
+                let mut best_norm = -1.0_f64;
                 for axis in 0..d {
                     proj.fill(0.0);
                     proj[axis] = 1.0;
                     orth_in_place(&mut proj, &q_rows, built);
                     let norm = orth_in_place(&mut proj, &q_rows, built);
-                    if norm > 0.5 {
-                        for (dst, &v) in q_rows[t * d..(t + 1) * d].iter_mut().zip(&proj) {
-                            *dst = v / norm;
-                        }
-                        built += 1;
-                        break;
+                    if norm > best_norm {
+                        best_norm = norm;
+                        best_axis = axis;
                     }
                 }
-                continue;
+                if best_norm > 0.0 && best_norm.is_finite() {
+                    proj.fill(0.0);
+                    proj[best_axis] = 1.0;
+                    orth_in_place(&mut proj, &q_rows, built);
+                    let norm = orth_in_place(&mut proj, &q_rows, built);
+                    for (dst, &v) in q_rows[built * d..(built + 1) * d].iter_mut().zip(&proj) {
+                        *dst = v / norm;
+                    }
+                    built += 1;
+                }
             }
-            let cutoff = (1.0 - 1e-9) * max_norm;
-            let chosen = (0..m)
-                .find(|&g| {
-                    proj.copy_from_slice(&mr[g * q + start..g * q + end]);
-                    orth_in_place(&mut proj, &q_rows, built) >= cutoff
-                })
-                .unwrap_or(0);
-            // Two-pass orthogonalization for machine-precision orthonormal Q.
-            proj.copy_from_slice(&mr[chosen * q + start..chosen * q + end]);
-            orth_in_place(&mut proj, &q_rows, built);
-            let norm = orth_in_place(&mut proj, &q_rows, built);
-            for (dst, &v) in q_rows[t * d..(t + 1) * d].iter_mut().zip(&proj) {
-                *dst = v / norm;
-            }
-            built += 1;
         }
         if built == d {
             let mut tmp = vec![0.0_f64; d];

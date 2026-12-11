@@ -740,7 +740,9 @@ def test_clustered_spur_and_halflife():
     dup_na.loc[0, "y"] = np.nan
     na_col = spurtest_i0resid("y ~ x", dup_na, cluster="site", **opts)
     na_vec = spurtest_i0resid("y ~ x", dup_na, cluster=dup_na["site"].to_list(), **opts)
+    na_fit = spurtest_i0resid("y ~ x", dup_na, cluster=dup_na["site"].iloc[1:].to_list(), **opts)
     assert np.isclose(na_col.lr, na_vec.lr, atol=1e-12)
+    assert np.isclose(na_col.lr, na_fit.lr, atol=1e-12)
     assert na_col.n_obs == 4 * m - 1 and na_col.n_sites == m
 
     # 4. Pandey-like rank deficiency (10 sites, 3 block FEs -> residual site rank 7 < q = 8).

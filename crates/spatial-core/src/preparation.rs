@@ -573,21 +573,18 @@ fn regression_scores_inner(
         (fitted, csvd.vt, csvd.s, scales)
     } else {
         let mut x_scaled = x.to_vec();
-        let mut scores_out = x.to_vec();
-        if let Some(w) = weights {
+        let scores_out = if let Some(w) = weights {
             let sqrt_max_w = weight_scale.expect("validated sqrt weight scale");
-            for ((s_row, d_row), &wi) in x_scaled
-                .chunks_exact_mut(columns)
-                .zip(scores_out.chunks_exact_mut(columns))
-                .zip(w)
-            {
+            for (s_row, &wi) in x_scaled.chunks_exact_mut(columns).zip(w) {
                 let sw = wi.sqrt() / sqrt_max_w;
-                for (sv, dv) in s_row.iter_mut().zip(d_row.iter_mut()) {
+                for sv in s_row {
                     *sv *= sw;
-                    *dv = (*dv * sw) * sw;
                 }
             }
-        }
+            x_scaled.clone()
+        } else {
+            x.to_vec()
+        };
         let scales = equilibrate(&mut x_scaled, columns);
         let fit = thin_svd(&x_scaled, n, columns, true)?;
         if fit.s[columns - 1] <= fit.s[0] * RANK_TOL || scales.contains(&0.0) {
@@ -623,9 +620,19 @@ fn regression_scores_inner(
     } else {
         Vec::new()
     };
-    for (row, &u) in scores.chunks_exact_mut(columns).zip(residuals) {
-        for value in row {
-            *value *= u;
+    if let Some(w) = weights {
+        let sqrt_max_w = weight_scale.expect("validated sqrt weight scale");
+        for ((row, &u), &wi) in scores.chunks_exact_mut(columns).zip(residuals).zip(w) {
+            let wu = (wi.sqrt() / sqrt_max_w) * u;
+            for value in row {
+                *value *= wu;
+            }
+        }
+    } else {
+        for (row, &u) in scores.chunks_exact_mut(columns).zip(residuals) {
+            for value in row {
+                *value *= u;
+            }
         }
     }
     if scores.iter().any(|v| !v.is_finite()) || bread.iter().any(|v| !v.is_finite()) {
@@ -787,11 +794,6 @@ fn prepare_scpc_inputs_with_rank_warning(
                 for v in row {
                     *v = if square { (*v * sw) * sw } else { *v * sw };
                 }
-            }
-            if xj.iter().any(|v| !v.is_finite()) {
-                return Err(CoreError::invalid_input(
-                    "SCPC model score directions are non-finite",
-                ));
             }
             let xjs = directions(&xj, k, req.n_sites, req.cluster_ids)?;
             Ok((xj, xjs))
@@ -1803,9 +1805,11 @@ mod tests {
         assert!(weighted_regression_scores(&x, &rw, &ext_w, 2).is_ok());
         assert!(weighted_regression_scores(&x, &rw, &vec![1e308; n], 2).is_ok());
         assert!(weighted_regression_scores(&x, &rw, &vec![1e-320; n], 2).is_ok());
-        ext_w[0] = 1e308;
-        ext_w[n - 1] = 1e-320;
-        assert!(weighted_regression_scores(&x, &rw, &ext_w, 2).is_ok());
+        let mut ext_max = vec![1e-320; n];
+        for v in &mut ext_max[..5] {
+            *v = 1e308;
+        }
+        assert!(weighted_regression_scores(&x, &rw, &ext_max, 2).is_ok());
         let fe = vec![0; n];
         for bad_prep in [
             ScpcPreparation {

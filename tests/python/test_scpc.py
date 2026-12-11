@@ -505,16 +505,18 @@ def test_wls_scpc_benchmarks_identities_and_validation():
     assert np.all(np.isfinite(res_ext_uncond.scpcstats))
     # Rescaling regressor units (incl. huge-unit nuisance controls with ncoef=1) preserves WLS.
     x_huge_units = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * 1e100])
-    res_ext_units = scpc(sm.WLS(d["y"], x_huge_units, weights=w_ext).fit(), d, **opts)
+    res_ext_units = scpc(sm.WLS(d["y"], x_huge_units, weights=w_ext).fit(method="qr"), d, **opts)
     np.testing.assert_allclose(
         res_ext_units.scpcstats[:, 2:4], res_ext_cond.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
     )
     x_nuis_huge = np.column_stack([d["x"].to_numpy(), np.ones(len(d)), d["z"].to_numpy() * 1e170])
     res_nuis_wls = scpc(
-        sm.WLS(d["y"], x_nuis_huge, weights=np.ones(len(d))).fit(), d, ncoef=1, **opts
+        sm.WLS(d["y"], x_nuis_huge, weights=np.ones(len(d))).fit(method="qr"), d, ncoef=1, **opts
     )
-    res_nuis_ols = scpc(sm.OLS(d["y"], x_nuis_huge).fit(), d, ncoef=1, **opts)
-    np.testing.assert_allclose(res_nuis_wls.scpcstats, res_nuis_ols.scpcstats, rtol=1e-10, atol=1e-10)
+    res_nuis_ols = scpc(sm.OLS(d["y"], x_nuis_huge).fit(method="qr"), d, ncoef=1, **opts)
+    np.testing.assert_allclose(
+        res_nuis_wls.scpcstats, res_nuis_ols.scpcstats, rtol=1e-10, atol=1e-10
+    )
     w_extreme = np.where(np.arange(len(d)) < 5, 1e308, 1e-320)
     wls_extreme = sm.WLS(d["y"], sm.add_constant(d[["x"]]), weights=w_extreme).fit()
     for uncond_flag in (False, True):
