@@ -444,4 +444,44 @@ assert "`r(estimator)'" == "2sls" & rowsof(r(stats)) == 2
 svpscale, q(4) nrep(1500) seed(7) nthreads(1)
 assert "`r(estimator)'" == "2sls" & rowsof(r(stats)) == 2
 
+// Native WLS SCPC: aweight and pweight, both/raw/precision, w=1 == OLS, fweight rejected.
+preserve
+gen double w_const = 3.25
+gen double w_var = exp(-1.2 + 3.0 * (_n - 1) / (_N - 1))
+quietly regress y x
+quietly scpc, cvs nthreads(1)
+matrix ols_ref = e(scpcstats)
+capture quietly scpc, wbenchmark(raw) nthreads(1)
+assert _rc == 198
+quietly regress y x [aw=w_const]
+quietly scpc, cvs nthreads(1)
+assert "`e(inference)'" == "conditional_wls" & "`e(weight_benchmark)'" == "both"
+assert mreldif(e(scpcstats), ols_ref) < 1e-10
+quietly regress y x [aw=w_var]
+quietly scpc, cvs nthreads(1)
+matrix wls_both = e(scpcstats)
+matrix wls_c95_both = e(critical_95)
+quietly scpc, cvs wbenchmark(raw) nthreads(1)
+matrix wls_raw = e(scpcstats)
+matrix wls_c95_raw = e(critical_95)
+quietly scpc, cvs wbenchmark(precision) nthreads(1)
+matrix wls_prec = e(scpcstats)
+matrix wls_c95_prec = e(critical_95)
+assert abs(wls_both[1, 4] - max(wls_raw[1, 4], wls_prec[1, 4])) < 1e-12
+assert abs(wls_both[2, 4] - max(wls_raw[2, 4], wls_prec[2, 4])) < 1e-12
+assert abs(wls_c95_both[1, 1] - max(wls_c95_raw[1, 1], wls_c95_prec[1, 1])) < 1e-12
+quietly regress y x [pw=w_var]
+quietly scpc, cvs nthreads(1)
+assert "`e(inference)'" == "conditional_wls" & "`e(weight_benchmark)'" == "both"
+assert mreldif(e(scpcstats), wls_both) < 1e-10
+quietly scpc, uncond nthreads(1)
+assert "`e(inference)'" == "unconditional" & "`e(weight_benchmark)'" == ""
+capture quietly scpc, uncond wbenchmark(raw) nthreads(1)
+assert _rc == 198
+gen int fw = 1 + mod(_n, 3)
+quietly regress y x [fw=fw]
+capture quietly scpc, nthreads(1)
+assert _rc == 198
+restore
+
 di "Stata installed integration checks passed"

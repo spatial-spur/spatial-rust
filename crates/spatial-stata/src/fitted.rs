@@ -5,9 +5,10 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use spatial_core::distance::canonical_coordinates;
-use spatial_core::preparation::regression_scores_with_directions;
+use spatial_core::preparation::{regression_scores_with_directions, weighted_regression_scores};
 use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
+    WeightBenchmark,
 };
 
 use crate::stata_spi::{
@@ -33,12 +34,14 @@ pub(crate) struct LoadedRegression {
     pub(crate) bread: Vec<f64>,
     pub(crate) direction_sq_sums: Vec<f64>,
     pub(crate) estimates: Vec<f64>,
+    pub(crate) weights: Option<Vec<f64>>,
 }
 
 pub(crate) fn load_fitted_regression(
     header: &[&str],
     estimates_name: &str,
     y_scale_hint: &str,
+    has_weights: bool,
 ) -> Result<LoadedRegression, String> {
     let &[d, regressors, report, has_cons, endog, excluded, cluster, geographic] = header else {
         return Err("invalid fitted header argument count".into());
@@ -68,9 +71,14 @@ pub(crate) fn load_fitted_regression(
     let n_obs = rows.len();
     let nx = p - usize::from(has_cons);
     let cluster_cols = usize::from(cluster);
+    let weight_cols = usize::from(has_weights);
+    if has_weights && (endog > 0 || excluded > 0) {
+        return Err("weighted SCPC supports non-absorbed WLS fits only".into());
+    }
     let expected_vars = d_val
         .checked_add(1)
         .and_then(|v| v.checked_add(cluster_cols))
+        .and_then(|v| v.checked_add(weight_cols))
         .and_then(|v| v.checked_add(nx))
         .and_then(|v| v.checked_add(excluded))
         .ok_or_else(|| "fitted input variable count overflow".to_string())?;
@@ -91,24 +99,49 @@ pub(crate) fn load_fitted_regression(
     } else {
         (n_obs, None, coords)
     };
-    let x = read_var_matrix(&rows, d_val + 2 + cluster_cols, nx, "structural regressors")?;
+    let weights = if has_weights {
+        let mut w = read_var_matrix(&rows, d_val + 2 + cluster_cols, 1, "regression weights")?;
+        let mut max_w = 0.0_f64;
+        for &val in &w {
+            if !val.is_finite() || val <= 0.0 {
+                return Err("regression weights must be finite and strictly positive".into());
+            }
+            max_w = max_w.max(val);
+        }
+        for val in &mut w {
+            *val /= max_w;
+        }
+        Some(w)
+    } else {
+        None
+    };
+    let x = read_var_matrix(
+        &rows,
+        d_val + 2 + cluster_cols + weight_cols,
+        nx,
+        "structural regressors",
+    )?;
     let z_excl = read_var_matrix(
         &rows,
-        d_val + 2 + cluster_cols + nx,
+        d_val + 2 + cluster_cols + weight_cols + nx,
         excluded,
         "excluded instruments",
     )?;
     let design = StataDesign::from_columns(n_obs, p, has_cons, endog, excluded, &x, &z_excl)?;
-    let reg = regression_scores_with_directions(
-        &design.x,
-        &residuals,
-        p,
-        design.z.as_deref().map(|z| (z, design.z_cols)),
-    )
-    .map_err(format_core_error)?;
-    let scores = reg.scores;
-    let bread = reg.bread;
-    let direction_sq_sums = reg.direction_sq_sums;
+    let (scores, bread, direction_sq_sums) = if let Some(ref w) = weights {
+        let (scores, bread) =
+            weighted_regression_scores(&design.x, &residuals, w, p).map_err(format_core_error)?;
+        (scores, bread, Vec::new())
+    } else {
+        let reg = regression_scores_with_directions(
+            &design.x,
+            &residuals,
+            p,
+            design.z.as_deref().map(|z| (z, design.z_cols)),
+        )
+        .map_err(format_core_error)?;
+        (reg.scores, reg.bread, reg.direction_sq_sums)
+    };
     let estimates = read_matrix_row(estimates_name, p)?;
     verify_normal_equations(
         &scores,
@@ -116,6 +149,7 @@ pub(crate) fn load_fitted_regression(
         &design.x,
         &estimates,
         endog > 0,
+        weights.as_deref(),
         y_scale_hint,
     )?;
 
@@ -134,6 +168,7 @@ pub(crate) fn load_fitted_regression(
         bread,
         direction_sq_sums,
         estimates,
+        weights,
     })
 }
 
@@ -161,7 +196,7 @@ pub(crate) fn site_scores_subset(loaded: &LoadedRegression) -> Result<Vec<f64>, 
 }
 
 pub fn run_scpc(args: &[&str]) -> Result<(), String> {
-    let [_, _, _, _, _, _, _, _, avc, uncond, cvs, nthreads, method, seed, landmarks, samples, tolerance, estimates, table, cutoffs, effective, meta, weights_file, y_scale_hint] =
+    let [_, _, _, _, _, _, _, _, avc, uncond, cvs, nthreads, method, seed, landmarks, samples, tolerance, estimates, table, cutoffs, effective, meta, weights_file, y_scale_hint, has_weights, wbenchmark] =
         *args
     else {
         return Err("invalid fitted SCPC plugin argument count".into());
@@ -169,6 +204,9 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let avc = avc.parse().map_err(|_| "invalid avc")?;
     let uncond = parse_bool_flag(uncond, "unconditional")?;
     let cvs = parse_bool_flag(cvs, "cvs")?;
+    let has_weights = parse_bool_flag(has_weights, "has_weights")?;
+    let benchmark = WeightBenchmark::parse(wbenchmark)
+        .ok_or_else(|| "wbenchmark must be both, raw, or precision".to_string())?;
     let nthreads = parse_nthreads(nthreads)?;
     let geometry = match method {
         "exact" => ScpcGeometry::Exact,
@@ -182,12 +220,14 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let cv_tolerance = tolerance
         .parse()
         .map_err(|_| "invalid critical-value tolerance")?;
-    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint)?;
+    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint, has_weights)?;
     let d_val = loaded.d;
     let inference = if uncond {
         ScpcInference::Unconditional
     } else if loaded.endog > 0 {
         ScpcInference::ConditionalTwoStageLeastSquares
+    } else if loaded.weights.is_some() {
+        ScpcInference::ConditionalWls(benchmark)
     } else {
         ScpcInference::ConditionalOls
     };
@@ -210,6 +250,7 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
             direction_design: None,
             cluster_ids: loaded.membership.as_deref(),
             fixed_effects: None,
+            weights: loaded.weights.as_deref(),
         },
         &loaded.coords,
         d_val,
@@ -287,6 +328,7 @@ pub(crate) fn verify_normal_equations(
     design_x: &[f64],
     estimates: &[f64],
     is_iv: bool,
+    weights: Option<&[f64]>,
     y_scale_hint: f64,
 ) -> Result<(), String> {
     let p = estimates.len();
@@ -305,7 +347,9 @@ pub(crate) fn verify_normal_equations(
     let n_root = (residuals.len() as f64).sqrt();
     for j in 0..p {
         let abs_x = || design_x.chunks_exact(p).map(|row| row[j].abs());
-        let d_l1 = if is_iv {
+        let d_l1 = if let Some(w) = weights {
+            abs_x().zip(w).map(|(x, &wi)| wi * x).sum::<f64>()
+        } else if is_iv {
             let x_max = abs_x().fold(0.0_f64, f64::max);
             if x_max == 0.0 {
                 continue;

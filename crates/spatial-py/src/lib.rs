@@ -450,7 +450,8 @@ fn build_scpc_result_dict<'py>(
 /// take place inside the same native call as inference.
 #[pyfunction]
 #[pyo3(signature = (coords, coef, bread, scores, avc, *, inference, method,
-    design=None, instruments=None, direction_design=None, cluster_id=None, fe_id=None,
+    design=None, instruments=None, direction_design=None, weights=None,
+    weight_benchmark="both", cluster_id=None, fe_id=None,
     residualizer=None, latlong=false, cvs=false, nthreads=None, seed=None,
     landmarks=1000, samples=20, cv_tolerance=0.001))]
 #[allow(clippy::too_many_arguments)]
@@ -466,6 +467,8 @@ fn run_model_scpc<'py>(
     design: Option<Bound<'py, PyAny>>,
     instruments: Option<Bound<'py, PyAny>>,
     direction_design: Option<Bound<'py, PyAny>>,
+    weights: Option<Bound<'py, PyAny>>,
+    weight_benchmark: &str,
     cluster_id: Option<Bound<'py, PyAny>>,
     fe_id: Option<Bound<'py, PyAny>>,
     residualizer: Option<PyObject>,
@@ -478,10 +481,14 @@ fn run_model_scpc<'py>(
     #[pyo3(from_py_with = "extract_f64")] cv_tolerance: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     use spatial_core::{
-        run_fitted_scpc, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
+        run_fitted_scpc, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation, WeightBenchmark,
     };
+    let benchmark = WeightBenchmark::parse(weight_benchmark).ok_or_else(|| {
+        PyValueError::new_err("weight_benchmark must be 'both', 'raw', or 'precision'")
+    })?;
     let inference = match inference {
         "conditional_ols" => ScpcInference::ConditionalOls,
+        "conditional_wls" => ScpcInference::ConditionalWls(benchmark),
         "conditional_2sls" => ScpcInference::ConditionalTwoStageLeastSquares,
         "unconditional" => ScpcInference::Unconditional,
         _ => return Err(PyValueError::new_err("unknown SCPC inference procedure")),
@@ -554,6 +561,15 @@ fn run_model_scpc<'py>(
     let (design, design_cols) = read_design(design, "design")?;
     let (instruments, instrument_cols) = read_design(instruments, "instruments")?;
     let (direction_design, direction_cols) = read_design(direction_design, "direction_design")?;
+    let weights = weights
+        .as_ref()
+        .map(|x| input.vector(x, "weights"))
+        .transpose()?;
+    if weights.as_ref().is_some_and(|w| w.len() != n_obs) {
+        return Err(PyValueError::new_err(
+            "weights must have one entry per observation",
+        ));
+    }
     if (direction_design.is_some() && direction_cols != n_scores)
         || (design.is_none()
             && (instruments.is_some() || direction_design.is_some() || fixed_effects.is_some()))
@@ -605,6 +621,7 @@ fn run_model_scpc<'py>(
                 direction_design: direction_design.as_deref(),
                 cluster_ids: cluster_ids.as_deref(),
                 fixed_effects: fixed_effects.as_deref(),
+                weights: weights.as_deref(),
             },
             &coords,
             d,

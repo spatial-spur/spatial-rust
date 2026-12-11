@@ -200,6 +200,7 @@ impl LoadedStataScpc {
             direction_design: None,
             cluster_ids: self.cluster_id.as_deref(),
             fixed_effects: None,
+            weights: None,
         }
     }
 }
@@ -917,13 +918,20 @@ mod tests {
             "meta",
             "_",
             "10.0",
+            "0",
+            "both",
         ];
-        assert!(fitted::run_scpc(&args[..23])
+        assert!(fitted::run_scpc(&args[..25])
             .unwrap_err()
             .contains("argument count"));
         let mut bad_seed = args;
         bad_seed[13] = "-1";
         assert!(fitted::run_scpc(&bad_seed).unwrap_err().contains("seed"));
+        let mut bad_wb = args;
+        bad_wb[25] = "bogus";
+        assert!(fitted::run_scpc(&bad_wb)
+            .unwrap_err()
+            .contains("wbenchmark"));
         assert!(dispatch(&["require_spec", spatial_core::SPEC_VERSION]).is_ok());
         assert!(dispatch(&["require_spec", "0.0.0"])
             .unwrap_err()
@@ -1023,7 +1031,8 @@ mod tests {
         let (scores, _) =
             spatial_core::preparation::regression_scores(&design.x, &u_orth, p, None).unwrap();
         assert!(
-            fitted::verify_normal_equations(&scores, &u_orth, &design.x, &b, false, 0.0).is_ok()
+            fitted::verify_normal_equations(&scores, &u_orth, &design.x, &b, false, None, 0.0)
+                .is_ok()
         );
 
         // Swapping two elements preserves RSS = sum(u_orth^2) identically while breaking X'u = 0.
@@ -1031,9 +1040,16 @@ mod tests {
         u_stale.swap(0, 1);
         let (stale_scores, _) =
             spatial_core::preparation::regression_scores(&design.x, &u_stale, p, None).unwrap();
-        let err =
-            fitted::verify_normal_equations(&stale_scores, &u_stale, &design.x, &b, false, 0.0)
-                .unwrap_err();
+        let err = fitted::verify_normal_equations(
+            &stale_scores,
+            &u_stale,
+            &design.x,
+            &b,
+            false,
+            None,
+            0.0,
+        )
+        .unwrap_err();
         assert!(err.contains("normal equations"), "unexpected err: {err}");
 
         // Tiny outcome units (1e-12) must still reject swapped-residual stale fits.
@@ -1047,6 +1063,7 @@ mod tests {
             &design.x,
             &tiny_b,
             false,
+            None,
             1e-11,
         )
         .unwrap_err();
@@ -1072,6 +1089,7 @@ mod tests {
             &design.x,
             &offset_b,
             false,
+            None,
             offset,
         )
         .is_ok());
@@ -1082,6 +1100,7 @@ mod tests {
             &design.x,
             &b,
             false,
+            None,
             offset,
         )
         .is_ok());
@@ -1090,9 +1109,66 @@ mod tests {
         let zero_u = vec![0.0; n];
         let (zero_scores, _) =
             spatial_core::preparation::regression_scores(&design.x, &zero_u, p, None).unwrap();
-        assert!(
-            fitted::verify_normal_equations(&zero_scores, &zero_u, &design.x, &b, false, 1.0)
-                .is_ok()
-        );
+        assert!(fitted::verify_normal_equations(
+            &zero_scores,
+            &zero_u,
+            &design.x,
+            &b,
+            false,
+            None,
+            1.0
+        )
+        .is_ok());
+
+        // Weighted normal equations: valid WLS residuals pass, swapped residuals fail.
+        let weights: Vec<f64> = (0..n).map(|i| 0.5 + (i % 5) as f64).collect();
+        let sum_w: f64 = weights.iter().sum();
+        let sum_wx: f64 = weights.iter().zip(&x_raw).map(|(w, x)| w * x).sum();
+        let sum_wxx: f64 = weights.iter().zip(&x_raw).map(|(w, x)| w * x * x).sum();
+        let raw_e: Vec<f64> = (0..n).map(|i| ((i + 1) as f64 * 0.7).sin()).collect();
+        let sum_we: f64 = weights.iter().zip(&raw_e).map(|(w, e)| w * e).sum();
+        let sum_wxe: f64 = weights
+            .iter()
+            .zip(&x_raw)
+            .zip(&raw_e)
+            .map(|((w, x), e)| w * x * e)
+            .sum();
+        let det = sum_w * sum_wxx - sum_wx * sum_wx;
+        let a0 = (sum_wxx * sum_we - sum_wx * sum_wxe) / det;
+        let a1 = (-sum_wx * sum_we + sum_w * sum_wxe) / det;
+        let u_wls: Vec<f64> = (0..n).map(|i| raw_e[i] - a0 - a1 * x_raw[i]).collect();
+        let (scores_w, _) =
+            spatial_core::preparation::weighted_regression_scores(&design.x, &u_wls, &weights, p)
+                .unwrap();
+        assert!(fitted::verify_normal_equations(
+            &scores_w,
+            &u_wls,
+            &design.x,
+            &b,
+            false,
+            Some(&weights),
+            0.0,
+        )
+        .is_ok());
+        let mut u_wls_stale = u_wls;
+        u_wls_stale.swap(0, 1);
+        let (scores_w_stale, _) = spatial_core::preparation::weighted_regression_scores(
+            &design.x,
+            &u_wls_stale,
+            &weights,
+            p,
+        )
+        .unwrap();
+        assert!(fitted::verify_normal_equations(
+            &scores_w_stale,
+            &u_wls_stale,
+            &design.x,
+            &b,
+            false,
+            Some(&weights),
+            0.0,
+        )
+        .unwrap_err()
+        .contains("normal equations"));
     }
 }

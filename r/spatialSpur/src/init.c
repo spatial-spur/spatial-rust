@@ -126,9 +126,11 @@ SP_DEF_GETTER(sp_r_ncols, int, Rf_ncols, 0)
     SP_CALL_ARGS_12(type, empty), type a12, type a13, type a14, type a15
 #define SP_CALL_ARGS_19(type, empty) \
     SP_CALL_ARGS_16(type, empty), type a16, type a17, type a18
+#define SP_CALL_ARGS_21(type, empty) \
+    SP_CALL_ARGS_19(type, empty), type a19, type a20
 
 #define SP_CALL_ENTRIES(entry) \
-    entry(wrap__rust_run_model_scpc, 19) \
+    entry(wrap__rust_run_model_scpc, 21) \
     entry(wrap__rust_build_info, 0) \
     entry(wrap__rust_canonical_lonlat, 1) \
     entry(wrap__rust_run_spur_i0, 10) \

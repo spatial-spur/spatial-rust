@@ -9,7 +9,7 @@ use spatial_core::{
     Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcOutput, ScpcPreparation,
     SpurHalfLifeOutput, SpurHalfLifePointOutput, SpurI0Output, SpurI1Output, SpurPipelineRequest,
     SpurRequest, SpurTransformKind, SpurTransformRequest, SvpGeometry, SvpScaleRequest,
-    SvpTestRequest,
+    SvpTestRequest, WeightBenchmark,
 };
 
 use crate::r_ffi::{
@@ -1065,6 +1065,8 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
     samples: SEXP,
     cv_tolerance: SEXP,
     residualizer: SEXP,
+    weights: SEXP,
+    weight_benchmark: SEXP,
 ) -> SEXP {
     wrap_call(|| {
         let coords = as_f64_matrix(coords, "coords")?;
@@ -1086,6 +1088,8 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         let samples = as_i32(samples, "samples")?;
         let cv_tolerance = as_f64(cv_tolerance, "cv_tolerance")?;
         let residualizer_fn = as_opt_function(residualizer, "residualizer")?;
+        let weights_slice = as_opt_f64_slice(weights, "weights")?;
+        let weight_benchmark = as_str(weight_benchmark, "weight_benchmark")?;
 
         let n = coords.nrows;
         let d = coords.ncols;
@@ -1119,8 +1123,11 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         if !cv_tolerance.is_finite() || cv_tolerance <= 0.0 {
             return Err("cv_tolerance must be finite and strictly positive".into());
         }
+        let benchmark = WeightBenchmark::parse(weight_benchmark)
+            .ok_or_else(|| "weight_benchmark must be 'both', 'raw', or 'precision'".to_string())?;
         let inference = match inference {
             "conditional_ols" => ScpcInference::ConditionalOls,
+            "conditional_wls" => ScpcInference::ConditionalWls(benchmark),
             "conditional_2sls" => ScpcInference::ConditionalTwoStageLeastSquares,
             "unconditional" => ScpcInference::Unconditional,
             _ => return Err("unknown SCPC inference procedure".into()),
@@ -1151,6 +1158,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             direction_design: None,
             cluster_ids: cluster.as_deref(),
             fixed_effects: fe.as_deref(),
+            weights: weights_slice,
         };
         let project = |values: &mut [f64], width| {
             let func = residualizer_fn.expect("validated callback");

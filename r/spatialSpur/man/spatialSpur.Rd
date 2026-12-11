@@ -43,8 +43,8 @@ scpc(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = NULL,
   cluster = NULL, ncoef = NULL, avc = 0.03, method = "auto",
   large_n_seed = 1, uncond = FALSE, cvs = FALSE, backend = NULL,
   nthreads = NULL, coords = NULL, geographic = FALSE, row_id = NULL,
-  units = NULL, inference = NULL, landmarks = 1000L,
-  landmark_samples = 20L, cv_tolerance = 0.001)
+  units = NULL, inference = NULL, weight_benchmark = NULL,
+  landmarks = 1000L, landmark_samples = 20L, cv_tolerance = 0.001)
 
 spur(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, avc = 0.03,
@@ -106,7 +106,8 @@ spatial_build_info()
 \method{summary}{spatial_svp_scale}(object, ...)
 }
 \arguments{
-\item{model}{An unweighted \code{lm} or a \code{fixest::feols} OLS or 2SLS fit.
+\item{model}{An \code{lm} fit (unweighted or weighted for \code{scpc}; unweighted for
+\code{svptest} and \code{svpscale}) or an unweighted \code{fixest::feols} OLS or 2SLS fit.
 For fixest, retain fitted matrices with \code{demeaned = TRUE}. Save source rows
 with \code{data.save = TRUE} to look up coordinates by name.}
 \item{data}{A data frame containing coordinates and, for formula interfaces,
@@ -122,8 +123,11 @@ analysis variables.}
 \item{avc}{The upper bound on average pairwise correlation.}
 \item{method}{Spatial geometry choice \code{"auto"}, \code{"exact"}, or \code{"nystrom"}.}
 \item{large_n_seed, landmarks, landmark_samples}{Settings for the Nyström ensemble (\code{landmarks >= 3} for \code{svptest} and \code{svpscale}).}
-\item{uncond, inference}{Select conditional OLS, conditional ordinary 2SLS, or
+\item{uncond, inference}{Select conditional OLS, conditional WLS, conditional ordinary 2SLS, or
 unconditional inference.}
+\item{weight_benchmark}{Conditional error benchmark for weighted \code{lm} fits in \code{scpc}:
+\code{"both"} (default conservative envelope over raw and precision benchmarks),
+\code{"raw"}, or \code{"precision"}. Must be \code{NULL} for unweighted or unconditional calls.}
 \item{cvs}{Whether to return additional critical values.}
 \item{cv_tolerance}{The critical-value solver tolerance (in t units for \code{scpc} or \eqn{\xi_q^s} scale units for \code{svptest}).}
 \item{backend}{Native backend selector \code{"rust"} or \code{"auto"}.}

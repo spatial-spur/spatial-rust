@@ -80,9 +80,8 @@
 
 .extract_lm <- function(model) {
   if (inherits(model, "mlm")) {
-    stop("SCPC supports single-response unweighted lm fits", call. = FALSE)
+    stop("SCPC supports single-response lm fits", call. = FALSE)
   }
-  if (!is.null(model$weights)) stop("SCPC requires an unweighted fit", call. = FALSE)
   if (!is.null(model$offset) ||
       (!is.null(model$terms) && .has_offset(stats::formula(model), model$model))) {
     stop("SCPC does not support regression offsets", call. = FALSE)
@@ -94,15 +93,32 @@
   coefficients <- stats::coef(model)
   x <- .real_matrix(if (is.null(model[["x"]])) stats::model.matrix(model) else model[["x"]],
                     "Fitted lm design")
-  bread <- .coefficient_bread(x, names(coefficients))
+  weights <- NULL
+  if (!is.null(model$weights)) {
+    if (!is.numeric(model$weights) || is.logical(model$weights) || !is.null(dim(model$weights))) {
+      stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
+    }
+    w <- as.double(model$weights)
+    if (length(w) != nrow(x) || any(!is.finite(w)) || any(w <= 0)) {
+      stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
+    }
+    w_norm <- w / max(w)
+    bread <- .coefficient_bread(x * sqrt(w_norm), names(coefficients))
+    scores <- (x * w_norm) * model$residuals
+    weights <- w_norm
+  } else {
+    bread <- .coefficient_bread(x, names(coefficients))
+    scores <- x * model$residuals
+  }
   if (anyNA(coefficients)) {
     aliased <- names(coefficients)[is.na(coefficients)]
     stop("Fitted coefficients are not separately identified: ",
          paste(aliased, collapse = ", "), call. = FALSE)
   }
   # Use stored residuals. residuals() can reinstate omitted rows with na.exclude.
-  list(x = x, z = NULL, direction = x, estimates = coefficients, scores = x * model$residuals,
-       bread = bread, rows = rownames(x), source = model$model, host = "lm")
+  list(x = x, z = NULL, direction = x, estimates = coefficients, scores = scores,
+       bread = bread, rows = rownames(x), source = model$model, host = "lm",
+       weights = weights)
 }
 
 .align_design <- function(x, columns, name) {
@@ -193,10 +209,10 @@
 }
 
 .fitted_model <- function(model) {
-  if (inherits(model, "mlm")) stop("SCPC supports single-response unweighted lm fits", call. = FALSE)
+  if (inherits(model, "mlm")) stop("SCPC supports single-response lm fits", call. = FALSE)
   if (identical(class(model), "lm")) return(.extract_lm(model))
   if (identical(class(model), "fixest")) return(.extract_fixest(model))
-  stop("SCPC supports unweighted lm, fixest OLS, and fixest ordinary 2SLS", call. = FALSE)
+  stop("SCPC supports lm, unweighted fixest OLS, and unweighted fixest ordinary 2SLS", call. = FALSE)
 }
 
 .coordinate_columns <- function(lon, lat, coords_euclidean) {

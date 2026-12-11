@@ -41,6 +41,9 @@
   landmarks_val <- .integer_option(landmarks, "landmarks", 3)
   samples_val <- .integer_option(landmark_samples, "landmark_samples", 1)
   fit <- .fitted_model(model)
+  if (!is.null(fit$weights)) {
+    stop("SVP supports unweighted regressions only", call. = FALSE)
+  }
   idx <- .resolve_svp_parm(names(fit$estimates), parm)
   coef_names <- names(fit$estimates)[idx]
 

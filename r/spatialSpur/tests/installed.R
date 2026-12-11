@@ -198,7 +198,43 @@ stopifnot(hl_pt_inf$t0 == 1, identical(hl_pt_inf$accepted, hl_set$exact_inf_acce
 
 sub_lm <- lm(y ~ x, d)
 class(sub_lm) <- c("custom_lm", "lm")
-assert_error(scpc(sub_lm, d, lon = "lon", lat = "lat", nthreads = 1L), "unweighted lm")
+assert_error(scpc(sub_lm, d, lon = "lon", lat = "lat", nthreads = 1L), "SCPC supports lm")
+
+# Native WLS SCPC: constant weights == OLS, precision == sqrt(w) OLS, both == max(raw, precision).
+d_w <- d[!is.na(d$y), ]
+d_w$wt <- exp(seq(-1.2, 1.8, length.out = nrow(d_w)))
+ols_w_ref <- scpc(lm(y ~ x, d_w), d_w, lon = "lon", lat = "lat", cvs = TRUE, nthreads = 1L)
+wls_const_fit <- lm(y ~ x, d_w, weights = rep(3.5, nrow(d_w)))
+for (wb in c("both", "raw", "precision")) {
+  res_wc <- scpc(wls_const_fit, d_w, lon = "lon", lat = "lat", cvs = TRUE,
+                 weight_benchmark = wb, nthreads = 1L)
+  stopifnot(identical(res_wc$estimator, "wls"),
+            identical(res_wc$inference, "conditional_wls"),
+            identical(res_wc$weight_benchmark, wb),
+            max(abs(res_wc$scpcstats - ols_w_ref$scpcstats)) < 1e-10)
+}
+wls_fit <- lm(y ~ x, d_w, weights = wt)
+wls_both <- scpc(wls_fit, d_w, lon = "lon", lat = "lat", cvs = TRUE, nthreads = 1L)
+wls_raw <- scpc(wls_fit, d_w, lon = "lon", lat = "lat", cvs = TRUE, weight_benchmark = "raw", nthreads = 1L)
+wls_prec <- scpc(wls_fit, d_w, lon = "lon", lat = "lat", cvs = TRUE, weight_benchmark = "precision", nthreads = 1L)
+sw <- sqrt(d_w$wt)
+d_tilde <- transform(d_w, yt = y * sw, c0 = sw, xt = x * sw)
+ols_tilde_res <- scpc(lm(yt ~ 0 + c0 + xt, d_tilde), d_tilde, lon = "lon", lat = "lat", cvs = TRUE, nthreads = 1L)
+stopifnot(identical(wls_both$weight_benchmark, "both"),
+          max(abs(unname(wls_prec$scpcstats) - unname(ols_tilde_res$scpcstats))) < 1e-10,
+          max(abs(wls_both$scpcstats[, "p"] - pmax(wls_raw$scpcstats[, "p"], wls_prec$scpcstats[, "p"]))) < 1e-12,
+          max(abs(wls_both$critical_95 - pmax(wls_raw$critical_95, wls_prec$critical_95))) < 1e-12,
+          any(grepl("weight_benchmark = both", capture.output(print(wls_both)))),
+          any(grepl("Weight benchmark: both", capture.output(summary(wls_both)))))
+wls_uncond <- scpc(wls_fit, d_w, lon = "lon", lat = "lat", uncond = TRUE, nthreads = 1L)
+stopifnot(identical(wls_uncond$inference, "unconditional"), is.null(wls_uncond$weight_benchmark))
+assert_error(scpc(wls_fit, d_w, lon = "lon", lat = "lat", uncond = TRUE, weight_benchmark = "raw", nthreads = 1L), "weight_benchmark")
+assert_error(scpc(lm(y ~ x, d_w), d_w, lon = "lon", lat = "lat", weight_benchmark = "raw", nthreads = 1L), "weight_benchmark")
+assert_error(scpc(wls_fit, d_w, lon = "lon", lat = "lat", weight_benchmark = "bogus", nthreads = 1L), "weight_benchmark")
+d_w0 <- d_w
+d_w0$wt[1L] <- 0
+assert_error(scpc(lm(y ~ x, d_w0, weights = wt), d_w0, lon = "lon", lat = "lat", nthreads = 1L), "strictly positive")
+assert_error(svptest(wls_fit, d_w, lon = "lon", lat = "lat", q = 4L, nthreads = 1L), "unweighted")
 
 d_sep <- transform(d, my_const = 2.5, g_fac = factor(g))
 sep_pipe <- do.call(spur, c(list(y ~ 0 + my_const + x, d_sep), opts))
@@ -458,10 +494,11 @@ if (requireNamespace("fixest", quietly = TRUE)) {
             max(abs(t_fe$pvalue - t_dum$pvalue)) < 1e-10)
 }
 
-# GC torture smoke test for R PROTECT/UNPROTECT LIFO safety on SVP wrappers
+# GC torture smoke test for R PROTECT/UNPROTECT LIFO safety on SCPC WLS and SVP wrappers
 gctorture(TRUE)
 gc_ok <- FALSE
 tryCatch({
+  invisible(scpc(wls_fit, d_w, lon = "lon", lat = "lat", nthreads = 1L))
   invisible(svptest(svp_fit, d, lon = "lon", lat = "lat", q = 4L, nthreads = 1L))
   invisible(svpscale(svp_fit, d, lon = "lon", lat = "lat", q = 4L, nrep = 600L, seed = 11L, nthreads = 1L))
   gc_ok <- TRUE

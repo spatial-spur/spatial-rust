@@ -50,7 +50,7 @@ pub fn run_svp_test_cmd(args: &[&str]) -> Result<(), String> {
     let q_opt = parse_optional_q(q_arg)?;
     let geometry = parse_svp_geometry(method, seed, landmarks, samples)?;
     let nthreads = parse_nthreads(nthreads)?;
-    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint)?;
+    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint, false)?;
     let site_scores = site_scores_subset(&loaded)?;
 
     let out = run_svp_test(&SvpTestRequest {
@@ -145,7 +145,7 @@ pub fn run_svp_scale_cmd(args: &[&str]) -> Result<(), String> {
     }
     let geometry = parse_svp_geometry(method, large_n_seed, landmarks, samples)?;
     let nthreads = parse_nthreads(nthreads)?;
-    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint)?;
+    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint, false)?;
     let mult_buf = if mult_in == "_" {
         None
     } else {
@@ -249,6 +249,7 @@ mod tests {
             bread: vec![0.0; 9],
             direction_sq_sums: vec![1.0; 3],
             estimates: vec![0.0; 3],
+            weights: None,
         };
         assert_eq!(
             site_scores_subset(&loaded).unwrap(),
