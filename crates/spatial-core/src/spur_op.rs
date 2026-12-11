@@ -768,10 +768,8 @@ pub(super) fn validate_cluster_sites(
     Ok((n_sites, Some(counts)))
 }
 
-/// Compute overflow-safe, anchored per-site means of `y` (`n_obs x n_y`) -> `n_sites x n_y`.
-/// Normalizing each column into `[-1, 1]` before anchored site averaging prevents `f64`
-/// overflow on extreme finite spans (`[-1e308, 1e308]`) while keeping within-site
-/// constants and large level offsets exact.
+/// Compute overflow-safe, within-site order-independent per-site means of `y`
+/// (`n_obs x n_y`) -> `n_sites x n_y`.
 pub(super) fn site_mean_responses(
     y: &[f64],
     n_obs: usize,
@@ -786,55 +784,83 @@ pub(super) fn site_mean_responses(
     if y.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::invalid_input("response Y values must be finite"));
     }
-    let mut first = vec![usize::MAX; n_sites];
+    let mut offsets = vec![0usize; n_sites + 1];
+    for g in 0..n_sites {
+        offsets[g + 1] = offsets[g] + counts[g];
+    }
+    let mut cursor = offsets[..n_sites].to_vec();
+    let mut site_rows = vec![0usize; n_obs];
     for (i, &g) in cluster_id.iter().enumerate() {
-        if first[g] == usize::MAX {
-            first[g] = i;
-        }
+        site_rows[cursor[g]] = i;
+        cursor[g] += 1;
     }
-    let mut col_anchor = vec![0.0_f64; n_y];
-    let mut col_scale = vec![0.0_f64; n_y];
-    for j in 0..n_y {
-        let (min, max) = y
-            .chunks_exact(n_y)
-            .map(|row| row[j])
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(v), hi.max(v))
-            });
-        let anchor = min.midpoint(max);
-        col_anchor[j] = anchor;
-        col_scale[j] = (min - anchor).abs().max((max - anchor).abs());
-    }
+    let mut buf = Vec::with_capacity(counts.iter().copied().max().unwrap_or(0));
     let mut means = crate::zeroed(&[n_sites, n_y], "SPUR site mean responses")?;
-    for (i, &g) in cluster_id.iter().enumerate() {
-        let f = first[g];
-        let row = &y[i * n_y..(i + 1) * n_y];
-        let base = &y[f * n_y..(f + 1) * n_y];
-        let dst = &mut means[g * n_y..(g + 1) * n_y];
+    for g in 0..n_sites {
+        let rows = &site_rows[offsets[g]..offsets[g + 1]];
+        let cnt = rows.len() as f64;
         for j in 0..n_y {
-            let s = col_scale[j];
-            if s > 0.0 {
-                let a = col_anchor[j];
-                dst[j] += (row[j] - a) / s - (base[j] - a) / s;
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &i in rows {
+                let v = y[i * n_y + j];
+                lo = lo.min(v);
+                hi = hi.max(v);
             }
-        }
-    }
-    for (g, (&cnt, &f)) in counts.iter().zip(&first).enumerate() {
-        let base = &y[f * n_y..(f + 1) * n_y];
-        let dst = &mut means[g * n_y..(g + 1) * n_y];
-        let inv = (cnt as f64).recip();
-        for j in 0..n_y {
-            let s = col_scale[j];
-            if s > 0.0 {
-                let a = col_anchor[j];
-                let mean_z = (base[j] - a) / s + dst[j] * inv;
-                dst[j] = a + s * mean_z;
+            if lo == hi {
+                means[g * n_y + j] = lo;
+                continue;
+            }
+            // Scale only by an exact power of two when accumulation could overflow,
+            // preserving exact binary mantissas for cancellation and skewed sums.
+            let max_abs = lo.abs().max(hi.abs());
+            let scale = if max_abs > f64::MAX / (2.0 * cnt) {
+                2.0_f64.powi(usize::BITS as i32 - rows.len().leading_zeros() as i32 + 1)
             } else {
-                dst[j] = base[j];
+                1.0
+            };
+            let inv_scale = scale.recip();
+            buf.clear();
+            for &i in rows {
+                buf.push(y[i * n_y + j] * inv_scale);
             }
+            buf.sort_unstable_by(|a, b| b.abs().total_cmp(&a.abs()).then_with(|| a.total_cmp(b)));
+            let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
+            for &z in &buf {
+                let t = sum + z;
+                comp += if sum.abs() >= z.abs() {
+                    (sum - t) + z
+                } else {
+                    (z - t) + sum
+                };
+                sum = t;
+            }
+            means[g * n_y + j] = scale * ((sum + comp) / cnt);
         }
     }
     Ok(means)
+}
+
+/// Fix each simple (non-tied) direction's sign from the earliest near-maximum site
+/// entry in `mr` so uniform site duplication and dense/Krylov paths agree on column signs.
+fn orient_basis_columns(mr: &mut [f64], basis_r: &mut [f64], m: usize, n_obs: usize, q: usize) {
+    for j in 0..q {
+        let mut max_abs = 0.0_f64;
+        for g in 0..m {
+            max_abs = max_abs.max(mr[g * q + j].abs());
+        }
+        let cutoff = (1.0 - 1e-9) * max_abs;
+        let flip = (0..m)
+            .find(|&g| mr[g * q + j].abs() >= cutoff)
+            .is_some_and(|g| mr[g * q + j] < 0.0);
+        if flip {
+            for g in 0..m {
+                mr[g * q + j] = -mr[g * q + j];
+            }
+            for i in 0..n_obs {
+                basis_r[i * q + j] = -basis_r[i * q + j];
+            }
+        }
+    }
 }
 
 fn select_leading_subspace(
@@ -876,8 +902,7 @@ fn select_leading_subspace_with_dim(
             )),
         );
     }
-    // No bespoke projector orientation (`orient_block` removed per 0.6.0 contract);
-    // transpose leading eigenvectors cleanly into `vec_dim x q` row-major.
+    // Transpose leading eigenvectors into `vec_dim x q` row-major.
     let mut r = crate::zeroed(&[vec_dim, q], "SPUR directions")?;
     for (col_idx, vec_col) in vectors.chunks_exact(vec_dim).take(q).enumerate() {
         for (i, &val) in vec_col.iter().enumerate() {
@@ -1521,7 +1546,7 @@ fn prepare_resid_design(
     let unit_once = residual_project_matrix(&unit_constant, &qx, n, rank, 1);
     let constant_residual = residual_project_matrix(&unit_once, &qx, n, rank, 1);
     let norm_sq = constant_residual.iter().map(|v| v * v).sum::<f64>();
-    let bound = 64.0 * f64::EPSILON * (k_x.max(rank) as f64);
+    let bound = 64.0 * f64::EPSILON * (rank as f64);
     if norm_sq.sqrt() > bound {
         return Err(CoreError::invalid_input(
             "SPUR residual tests require a design spanning a constant vector",
@@ -1539,8 +1564,9 @@ fn prepare_resid_basis(
     let k_x = qx.len() / n;
     let (basis_r, meta, mr, om_bm) = if n <= basis::DENSE_EIGEN_LIMIT {
         let sigdm_bm = geom.residual_sigma_bm(qx, k_x)?;
-        let (basis_r, meta) = select_leading_basis(&sigdm_bm, geom, q)?;
-        let mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
+        let (mut basis_r, meta) = select_leading_basis(&sigdm_bm, geom, q)?;
+        let mut mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
+        orient_basis_columns(&mut mr, &mut basis_r, n, n, q);
         let mut sig_r = crate::zeroed(&[n, q], "SPUR residual covariance product")?;
         linalg::multiply(&sigdm_bm, &basis_r, &mut sig_r, n, n, q, false);
         let mut om_bm = crate::zeroed(&[q, q], "SPUR residual Omega_BM")?;
@@ -1553,9 +1579,10 @@ fn prepare_resid_basis(
             basis::projected_kernel_eigenpairs(geom, Kernel::Brownian, q, n, |block, cols| {
                 residual_project_twice_in_place(block, qx, n, k_x, cols, &mut proj_scratch)
             })?;
-        let (basis_r, meta) =
+        let (mut basis_r, meta) =
             select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)?;
-        let mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
+        let mut mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
+        orient_basis_columns(&mut mr, &mut basis_r, n, n, q);
         let om_bm = geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
         (basis_r, meta, mr, om_bm)
     };
@@ -1668,6 +1695,7 @@ fn prepare_clustered_resid_basis(
         linalg::multiply(&q_g, &u_q, &mut basis_r, n_obs, rank_g, q, false);
         let mut mr = crate::zeroed(&[m, q], "clustered SPUR site projections")?;
         linalg::multiply(&t_mat_t, &u_q, &mut mr, m, rank_g, q, false);
+        orient_basis_columns(&mut mr, &mut basis_r, m, n_obs, q);
         let om_bm = site_geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
         return Ok(SpurBasis {
             basis_r,
@@ -1719,7 +1747,7 @@ fn prepare_clustered_resid_basis(
             residual_project_twice_in_place(block, qx, n_obs, rank_x, cols, &mut proj_scratch)
         },
     )?;
-    let (basis_r, meta) = select_leading_subspace_with_dim(
+    let (mut basis_r, meta) = select_leading_subspace_with_dim(
         &eigen.values,
         &eigen.vectors,
         eigen.next_value,
@@ -1731,6 +1759,7 @@ fn prepare_clustered_resid_basis(
     let mr_obs = residual_project_matrix(&basis_r, qx, n_obs, rank_x, q);
     let mut mr = crate::zeroed(&[m, q], "clustered SPUR site projections")?;
     linalg::add_grouped_rows(&mr_obs, cluster_id, q, &mut mr);
+    orient_basis_columns(&mut mr, &mut basis_r, m, n_obs, q);
     let om_bm = site_geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
     Ok(SpurBasis {
         basis_r,
@@ -1839,6 +1868,11 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
 
     run_with_threads(req.nthreads, || {
         let design = prepare_resid_design(req.x_in, req.n, req.k_x, req.q)?;
+        if design.len() / req.n < req.k_x {
+            return Err(CoreError::invalid_input(
+                "residual test design matrix is rank deficient",
+            ));
+        }
         let geom = UnitDiameterGeometry::for_spur(req.coords, req.n, req.d, req.metric)?;
         let (lbm, transformed_vars, whitening_rank) = if req.n <= basis::DENSE_EIGEN_LIMIT {
             let mut sigdm_lbm = geom.sigma_lbm_dm()?;

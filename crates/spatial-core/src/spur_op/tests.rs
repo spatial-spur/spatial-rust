@@ -1289,6 +1289,20 @@ fn residual_design_constant_span_enforces_projector_accuracy_bound() {
             .map(|e| e.kind()),
         Some(ErrorKind::InvalidInput)
     );
+    // Residual norm (~1e-13) lies strictly between 64*eps*rank (1.42e-14) and 64*eps*k_x (2.86e-12),
+    // verifying padding redundant zero columns cannot loosen the constant-span gate.
+    let mean_i = 0.5 * (n as f64 + 1.0);
+    let x_padded: Vec<f64> = (1..=n)
+        .flat_map(|i| {
+            std::iter::once(1.0 + 1e-13 * (i as f64 - mean_i)).chain(std::iter::repeat_n(0.0, 200))
+        })
+        .collect();
+    assert_eq!(
+        prepare_resid_design(&x_padded, n, 201, 6)
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
 }
 
 #[test]
@@ -2621,7 +2635,10 @@ fn clustered_spur_identities_colocation_duplication_rank_and_tiled_parity() {
     assert!((i0r_dup.lr[0] - i0r_ref.lr[0]).abs() < 1e-11);
     assert!((i1r_dup.lr[0] - i1r_ref.lr[0]).abs() < 1e-11);
     assert!((i1r_dup.c_ref_norm - i1r_ref.c_ref_norm).abs() < 1e-11);
-    assert!((i1r_dup.pvalue[0] - i1r_ref.pvalue[0]).abs() < 1e-12);
+    assert_eq!(i0r_dup.pvalue, i0r_ref.pvalue);
+    assert_eq!(i0r_dup.reject_05, i0r_ref.reject_05);
+    assert_eq!(i1r_dup.pvalue, i1r_ref.pvalue);
+    assert_eq!(i1r_dup.reject_05, i1r_ref.reject_05);
     let hl_dup = run_spur_halflife(&SpurHalfLifeRequest {
         coords: &coords,
         n: n_dup,
@@ -2929,4 +2946,84 @@ fn clustered_spur_identities_colocation_duplication_rank_and_tiled_parity() {
         .kind(),
         ErrorKind::InvalidInput
     );
+}
+
+#[test]
+fn site_mean_responses_is_order_independent_and_preserves_cancellation_and_skewed_sums() {
+    // Non-power-of-two cancellations, extreme-scale cancellation, and subnormals.
+    let ids = [0usize, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3];
+    let counts = [4usize, 5, 3, 3];
+    let y_a = [
+        3e16, -2e16, -1e16, 1.0, 1e16, 1e16, 1e16, -3e16, 1.0, 1e308, -1e308, 1e-20, 5e-324,
+        1e-323, 1.5e-323,
+    ];
+    let y_b = [
+        1.0, -1e16, 3e16, -2e16, -3e16, 1.0, 1e16, 1e16, 1e16, 1e-20, -1e308, 1e308, 1.5e-323,
+        5e-324, 1e-323,
+    ];
+    let m_a = site_mean_responses(&y_a, y_a.len(), 1, 4, &ids, &counts).unwrap();
+    let m_b = site_mean_responses(&y_b, y_b.len(), 1, 4, &ids, &counts).unwrap();
+    assert_eq!(m_a, m_b);
+    assert!((m_a[0] - 0.25).abs() < 1e-12);
+    assert!((m_a[1] - 0.2).abs() < 1e-12);
+    assert!((m_a[2] - 1e-20 / 3.0).abs() <= 1e-35);
+    assert!((m_a[3] - 1e-323).abs() <= 5e-324);
+
+    // Skewed positive site must not lose accuracy from artificial midpoint shifting.
+    let n_skew = 1001usize;
+    let mut y_skew = vec![1e-5; n_skew];
+    y_skew[0] = 1e17;
+    let m_skew = site_mean_responses(&y_skew, n_skew, 1, 1, &vec![0; n_skew], &[n_skew]).unwrap();
+    let expected = (1e17 + 1000.0 * 1e-5) / (n_skew as f64);
+    assert!((m_skew[0] - expected).abs() <= 2.0 * f64::EPSILON * expected);
+}
+
+#[test]
+fn pipeline_enforces_full_rank_and_krylov_capacity_reports_numerical_accuracy() {
+    let n = 24usize;
+    let coords: Vec<f64> = (0..n)
+        .flat_map(|i| [(i as f64) * 0.13, ((i * 7) % n) as f64 * 0.11])
+        .collect();
+    let y: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin()).collect();
+    let x_collinear: Vec<f64> = (0..n)
+        .flat_map(|i| {
+            let x = (i as f64 * 0.23).cos();
+            [1.0, x, 2.0 * x]
+        })
+        .collect();
+    let err_pipe = run_spur_pipeline(&SpurPipelineRequest {
+        coords: &coords,
+        n,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        x_in: &x_collinear,
+        k_x: 3,
+        draws: SpurDraws::Seeded {
+            seed: 7,
+            b_inf: 80,
+            b_tune: 31,
+        },
+        q: 4,
+        transform_vars: &y,
+        n_transform_vars: 1,
+        nthreads: Some(1),
+    })
+    .unwrap_err();
+    assert_eq!(err_pipe.kind(), ErrorKind::InvalidInput);
+
+    // Krylov capacity refusal reports NumericalAccuracy rather than zero residual rank.
+    let geom = UnitDiameterGeometry::for_spur(&coords, n, 2, Metric::Euclidean).unwrap();
+    let ids: Vec<usize> = (0..n).collect();
+    let err_cap = basis::clustered_projected_kernel_eigenpairs(
+        &geom,
+        n,
+        &ids,
+        Kernel::Brownian,
+        n - 1,
+        |_, _| Ok(()),
+    )
+    .err()
+    .expect("oversized q should exceed Krylov capacity");
+    assert_eq!(err_cap.kind(), ErrorKind::NumericalAccuracy);
 }

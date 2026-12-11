@@ -342,6 +342,11 @@ pub(crate) fn clustered_projected_kernel_eigenpairs(
             "symmetric eigenproblem dimensions do not match",
         ));
     }
+    if !can_solve_tiled(n_obs, q) {
+        return Err(CoreError::numerical_accuracy(
+            "tiled partial eigensolver failed to certify leading eigenspace",
+        ));
+    }
     let mut obs_scratch = Vec::new();
     let mut site_in = Vec::new();
     let mut site_out = Vec::new();
@@ -384,7 +389,11 @@ pub(crate) fn clustered_projected_kernel_eigenpairs(
                     .map(|row| out[row * k + col].powi(2))
                     .sum::<f64>()
                     .sqrt();
-                max_out_norm = max_out_norm.max(norm);
+                max_out_norm = if norm.is_finite() {
+                    max_out_norm.max(norm)
+                } else {
+                    f64::INFINITY
+                };
             }
             Ok(())
         }
