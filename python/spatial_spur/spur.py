@@ -15,6 +15,7 @@ from patsy import INTERCEPT, EvalEnvironment, ModelDesc, NAAction, PatsyError, d
 from . import _native
 from ._model import (
     FloatMatrix,
+    _match_keys,
     canonical_coordinates,
     coefficient_bread,
     coordinate_axes,
@@ -503,17 +504,8 @@ def _explicit_design(
         if isinstance(design, pd.DataFrame):
             if len(design) != len(data):
                 raise ValueError("design rows must match data rows")
+            pos = _match_keys(data.index, design.index, "Residual design index")
             if not design.index.equals(data.index):
-                if (
-                    design.index.isna().any()
-                    or data.index.isna().any()
-                    or not data.index.is_unique
-                    or not design.index.is_unique
-                ):
-                    raise ValueError("Residual design index does not match data index")
-                pos = design.index.get_indexer(data.index)
-                if (pos < 0).any():
-                    raise ValueError("Residual design index does not match data index")
                 design = design.iloc[pos]
         x = numeric_matrix(design, "Residual design")
     if len(x) != len(data):

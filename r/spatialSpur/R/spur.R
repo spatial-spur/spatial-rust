@@ -121,10 +121,16 @@
       }
       group <- sample[[cluster]]
     } else {
-      if (length(cluster) != nrow(data) || !is.null(dim(cluster))) {
+      if (!is.null(dim(cluster))) {
         stop("Supply one nonmissing cluster label per observation", call. = FALSE)
       }
-      group <- cluster[row_idx]
+      if (length(cluster) == nrow(data)) {
+        group <- cluster[row_idx]
+      } else if (length(cluster) == nrow(sample)) {
+        group <- cluster
+      } else {
+        stop("Supply one nonmissing cluster label per observation", call. = FALSE)
+      }
     }
   }
   .make_sites(coords, rows, group)
@@ -210,16 +216,18 @@
   if (nrow(x) != nrow(data)) {
     stop("design rows must match data rows", call. = FALSE)
   }
-  if (labeled && !identical(design_rows, rownames(data))) {
+  if (labeled) {
     if (anyNA(rownames(data)) || anyNA(design_rows) ||
         anyDuplicated(rownames(data)) || anyDuplicated(design_rows)) {
       stop("Residual design row names do not match data row names", call. = FALSE)
     }
-    idx <- match(rownames(data), design_rows)
-    if (anyNA(idx)) {
-      stop("Residual design row names do not match data row names", call. = FALSE)
+    if (!identical(design_rows, rownames(data))) {
+      idx <- match(rownames(data), design_rows)
+      if (anyNA(idx)) {
+        stop("Residual design row names do not match data row names", call. = FALSE)
+      }
+      x <- x[idx, , drop = FALSE]
     }
-    x <- x[idx, , drop = FALSE]
   }
   list(x = x, y = y, sample = data, row_idx = seq_len(nrow(data)))
 }

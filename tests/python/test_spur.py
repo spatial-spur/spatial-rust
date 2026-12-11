@@ -570,7 +570,12 @@ def test_rank_tolerant_and_non_formula_residual_spur():
     by_df_shuf = spurtest_i0resid(
         "y", df, design=pd.DataFrame(x_mat, index=df.index, columns=["c", "x"]).iloc[::-1], **opts
     )
-    for res in (by_cols, by_idx, by_cols_dup, by_arr, by_df, by_df_shuf):
+    mi = pd.MultiIndex.from_arrays([df["fe1"].to_numpy(), np.arange(n)], names=["g", "row"])
+    df_mi = df.set_axis(mi, axis=0)
+    by_mi_shuf = spurtest_i0resid(
+        "y", df_mi, design=pd.DataFrame(x_mat, index=mi, columns=["c", "x"]).iloc[::-1], **opts
+    )
+    for res in (by_cols, by_idx, by_cols_dup, by_arr, by_df, by_df_shuf, by_mi_shuf):
         assert np.isclose(res.lr, ref_x.lr, atol=1e-11)
         assert res.pvalue == ref_x.pvalue
     with pytest.raises(ValueError, match="index"):
@@ -579,6 +584,13 @@ def test_rank_tolerant_and_non_formula_residual_spur():
             df,
             design=pd.DataFrame(x_mat, index=np.arange(n) + 1000, columns=["c", "x"]),
             **opts,
+        )
+    # Duplicate labels must be rejected even when design.index.equals(data.index).
+    dup_idx = pd.Index([i // 2 for i in range(n)])
+    df_dup_idx = df.set_axis(dup_idx, axis=0)
+    with pytest.raises(ValueError, match="uniquely"):
+        spurtest_i0resid(
+            "y", df_dup_idx, design=pd.DataFrame(x_mat, index=dup_idx, columns=["c", "x"]), **opts
         )
 
     # Multi-way FE concat with overlapping column names (0, 1, ...) must succeed.

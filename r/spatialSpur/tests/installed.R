@@ -292,6 +292,9 @@ assert_error(spurtest_i0resid(y ~ x, d_col, design = "x", lon = "lon", lat = "la
 assert_error(spurtest_i0resid("y", d_col, design = matrix("x", nrow = nrow(d_col), ncol = 1L), lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "numeric")
 assert_error(spurtest_i0resid("y", d_col, design = x_mat[-1L, , drop = FALSE], lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "design rows")
 assert_error(spurtest_i0resid("y", d_col, design = data.frame(c = 1, x = d_col$x, row.names = paste0("bad_", seq_len(nrow(d_col)))), lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "row names")
+x_dup_rn <- x_mat
+rownames(x_dup_rn) <- rep("dup", nrow(d_col))
+assert_error(spurtest_i0resid("y", d_col, design = x_dup_rn, lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "row names")
 # Confirm positional compatibility of scpc() formal parameters (weight_benchmark appended last).
 stopifnot(identical(tail(names(formals(scpc)), 4L), c("landmarks", "landmark_samples", "cv_tolerance", "weight_benchmark")))
 
@@ -346,7 +349,8 @@ d_dup_na <- d_dup
 d_dup_na$y[1L] <- NA_real_
 cl_na_col <- spurtest_i0resid(y ~ x, d_dup_na, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 40L, seed = 19L, nthreads = 1L, cluster = "site")
 cl_na_vec <- spurtest_i0resid(y ~ x, d_dup_na, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 40L, seed = 19L, nthreads = 1L, cluster = d_dup_na$site)
-stopifnot(abs(cl_na_col$lr - cl_na_vec$lr) < 1e-12, identical(cl_na_col$n_obs, 4L * m_cl - 1L), identical(cl_na_col$n_sites, m_cl))
+cl_na_fit <- spurtest_i0resid(y ~ x, d_dup_na, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 40L, seed = 19L, nthreads = 1L, cluster = d_dup_na$site[-1L])
+stopifnot(abs(cl_na_col$lr - cl_na_vec$lr) < 1e-12, abs(cl_na_col$lr - cl_na_fit$lr) < 1e-12, identical(cl_na_col$n_obs, 4L * m_cl - 1L), identical(cl_na_col$n_sites, m_cl))
 
 d_bad_cl <- d_dup
 d_bad_cl$a[m_cl + 1L] <- d_bad_cl$a[m_cl + 1L] + 0.25
