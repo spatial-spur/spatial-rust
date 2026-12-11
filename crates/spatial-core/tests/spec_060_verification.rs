@@ -164,6 +164,7 @@ fn scpc_ols(
             direction_design: None,
             cluster_ids: None,
             fixed_effects: fe,
+            wls: None,
         },
         coords,
         d,
@@ -231,6 +232,7 @@ fn spur_req<'a>(
         n_y,
         x_in: x_in.map(|v| v.0),
         k_x: x_in.map_or(0, |v| v.1),
+        cluster_id: None,
         draws,
         q,
         nthreads,
@@ -254,6 +256,7 @@ fn hl_req<'a>(
         d,
         metric: Metric::Euclidean,
         y,
+        cluster_id: None,
         draws,
         q,
         level,
@@ -278,6 +281,7 @@ fn hl_pt_req<'a>(
         d,
         metric: Metric::Euclidean,
         y,
+        cluster_id: None,
         draws,
         q,
         h0_norm,
@@ -847,6 +851,7 @@ fn v02_colocation_rejects_an_unresolved_perturbed_score_direction() {
         direction_design: None,
         cluster_ids: None,
         fixed_effects: None,
+        wls: None,
     };
     let options = ScpcOptions {
         inference: ScpcInference::ConditionalOls,
@@ -909,6 +914,7 @@ fn fitted_scpc_checks_fixed_effect_ids_with_stored_within_designs() {
                 direction_design: None,
                 cluster_ids: Some(&membership),
                 fixed_effects: Some(&ids),
+                wls: None,
             },
             &design[..n - 2],
             1,
@@ -1689,7 +1695,7 @@ fn v11_release_benchmarks_scpc_i0_transforms() {
 
 #[test]
 fn regression_fixes_version_short_halflife_point_null_cache_and_unconditional_fe() {
-    assert_eq!(SPEC_VERSION, "0.7.0");
+    assert_eq!(SPEC_VERSION, "0.8.0");
     let coords: Vec<f64> = (0..16).map(|i| (i as f64) / 15.0).collect();
     let y: Vec<f64> = coords.iter().map(|&s| s + 0.3 * (6.0 * s).cos()).collect();
     let draws = HalfLifeDraws::Seeded { seed: 77, b: 99 };

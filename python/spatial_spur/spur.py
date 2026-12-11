@@ -15,6 +15,7 @@ from patsy import INTERCEPT, EvalEnvironment, ModelDesc, NAAction, PatsyError, d
 from . import _native
 from ._model import (
     FloatMatrix,
+    _match_keys,
     canonical_coordinates,
     coefficient_bread,
     coordinate_axes,
@@ -23,6 +24,7 @@ from ._model import (
     factor_codes,
     is_real_numeric_dtype,
     numeric_matrix,
+    spatial_sites,
 )
 from .scpc import SCPCResult, _SampleResult, integer, native_info, real_float, scpc
 
@@ -90,6 +92,7 @@ class TestResult(_SampleResult):
     c_a_phys: float | None = None
     achieved_avc: float | None = None
     alternative_is_exact_limit: bool | None = None
+    sites: pd.Index | None = None
 
     def __repr__(self) -> str:
         return (
@@ -143,6 +146,7 @@ class HalfLifeResult(_SampleResult):
     brackets: tuple[dict, ...] = ()
     advisory_flags: int = 0
     advisories: tuple[str, ...] = ()
+    sites: pd.Index | None = None
 
     def __repr__(self) -> str:
         return (
@@ -202,6 +206,15 @@ class HalfLifePointResult:
     simulation: Simulation
     observations: pd.Index
     execution: dict
+    sites: pd.Index | None = None
+
+    @property
+    def n_obs(self) -> int:
+        return len(self.observations)
+
+    @property
+    def n_sites(self) -> int:
+        return len(self.sites) if self.sites is not None else len(self.observations)
 
     def __repr__(self) -> str:
         h0 = self.h0_norm if self.normdist else self.h0_phys
@@ -287,6 +300,39 @@ def _coordinates(frame, lon, lat, coords_euclidean):
     return canonical_coordinates(coordinates_from_frame(frame, columns), geographic), geographic
 
 
+def _spur_sites(data, sample, lon, lat, coords_euclidean, cluster):
+    columns = coordinate_columns(lon, lat, coords_euclidean)
+    geographic = lon is not None
+    coordinates = coordinates_from_frame(sample, columns)
+    labels = None
+    if isinstance(cluster, str):
+        if cluster not in sample:
+            raise ValueError(f"Spatial cluster column {cluster!r} is missing")
+        labels = sample[cluster]
+    elif isinstance(cluster, (bytes, bytearray)):
+        raise TypeError("cluster must be a column name or a sequence of site labels")
+    elif cluster is not None:
+        if not isinstance(cluster, (Sequence, pd.Index, pd.Series, pd.Categorical, np.ndarray)):
+            raise TypeError("cluster must be a column name or a sequence of site labels")
+        if np.ndim(cluster) != 1:
+            raise ValueError("Spatial cluster must be a one-dimensional vector of site labels")
+        if len(cluster) == len(data):
+            if sample is data:
+                labels = cluster
+            else:
+                pos = data.index.get_indexer(sample.index)
+                labels = (
+                    cluster.iloc[pos]
+                    if isinstance(cluster, pd.Series)
+                    else pd.Index(cluster).take(pos)
+                )
+        elif len(cluster) == len(sample):
+            labels = cluster
+        else:
+            raise ValueError("Cluster labels must have one entry per row of data or fitted sample")
+    return spatial_sites(coordinates, sample.index, labels, geographic)
+
+
 def _complete_coordinate_mask(data, columns):
     mask = np.ones(len(data), dtype=bool)
     for values in coordinate_axes(data, columns, allow_missing=True):
@@ -369,7 +415,7 @@ def _warn_spur_inference(
         warnings.warn(" ".join(notes), UserWarning, stacklevel=3)
 
 
-def _diagnostic(test, native, sim, rows, geographic, execution):
+def _diagnostic(test, native, sim, rows, geographic, execution, *, sites=None):
     result = native.copy()
     if "rho_grid" in result:
         result["null_grid"] = result.pop("rho_grid")
@@ -393,6 +439,7 @@ def _diagnostic(test, native, sim, rows, geographic, execution):
         test=test,
         simulation=sim,
         observations=rows.copy(),
+        sites=rows.copy() if sites is None else sites.copy(),
         coordinate_units="meters" if geographic else "coordinate units",
         normalization="sample diameter",
         execution=execution,
@@ -409,7 +456,7 @@ def _response(data, column):
     return values
 
 
-def _formula_design(formula, data, environment):
+def _formula_design(formula, data, environment, *, require_full_rank: bool = True):
     _require_dataframe(data)
     if not data.index.is_unique:
         raise ValueError("Use a unique index to identify fitted regression rows")
@@ -428,8 +475,47 @@ def _formula_design(formula, data, environment):
     if response.shape[1] != 1 or not np.isfinite(response.to_numpy()).all():
         raise ValueError("SPUR requires one finite numeric response")
     x = numeric_matrix(design, "Fitted SPUR design")
-    coefficient_bread(x, tuple(design.columns))
+    if require_full_rank:
+        coefficient_bread(x, tuple(design.columns))
     return response.iloc[:, 0], design, data.loc[design.index]
+
+
+def _explicit_design(
+    response_col: str,
+    design: Sequence[str] | pd.DataFrame | ArrayLike,
+    data: pd.DataFrame,
+) -> tuple[FloatMatrix, FloatMatrix]:
+    if not isinstance(response_col, str) or not response_col.strip() or "~" in response_col:
+        raise ValueError("When design is supplied, pass the response column name without '~'")
+    y = _response(data, response_col.strip())
+    if isinstance(design, (str, bytes, bytearray)):
+        raise TypeError("design must be a sequence of column names, a DataFrame, or a 2D array")
+    if isinstance(design, (Sequence, pd.Index)) and all(isinstance(col, str) for col in design):
+        columns = tuple(design)
+        missing = next((col for col in columns if col not in data), None)
+        if missing is not None:
+            raise ValueError(f"Design column {missing!r} is missing")
+        cols = [np.ones(len(data), dtype=float)]
+        for col in columns:
+            series = data[col]
+            if not is_real_numeric_dtype(series):
+                raise ValueError(f"Design column {col!r} must be numeric")
+            values = series.to_numpy(dtype=float, na_value=np.nan)
+            if not np.isfinite(values).all():
+                raise ValueError(f"Design column {col!r} contains missing or non-finite values")
+            cols.append(values)
+        x = np.column_stack(cols)
+    else:
+        if isinstance(design, pd.DataFrame):
+            if len(design) != len(data):
+                raise ValueError("design rows must match data rows")
+            pos = _match_keys(data.index, design.index, "Residual design index")
+            if not design.index.equals(data.index):
+                design = design.iloc[pos]
+        x = numeric_matrix(design, "Residual design")
+    if len(x) != len(data):
+        raise ValueError("design rows must match data rows")
+    return y, x
 
 
 def spurtest(
@@ -440,6 +526,8 @@ def spurtest(
     lon: str | None = None,
     lat: str | None = None,
     coords_euclidean: Sequence[str] | None = None,
+    design: Sequence[str] | pd.DataFrame | ArrayLike | None = None,
+    cluster: str | Sequence | None = None,
     q: int = 15,
     nrep: int | None = None,
     nrep_tune: int | None = None,
@@ -456,19 +544,25 @@ def spurtest(
     execution = native_info(backend, nthreads)
     q = integer(q, "q", 2)
     if test.endswith("resid"):
-        environment = _environment or EvalEnvironment.capture(1)
-        response, design, sample = _formula_design(formula, data, environment)
-        model_inputs = (response.to_numpy(), design.to_numpy())
-        max_q = len(sample) - design.shape[1]
+        if design is not None:
+            sample = data
+            model_inputs = _explicit_design(formula, design, data)
+        else:
+            environment = _environment or EvalEnvironment.capture(1)
+            response, design_frame, sample = _formula_design(
+                formula, data, environment, require_full_rank=False
+            )
+            model_inputs = (response.to_numpy(), design_frame.to_numpy())
     else:
+        if design is not None:
+            raise ValueError("design is only supported for residual tests (i0resid, i1resid)")
         sample = data
         column, _, rhs = formula.partition("~")
         if rhs.strip() not in ("", "1"):
             raise ValueError("Levels diagnostics take one response column")
         model_inputs = (_response(data, column.strip()),)
-        max_q = len(sample) - 1
-    coords, geographic = _coordinates(sample, lon, lat, coords_euclidean)
-    if q > max_q:
+    sites = _spur_sites(data, sample, lon, lat, coords_euclidean, cluster)
+    if q >= len(sites.ids):
         raise ValueError("q exceeds the available spatial or residual degrees of freedom")
     sim, draw_options = _simulation_options(
         q, nrep, nrep_tune, seed, draws, tuning_draws, tune=True, rng_id=execution.get("rng_id")
@@ -480,14 +574,15 @@ def spurtest(
         "i1resid": _native.run_spur_i1_resid,
     }[test]
     result = compute(
-        coords,
+        sites.coordinates,
         *model_inputs,
         sim.q,
-        latlong=geographic,
+        latlong=sites.geographic,
         nthreads=execution["nthreads_requested"],
+        cluster_id=sites.membership,
         **draw_options,
     )
-    out = _diagnostic(test, result, sim, sample.index, geographic, execution)
+    out = _diagnostic(test, result, sim, sample.index, sites.geographic, execution, sites=sites.ids)
     _warn_spur_inference(sim.q, sim.inference_draws, [out])
     return out
 
@@ -522,7 +617,9 @@ def _scale_component_details(details: Sequence[dict], normdist: bool) -> tuple[d
     return tuple(out)
 
 
-def _halflife(var, data, spatial, q, nrep, level, normdist, seed, draws, runtime, *, h0_args=()):
+def _halflife(
+    var, data, spatial, cluster, q, nrep, level, normdist, seed, draws, runtime, *, h0_args=()
+):
     _require_dataframe(data)
     if not isinstance(normdist, (bool, np.bool_)):
         raise TypeError("normdist must be a boolean")
@@ -541,25 +638,32 @@ def _halflife(var, data, spatial, q, nrep, level, normdist, seed, draws, runtime
     execution = native_info(*runtime)
     q = integer(q, "q", 2, 100)
     level = real_float(level, "level", gt=0.0, lt=100.0)
-    coords, geographic = _coordinates(data, *spatial)
-    if q >= len(coords):
-        raise ValueError("q must be smaller than the fitted sample size")
+    sites = _spur_sites(data, data, *spatial, cluster)
+    if q >= len(sites.ids):
+        raise ValueError("q must be smaller than the number of spatial sites")
     sim, draw_options = _simulation_options(
         q, nrep, None, seed, draws, None, tune=False, rng_id=execution.get("rng_id")
     )
     compute = _native.run_spur_halflife_point if h0_args else _native.run_spur_halflife
     out = compute(
-        coords,
+        sites.coordinates,
         _response(data, var),
         q,
         *h0_args,
         level=level / 100,
         normdist=normdist,
-        latlong=geographic,
+        latlong=sites.geographic,
         nthreads=execution["nthreads_requested"],
+        cluster_id=sites.membership,
         **draw_options,
     )
-    out.update(level=level, normdist=normdist, simulation=sim, execution=execution)
+    out.update(
+        level=level,
+        normdist=normdist,
+        simulation=sim,
+        execution=execution,
+        sites=sites.ids.copy(),
+    )
     return out
 
 
@@ -570,6 +674,7 @@ def spurhalflife(
     lon: str | None = None,
     lat: str | None = None,
     coords_euclidean: Sequence[str] | None = None,
+    cluster: str | Sequence | None = None,
     q: int = 15,
     nrep: int | None = None,
     level: float = 95,
@@ -581,7 +686,7 @@ def spurhalflife(
 ) -> HalfLifeResult:
     spatial = (lon, lat, coords_euclidean)
     runtime = (backend, nthreads)
-    out = _halflife(var, data, spatial, q, nrep, level, normdist, seed, draws, runtime)
+    out = _halflife(var, data, spatial, cluster, q, nrep, level, normdist, seed, draws, runtime)
     sim = out["simulation"]
     _warn_spur_inference(
         sim.q,
@@ -608,6 +713,7 @@ def spurhalflife_point(
     lon: str | None = None,
     lat: str | None = None,
     coords_euclidean: Sequence[str] | None = None,
+    cluster: str | Sequence | None = None,
     q: int = 15,
     nrep: int | None = None,
     level: float = 95,
@@ -620,7 +726,7 @@ def spurhalflife_point(
     spatial = (lon, lat, coords_euclidean)
     runtime = (backend, nthreads)
     out = _halflife(
-        var, data, spatial, q, nrep, level, normdist, seed, draws, runtime, h0_args=(h0,)
+        var, data, spatial, cluster, q, nrep, level, normdist, seed, draws, runtime, h0_args=(h0,)
     )
     sim = out["simulation"]
     _warn_spur_inference(

@@ -1600,6 +1600,7 @@ mod tests {
             n_y: 1,
             x_in: None,
             k_x: 0,
+            cluster_id: None,
             q,
             draws: draws_cfg,
             nthreads: Some(1),

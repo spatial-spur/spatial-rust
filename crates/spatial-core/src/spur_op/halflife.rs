@@ -2,8 +2,8 @@
 
 use super::{
     center_columns, factor_omega_spectral, prepare_y_projections, select_lbm_leading_basis,
-    shape_frob_distance, squared_column_norms, SpectralFactor, UnitDiameterGeometry,
-    SHAPE_FROB_TOL, TILE_COLS,
+    shape_frob_distance, site_mean_responses, squared_column_norms, validate_cluster_sites,
+    SpectralFactor, UnitDiameterGeometry, SHAPE_FROB_TOL, TILE_COLS,
 };
 use crate::contract::{
     accept_halflife_level, halflife_level_unattainable, AdvisoryFlags, BasisMetadata, BypassReason,
@@ -41,6 +41,7 @@ pub struct SpurHalfLifeRequest<'a> {
     pub d: usize,
     pub metric: Metric,
     pub y: &'a [f64],
+    pub cluster_id: Option<&'a [usize]>,
     pub draws: HalfLifeDraws<'a>,
     pub q: usize,
     pub level: f64,
@@ -55,6 +56,7 @@ pub struct SpurHalfLifePointRequest<'a> {
     pub d: usize,
     pub metric: Metric,
     pub y: &'a [f64],
+    pub cluster_id: Option<&'a [usize]>,
     pub draws: HalfLifeDraws<'a>,
     pub q: usize,
     pub h0_norm: f64,
@@ -69,6 +71,7 @@ pub struct OwnedSpurHalfLifeRequest {
     pub d: usize,
     pub metric: Metric,
     pub y: Vec<f64>,
+    pub cluster_id: Option<Vec<usize>>,
     pub draws: OwnedHalfLifeDraws,
     pub q: usize,
     pub level: f64,
@@ -83,6 +86,7 @@ impl OwnedSpurHalfLifeRequest {
             d: self.d,
             metric: self.metric,
             y: &self.y,
+            cluster_id: self.cluster_id.as_deref(),
             draws: self.draws.as_borrowed(),
             q: self.q,
             level: self.level,
@@ -103,6 +107,7 @@ impl OwnedSpurHalfLifeRequest {
                 d: self.d,
                 metric: self.metric,
                 y: &self.y,
+                cluster_id: self.cluster_id.as_deref(),
                 draws: self.draws.as_borrowed(),
                 q: self.q,
                 h0_norm: h0,
@@ -1427,14 +1432,32 @@ impl<'a> PreparedHalfLife<'a> {
     }
 }
 
+fn resolve_halflife_sites<'a>(
+    coords: &[f64],
+    n: usize,
+    d: usize,
+    y: &'a [f64],
+    cluster_id: Option<&[usize]>,
+) -> Result<(usize, std::borrow::Cow<'a, [f64]>), CoreError> {
+    let (n_sites, counts) = validate_cluster_sites(coords.len(), n, d, cluster_id)?;
+    let y_use = match (cluster_id, counts) {
+        (Some(ids), Some(cnts)) => {
+            std::borrow::Cow::Owned(site_mean_responses(y, n, 1, n_sites, ids, &cnts)?)
+        }
+        _ => std::borrow::Cow::Borrowed(y),
+    };
+    Ok((n_sites, y_use))
+}
+
 /// Execute canonical 0.6.0 half-life confidence-set inference with unattainable-rank-level
 /// short-circuiting before quadrature or simulations (`spec/0.6.0/half-life-and-transforms.md` §3.3).
 pub fn run_spur_halflife(req: &SpurHalfLifeRequest<'_>) -> Result<SpurHalfLifeOutput, CoreError> {
     validate_halflife_level(req.level)?;
+    let (n_sites, y_use) = resolve_halflife_sites(req.coords, req.n, req.d, req.y, req.cluster_id)?;
 
     run_with_threads(req.nthreads, || {
         let v = validate_halflife_eligibility(
-            req.coords, req.n, req.d, req.metric, req.y, req.draws, req.q,
+            req.coords, n_sites, req.d, req.metric, &y_use, req.draws, req.q,
         )?;
 
         let draw_provenance = v.validated_draws.provenance();
@@ -1470,9 +1493,10 @@ pub fn run_spur_halflife_point_in_units(
             "point-null half-life h0 must be in [0, +infinity]",
         ));
     }
+    let (n_sites, y_use) = resolve_halflife_sites(req.coords, req.n, req.d, req.y, req.cluster_id)?;
     run_with_threads(req.nthreads, || {
         let mut prepared = PreparedHalfLife::prepare(
-            req.coords, req.n, req.d, req.metric, req.y, req.draws, req.q,
+            req.coords, n_sites, req.d, req.metric, &y_use, req.draws, req.q,
         )?;
         let h0_norm = if h0_is_normalized || req.h0_norm == 0.0 || req.h0_norm.is_infinite() {
             req.h0_norm
@@ -1507,6 +1531,7 @@ mod tests {
             d: 1,
             metric: Metric::Euclidean,
             y: &[0.0, 1.0, 0.0, 0.0, 1.0],
+            cluster_id: None,
             draws: HalfLifeDraws::Seeded { seed: 1, b: 99 },
             q: 2,
             level: 0.4,
@@ -1531,6 +1556,7 @@ mod tests {
             d: 1,
             metric: Metric::Euclidean,
             y: &[0.0, 1.0, -0.5, 0.3],
+            cluster_id: None,
             draws: HalfLifeDraws::Seeded { seed: 7, b: 99 },
             q: 2,
             level: 0.95,

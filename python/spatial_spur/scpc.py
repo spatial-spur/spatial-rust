@@ -1,4 +1,4 @@
-"""Inference on a fitted OLS or ordinary 2SLS regression."""
+"""Inference on a fitted OLS, WLS, or ordinary 2SLS regression."""
 
 import warnings
 from collections.abc import Sequence
@@ -103,7 +103,8 @@ class _SampleResult:
 
     @property
     def n_sites(self) -> int:
-        return len(self.observations)
+        sites = getattr(self, "sites", None)
+        return len(sites) if sites is not None else len(self.observations)
 
     def __str__(self) -> str:
         return self.summary()
@@ -155,6 +156,7 @@ class SCPCResult(_SampleResult):
     cv_loc_bracket: tuple[float, float] = (0.0, 0.0)
     worst_mesh_index_loc: int = 0
     worst_mesh_index_coef: tuple[int, ...] = ()
+    weight_benchmark: str | None = None
 
     @property
     def n_sites(self) -> int:
@@ -210,6 +212,8 @@ class SCPCResult(_SampleResult):
             f"{self.n_obs} observations at {self.n_sites} sites",
             f"backend=rust ({provider})",
         ]
+        if self.weight_benchmark is not None:
+            details.insert(1, f"weight_benchmark={self.weight_benchmark}")
         if self.method == "nystrom":
             details.append(
                 f"seed={self.large_n_seed}, landmarks={self.landmarks}, "
@@ -259,6 +263,7 @@ def scpc(
     avc: float = 0.03,
     inference: str | None = None,
     uncond: bool = False,
+    weight_benchmark: str | None = None,
     method: str = "auto",
     large_n_seed: int = 1,
     landmarks: int = 1000,
@@ -289,7 +294,12 @@ def scpc(
     landmarks = integer(landmarks, "landmarks", 2)
     landmark_samples = integer(landmark_samples, "landmark_samples", 1)
     fit = extract_fit(model)
-    estimator = "ols" if fit.instruments is None else "2sls"
+    if fit.weights is not None:
+        estimator = "wls"
+    elif fit.instruments is None:
+        estimator = "ols"
+    else:
+        estimator = "2sls"
     procedure = inference or ("unconditional" if uncond else f"conditional_{estimator}")
     if procedure not in {"unconditional", f"conditional_{estimator}"} or (
         uncond and procedure != "unconditional"
@@ -297,6 +307,18 @@ def scpc(
         raise ValueError(
             f"Inference {procedure!r} is incompatible with the fitted {estimator} model"
         )
+    if procedure == "conditional_wls":
+        resolved_benchmark: str | None = "both" if weight_benchmark is None else weight_benchmark
+        if not isinstance(resolved_benchmark, str) or resolved_benchmark not in {
+            "both",
+            "raw",
+            "precision",
+        }:
+            raise ValueError("weight_benchmark must be 'both', 'raw', or 'precision'")
+    else:
+        if weight_benchmark is not None:
+            raise ValueError("weight_benchmark is only supported for conditional WLS SCPC")
+        resolved_benchmark = None
 
     sites, obs = prepare_fit_sites(
         fit,
@@ -313,17 +335,22 @@ def scpc(
     method = resolve_geometry_method(method, len(sites.ids))
     seed = integer(large_n_seed, "large_n_seed", 0, 2**32 - 1) if method == "nystrom" else None
     conditional = procedure != "unconditional"
+    is_wls = fit.weights is not None
     k = len(fit.names) if ncoef is None else integer(ncoef, "ncoef", 1, len(fit.names))
     out = _native.run_model_scpc(
         sites.coordinates,
         fit.estimates[:k],
-        fit.bread[:k],
-        fit.scores,
+        None if is_wls else fit.bread[:k],
+        None if is_wls else fit.scores,
         avc,
         inference=procedure,
         method=method,
-        design=fit.design if conditional else None,
+        design=fit.design if (conditional or is_wls) else None,
         instruments=fit.instruments if conditional else None,
+        weights=fit.weights if is_wls else None,
+        residuals=fit.residuals if is_wls else None,
+        full_coef=fit.estimates if is_wls else None,
+        weight_benchmark=resolved_benchmark or "both",
         cluster_id=sites.membership,
         fe_id=fit.fe_id if conditional else None,
         residualizer=fit.residualize if conditional else None,
@@ -366,5 +393,6 @@ def scpc(
         coordinates=sites.coordinates.copy(),
         coordinate_units=sites.units,
         execution=execution,
+        weight_benchmark=resolved_benchmark,
         **out,
     )

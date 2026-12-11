@@ -30,6 +30,28 @@ fn parse_spur_metric(d: usize, latlong: bool) -> Result<Metric, String> {
     }
 }
 
+fn read_spur_sites(
+    obs: &[i32],
+    d: usize,
+    latlong: bool,
+    metric: Metric,
+    has_cluster: bool,
+) -> Result<(Vec<f64>, Option<Vec<usize>>), String> {
+    let coords = read_var_matrix(obs, 1, d, "coordinates (s_*)")?;
+    if !has_cluster {
+        return Ok((coords, None));
+    }
+    let cl_raw = read_var_matrix(obs, 1 + d, 1, "spatial cluster index")?;
+    let coords_canon = if latlong {
+        spatial_core::distance::canonical_coordinates(&coords, obs.len(), d, metric)
+            .map_err(format_core_error)?
+    } else {
+        coords
+    };
+    let (_n_sites, ids, site_coords) = crate::cluster_coordinates(&cl_raw, &coords_canon, d)?;
+    Ok((site_coords, Some(ids)))
+}
+
 fn require_non_empty(val: &str, name: &str, context: &str) -> Result<(), String> {
     if val.is_empty() {
         return Err(format!("{name} passed to {context} must be non-empty"));
@@ -301,7 +323,7 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
             "tune_eval_path",
         ]
     };
-    let args = check_args(args, 11 + output_names.len(), ctx)?;
+    let args = check_args(args, 11 + output_names.len() + usize::from(!pipeline), ctx)?;
     let d = parse_usize(args[0], "d")?;
     let k_x_raw = parse_usize(args[1], "k_x_raw")?;
     let include_intercept = parse_bool_flag(args[2], "include_intercept")?;
@@ -312,6 +334,11 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
         .parse::<isize>()
         .map_err(|_| format!("invalid nrep_tune argument '{}'", args[6]))?;
     let nthreads = parse_nthreads(args[8])?;
+    let has_cluster = if pipeline {
+        false
+    } else {
+        parse_bool_flag(args[18], "has_cluster")?
+    };
 
     let metric = parse_spur_metric(d, latlong)?;
 
@@ -347,20 +374,22 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
         require_non_empty(value, name, ctx)?;
     }
 
+    let cl_vars = usize::from(has_cluster);
     let n_vars_tr = k_x_raw.checked_add(1).ok_or_else(|| {
         let count = if pipeline { "regressor" } else { "varlist" };
         format!("{ctx} {count} count overflow")
     })?;
     let expected_vars = n_vars_tr
         .checked_mul(if pipeline { 2 } else { 1 })
+        .and_then(|v| v.checked_add(cl_vars))
         .and_then(|v| d.checked_add(v))
         .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
     let obs = check_plugin_vars(expected_vars, ctx, 3)?;
     let n = obs.len();
-    let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
     let k_x = k_x_raw + usize::from(include_intercept);
 
     if pipeline {
+        let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
         let y_and_x = read_var_matrix(&obs, 1 + d, n_vars_tr, "spur variables (depvar indepvars)")?;
         let draws = load_draws()?;
 
@@ -417,9 +446,10 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
             "transformed spur variables",
         )
     } else {
-        let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
+        let (site_coords, cluster_ids) = read_spur_sites(&obs, d, latlong, metric, has_cluster)?;
+        let y = read_var_matrix(&obs, 1 + d + cl_vars, 1, "response (y)")?;
         let x_in_buf = if residual {
-            let x_raw = read_var_matrix(&obs, 2 + d, k_x_raw, "regressors (X)")?;
+            let x_raw = read_var_matrix(&obs, 2 + d + cl_vars, k_x_raw, "regressors (X)")?;
             Some(if include_intercept {
                 prepend_intercept(&x_raw, n, k_x_raw)?
             } else {
@@ -431,7 +461,7 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
         let draws = load_draws()?;
 
         let req = SpurRequest {
-            coords: &coords,
+            coords: &site_coords,
             n,
             d,
             metric,
@@ -439,6 +469,7 @@ pub(crate) fn handle_spur_simulation(args: &[&str], ctx: &str) -> Result<(), Str
             n_y: 1,
             x_in: x_in_buf.as_deref(),
             k_x,
+            cluster_id: cluster_ids.as_deref(),
             draws: draws.as_borrowed(),
             q,
             nthreads,
@@ -479,6 +510,7 @@ fn parse_hl_common(
     level_s: &str,
     nthreads_s: &str,
     emat_path: &str,
+    has_cluster_s: &str,
 ) -> Result<OwnedSpurHalfLifeRequest, String> {
     let d = parse_usize(d_s, "d")?;
     let latlong = parse_bool_flag(ll_s, "latlong")?;
@@ -488,6 +520,7 @@ fn parse_hl_common(
         .parse::<f64>()
         .map_err(|_| format!("invalid level '{level_s}'"))?;
     let nthreads = parse_nthreads(nthreads_s)?;
+    let has_cluster = parse_bool_flag(has_cluster_s, "has_cluster")?;
     let metric = parse_spur_metric(d, latlong)?;
     if q == 0 || nrep == 0 {
         return Err(format!("invalid simulation dimensions: q={q}, nrep={nrep}"));
@@ -498,13 +531,15 @@ fn parse_hl_common(
         ));
     }
     require_non_empty(emat_path, "emat_path", ctx)?;
+    let cl_vars = usize::from(has_cluster);
     let expected_vars = d
-        .checked_add(1)
+        .checked_add(cl_vars)
+        .and_then(|v| v.checked_add(1))
         .ok_or_else(|| format!("{ctx} varlist count overflow"))?;
     let obs = check_plugin_vars(expected_vars, ctx, 3)?;
     let n = obs.len();
-    let coords = read_var_matrix(&obs, 1, d, "coordinates (s_*)")?;
-    let y = read_var_matrix(&obs, 1 + d, 1, "response (y)")?;
+    let (site_coords, cluster_ids) = read_spur_sites(&obs, d, latlong, metric, has_cluster)?;
+    let y = read_var_matrix(&obs, 1 + d + cl_vars, 1, "response (y)")?;
     let draws = resolve_stata_hl_draws(q, nrep, seed_str, emat_path)?;
     Ok(OwnedSpurHalfLifeRequest {
         n,
@@ -513,17 +548,18 @@ fn parse_hl_common(
         q,
         level: level_pct / 100.0,
         nthreads,
-        coords,
+        coords: site_coords,
         y,
+        cluster_id: cluster_ids,
         draws,
     })
 }
 
 pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
     const CTX: &str = "spur_halflife";
-    let args = check_args(args, 18, CTX)?;
+    let args = check_args(args, 19, CTX)?;
     let hl = parse_hl_common(
-        CTX, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
+        CTX, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[18],
     )?;
     let normdist = parse_bool_flag(args[15], "normdist")?;
     require_non_empty_all(
@@ -635,7 +671,7 @@ pub(crate) fn handle_spur_halflife(args: &[&str]) -> Result<(), String> {
 
 pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
     const CTX: &str = "spur_halflife_point";
-    let args = check_args(args, 11, CTX)?;
+    let args = check_args(args, 12, CTX)?;
     let normdist = parse_bool_flag(args[5], "normdist")?;
     let h0_raw = args[6].trim().to_ascii_lowercase();
     let h0_val = if matches!(h0_raw.as_str(), "inf" | "+inf" | "infinity" | ".") {
@@ -648,7 +684,7 @@ pub(crate) fn handle_spur_halflife_point(args: &[&str]) -> Result<(), String> {
     let out_mat_name = args[10];
     require_non_empty(out_mat_name, "out_mat_name", CTX)?;
     let hl = parse_hl_common(
-        CTX, args[0], args[1], args[2], args[3], args[4], args[7], args[8], args[9],
+        CTX, args[0], args[1], args[2], args[3], args[4], args[7], args[8], args[9], args[11],
     )?;
 
     let out = hl.test_point(h0_val, normdist).map_err(format_core_error)?;
@@ -797,13 +833,13 @@ mod tests {
         // Non-residual test rejects k_x_raw > 0 or include_intercept = 1
         assert!(dispatch(&[
             "spur_i0", "2", "1", "0", "1", "15", "100", "-1", "42", "-1", "_", "_", "cv", "st",
-            "p", "ha", "t", "m.bin", "tu.bin"
+            "p", "ha", "t", "m.bin", "tu.bin", "0"
         ])
         .unwrap_err()
         .contains("requires k_x_raw=0"));
         assert!(dispatch(&[
             "spur_i1", "2", "0", "1", "1", "15", "100", "-1", "42", "-1", "_", "_", "cv", "st",
-            "p", "ha", "t", "m.bin", "tu.bin"
+            "p", "ha", "t", "m.bin", "tu.bin", "0"
         ])
         .unwrap_err()
         .contains("requires k_x_raw=0"));
@@ -828,7 +864,8 @@ mod tests {
             "ha",
             "t",
             "m.bin",
-            "tu.bin"
+            "tu.bin",
+            "0"
         ])
         .unwrap_err()
         .contains("requires at least one regressor"));
@@ -853,7 +890,8 @@ mod tests {
             "ep",
             "1",
             "t.bin",
-            "b.bin"
+            "b.bin",
+            "0"
         ])
         .unwrap_err()
         .contains("level must lie strictly in (0, 100)"));
@@ -870,7 +908,8 @@ mod tests {
             "100",
             "-1",
             "_",
-            "out"
+            "out",
+            "0"
         ])
         .unwrap_err()
         .contains("level must lie strictly in (0, 100)"));
@@ -887,7 +926,8 @@ mod tests {
             "95",
             "-1",
             "_",
-            "out"
+            "out",
+            "0"
         ])
         .unwrap_err()
         .contains("overflow"));

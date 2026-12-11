@@ -32,7 +32,7 @@
 \alias{spatial_build_info}
 \title{Spatial Correlation-Robust Inference, SVP Stability Tests, and SPUR Diagnostics}
 \description{
-Calculate spatial correlation-robust intervals for fitted unweighted regressions,
+Calculate spatial correlation-robust intervals for fitted linear regressions,
 test for spatially varying coefficients (\code{svptest}) and estimate variation
 scale (\code{svpscale}), run spatial unit root diagnostics, invert spatial
 half-life tests, and transform spatial observations. The functions use a shared
@@ -44,7 +44,7 @@ scpc(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = NULL,
   large_n_seed = 1, uncond = FALSE, cvs = FALSE, backend = NULL,
   nthreads = NULL, coords = NULL, geographic = FALSE, row_id = NULL,
   units = NULL, inference = NULL, landmarks = 1000L,
-  landmark_samples = 20L, cv_tolerance = 0.001)
+  landmark_samples = 20L, cv_tolerance = 0.001, weight_benchmark = NULL)
 
 spur(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, avc = 0.03,
@@ -53,7 +53,8 @@ spur(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
 
 spurtest(formula, data, test, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, backend = NULL,
-  nthreads = NULL, draws = NULL, tuning_draws = NULL)
+  nthreads = NULL, draws = NULL, tuning_draws = NULL, design = NULL,
+  cluster = NULL)
 spurtest_i0(formula, data, ...)
 spurtest_i1(formula, data, ...)
 spurtest_i0resid(formula, data, ...)
@@ -61,11 +62,11 @@ spurtest_i1resid(formula, data, ...)
 
 spurhalflife(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, level = 95, normdist = FALSE, seed = 42,
-  backend = NULL, nthreads = NULL, draws = NULL)
+  backend = NULL, nthreads = NULL, draws = NULL, cluster = NULL)
 
 spurhalflife_point(formula, data, h0, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, level = 95, normdist = FALSE, seed = 42,
-  backend = NULL, nthreads = NULL, draws = NULL)
+  backend = NULL, nthreads = NULL, draws = NULL, cluster = NULL)
 
 spurtransform(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   prefix = "h_", transformation = "lbmgls", radius = NULL,
@@ -106,7 +107,8 @@ spatial_build_info()
 \method{summary}{spatial_svp_scale}(object, ...)
 }
 \arguments{
-\item{model}{An unweighted \code{lm} or a \code{fixest::feols} OLS or 2SLS fit.
+\item{model}{An \code{lm} fit (unweighted or weighted for \code{scpc}; unweighted for
+\code{svptest} and \code{svpscale}) or an unweighted \code{fixest::feols} OLS or 2SLS fit.
 For fixest, retain fitted matrices with \code{demeaned = TRUE}. Save source rows
 with \code{data.save = TRUE} to look up coordinates by name.}
 \item{data}{A data frame containing coordinates and, for formula interfaces,
@@ -116,14 +118,17 @@ analysis variables.}
 \item{coords}{A numeric coordinate matrix in fitted observation order.}
 \item{geographic}{Whether \code{coords} contains longitude and latitude.}
 \item{row_id}{A shared unique fitted row identifier column.}
-\item{cluster}{A site label column or a fitted-order site label vector.}
+\item{cluster}{A site label column or a fitted-order site label vector. For clustered \code{spurtest} and \code{spurhalflife}, the average-correlation bound is calibrated over distinct site pairs and assumes a pure site-level spatial disturbance (no observation-level nugget).}
 \item{units}{A descriptive label for the supplied coordinate units.}
 \item{ncoef}{The number of coefficients to report.}
 \item{avc}{The upper bound on average pairwise correlation.}
 \item{method}{Spatial geometry choice \code{"auto"}, \code{"exact"}, or \code{"nystrom"}.}
 \item{large_n_seed, landmarks, landmark_samples}{Settings for the Nyström ensemble (\code{landmarks >= 3} for \code{svptest} and \code{svpscale}).}
-\item{uncond, inference}{Select conditional OLS, conditional ordinary 2SLS, or
+\item{uncond, inference}{Select conditional OLS, conditional WLS, conditional ordinary 2SLS, or
 unconditional inference.}
+\item{weight_benchmark}{Conditional error benchmark for weighted \code{lm} fits in \code{scpc}:
+\code{"both"} (default conservative envelope over raw and precision benchmarks),
+\code{"raw"}, or \code{"precision"}. Must be \code{NULL} for unweighted or unconditional calls.}
 \item{cvs}{Whether to return additional critical values.}
 \item{cv_tolerance}{The critical-value solver tolerance (in t units for \code{scpc} or \eqn{\xi_q^s} scale units for \code{svptest}).}
 \item{backend}{Native backend selector \code{"rust"} or \code{"auto"}.}
@@ -131,6 +136,9 @@ unconditional inference.}
 \item{formula}{A regression formula, one-response formula, or supplied variable
 names, depending on the procedure.}
 \item{test}{One of \code{"i0"}, \code{"i1"}, \code{"i0resid"}, or \code{"i1resid"}.}
+\item{design}{Optional non-formula residual design for \code{i0resid} and \code{i1resid}:
+a character vector of column names in \code{data} (an intercept is prepended automatically),
+an unlabeled numeric matrix, or a numeric data frame / labeled matrix matched by row names to \code{data}. When supplied, \code{formula} names the response column.}
 \item{q}{The number of low-frequency spatial directions (\code{NULL} selects optimal \code{q} automatically in \code{svptest} and \code{svpscale}).}
 \item{nrep}{Requested simulation draws. Defaults to 100,000 (minimum 500 when fitting multipliers in \code{svpscale}) or the width of the supplied draw matrix.}
 \item{nrep_tune}{Optional tuning draw count when seeding diagnostics in the core.}
@@ -163,7 +171,7 @@ SPUR diagnostics and returns both the levels SCPC fit and the no-intercept
 LBM-GLS transformed SCPC fit; \code{spurtransform} evaluates formula terms or
 variable names on complete cases and returns the augmented data frame;
 \code{spurhalflife} returns half-life confidence intervals and matrices of confidence
-components with units and normalization using spec 0.7.0;
+components with units and normalization using spec 0.8.0;
 \code{spurhalflife_point} returns point-null test exceedance counts, p-values, and
 acceptance indicators; \code{svptest} returns the \enc{Müller}{Muller}--Watson (2025)
 coefficient stability test statistics, p-values, critical values, selected

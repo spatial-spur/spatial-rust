@@ -450,7 +450,8 @@ fn build_scpc_result_dict<'py>(
 /// take place inside the same native call as inference.
 #[pyfunction]
 #[pyo3(signature = (coords, coef, bread, scores, avc, *, inference, method,
-    design=None, instruments=None, direction_design=None, cluster_id=None, fe_id=None,
+    design=None, instruments=None, direction_design=None, weights=None,
+    residuals=None, full_coef=None, weight_benchmark="both", cluster_id=None, fe_id=None,
     residualizer=None, latlong=false, cvs=false, nthreads=None, seed=None,
     landmarks=1000, samples=20, cv_tolerance=0.001))]
 #[allow(clippy::too_many_arguments)]
@@ -458,14 +459,18 @@ fn run_model_scpc<'py>(
     py: Python<'py>,
     coords: &Bound<'py, PyAny>,
     coef: &Bound<'py, PyAny>,
-    bread: &Bound<'py, PyAny>,
-    scores: &Bound<'py, PyAny>,
+    bread: Option<Bound<'py, PyAny>>,
+    scores: Option<Bound<'py, PyAny>>,
     #[pyo3(from_py_with = "extract_f64")] avc: f64,
     inference: &str,
     method: &str,
     design: Option<Bound<'py, PyAny>>,
     instruments: Option<Bound<'py, PyAny>>,
     direction_design: Option<Bound<'py, PyAny>>,
+    weights: Option<Bound<'py, PyAny>>,
+    residuals: Option<Bound<'py, PyAny>>,
+    full_coef: Option<Bound<'py, PyAny>>,
+    weight_benchmark: &str,
     cluster_id: Option<Bound<'py, PyAny>>,
     fe_id: Option<Bound<'py, PyAny>>,
     residualizer: Option<PyObject>,
@@ -479,9 +484,14 @@ fn run_model_scpc<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     use spatial_core::{
         run_fitted_scpc, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
+        WeightBenchmark, WlsInputs,
     };
+    let benchmark = WeightBenchmark::parse(weight_benchmark).ok_or_else(|| {
+        PyValueError::new_err("weight_benchmark must be 'both', 'raw', or 'precision'")
+    })?;
     let inference = match inference {
         "conditional_ols" => ScpcInference::ConditionalOls,
+        "conditional_wls" => ScpcInference::ConditionalWls(benchmark),
         "conditional_2sls" => ScpcInference::ConditionalTwoStageLeastSquares,
         "unconditional" => ScpcInference::Unconditional,
         _ => return Err(PyValueError::new_err("unknown SCPC inference procedure")),
@@ -513,22 +523,79 @@ fn run_model_scpc<'py>(
     let (coords, n_sites, d, metric) = input.coords(coords, latlong)?;
     let coefficients = input.vector(coef, "coef")?;
     let k = coefficients.len();
-    let (scores, n_obs, n_scores) = input.matrix(scores, "scores")?;
-    let (bread, rows, cols) = input.matrix(bread, "bread")?;
-    if k == 0 || n_scores < k || (rows, cols) != (k, n_scores) {
-        return Err(PyValueError::new_err(
-            "scores, bread, coefficients and coordinates have incompatible dimensions",
-        ));
-    }
     let cluster_ids = cluster_id
         .as_ref()
         .map(|x| input.indices(x, n_sites, "cluster_id", "sites"))
         .transpose()?;
-    if cluster_ids.as_ref().map_or(n_sites, Vec::len) != n_obs {
-        return Err(PyValueError::new_err(
-            "scores must have one row per model observation",
-        ));
-    }
+    let n_obs = cluster_ids.as_ref().map_or(n_sites, Vec::len);
+    let weights = weights
+        .as_ref()
+        .map(|x| input.vector(x, "weights"))
+        .transpose()?;
+    let residuals = residuals
+        .as_ref()
+        .map(|x| input.vector(x, "residuals"))
+        .transpose()?;
+    let full_coefficients = full_coef
+        .as_ref()
+        .map(|x| input.vector(x, "full_coef"))
+        .transpose()?;
+    let (bread, scores, design, design_cols, n_scores) = if let Some(ref w) = weights {
+        if bread.is_some() || scores.is_some() {
+            return Err(PyValueError::new_err(
+                "WLS SCPC takes design, weights, and residuals without bread or scores",
+            ));
+        }
+        let Some(design_obj) = design else {
+            return Err(PyValueError::new_err("WLS SCPC requires the fitted design"));
+        };
+        let (design_data, rows, cols) = input.matrix(&design_obj, "design")?;
+        if rows != n_obs || cols == 0 || k == 0 || cols < k {
+            return Err(PyValueError::new_err(
+                "design, coefficients and coordinates have incompatible dimensions",
+            ));
+        }
+        if w.len() != n_obs
+            || residuals.as_ref().is_none_or(|r| r.len() != n_obs)
+            || full_coefficients.as_ref().is_none_or(|c| c.len() != cols)
+        {
+            return Err(PyValueError::new_err(
+                "weights, residuals, and full_coef dimensions do not match the WLS design",
+            ));
+        }
+        (Vec::new(), Vec::new(), Some(design_data), cols, cols)
+    } else {
+        if residuals.is_some() || full_coefficients.is_some() {
+            return Err(PyValueError::new_err(
+                "residuals and full_coef are only used with weighted SCPC",
+            ));
+        }
+        let (Some(bread_obj), Some(scores_obj)) = (bread, scores) else {
+            return Err(PyValueError::new_err(
+                "unweighted SCPC requires bread and scores matrices",
+            ));
+        };
+        let (scores_data, s_rows, n_scores) = input.matrix(&scores_obj, "scores")?;
+        let (bread_data, b_rows, b_cols) = input.matrix(&bread_obj, "bread")?;
+        if k == 0 || n_scores < k || (b_rows, b_cols) != (k, n_scores) || s_rows != n_obs {
+            return Err(PyValueError::new_err(
+                "scores, bread, coefficients and coordinates have incompatible dimensions",
+            ));
+        }
+        let (design_data, design_cols) = match design {
+            Some(value) => {
+                let (data, rows, cols) = input.matrix(&value, "design")?;
+                if rows != n_obs || cols == 0 {
+                    return Err(PyValueError::new_err(
+                        "design must have one row per observation and at least one column",
+                    ));
+                }
+                (Some(data), cols)
+            }
+            None => (None, 0),
+        };
+        (bread_data, scores_data, design_data, design_cols, n_scores)
+    };
     let fixed_effects = fe_id
         .as_ref()
         .map(|x| input.indices(x, n_obs, "fe_id", "observations"))
@@ -551,7 +618,6 @@ fn run_model_scpc<'py>(
             }
             Ok((Some(data), cols))
         };
-    let (design, design_cols) = read_design(design, "design")?;
     let (instruments, instrument_cols) = read_design(instruments, "instruments")?;
     let (direction_design, direction_cols) = read_design(direction_design, "direction_design")?;
     if (direction_design.is_some() && direction_cols != n_scores)
@@ -562,6 +628,14 @@ fn run_model_scpc<'py>(
             "conditional model matrices have incompatible dimensions",
         ));
     }
+    let wls = match (&weights, &residuals, &full_coefficients) {
+        (Some(w), Some(r), Some(fc)) => Some(WlsInputs {
+            weights: w.as_slice(),
+            residuals: r.as_slice(),
+            full_coefficients: fc.as_slice(),
+        }),
+        _ => None,
+    };
     let callback_err = std::sync::Mutex::new(None);
     let output_result = allow_threads_checked(py, || {
         let project = |values: &mut [f64], width| {
@@ -605,6 +679,7 @@ fn run_model_scpc<'py>(
                 direction_design: direction_design.as_deref(),
                 cluster_ids: cluster_ids.as_deref(),
                 fixed_effects: fixed_effects.as_deref(),
+                wls,
             },
             &coords,
             d,
@@ -918,18 +993,23 @@ fn run_spur_test_impl<'py>(
     tuning_draws: Option<&Bound<'py, PyAny>>,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
+    cluster_id: Option<&Bound<'py, PyAny>>,
     x_in: Option<&Bound<'py, PyAny>>,
     is_i0: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let nthreads_usize = parse_nthreads(nthreads)?;
     let input = NumpyInput::new(py)?;
-    let (coords_vec, n, d, metric) = input.coords(coords, latlong)?;
-    let (y_vec, n_y, _) = input.responses(y, n, "y")?;
+    let (coords_vec, n_sites, d, metric) = input.coords(coords, latlong)?;
+    let cluster_ids = cluster_id
+        .map(|cid| input.indices(cid, n_sites, "cluster_id", "sites"))
+        .transpose()?;
+    let n_obs = cluster_ids.as_ref().map_or(n_sites, Vec::len);
+    let (y_vec, n_y, _) = input.responses(y, n_obs, "y")?;
     let py_draws = resolve_py_spur_draws(&input, q, nrep, nrep_tune, seed, draws, tuning_draws)?;
     let (x_vec, k_x) = match x_in {
         Some(x_obj) => {
             let (xv, xr, xc) = input.matrix(x_obj, "x_in")?;
-            check_rows(xr, n, "x_in rows")?;
+            check_rows(xr, n_obs, "x_in rows")?;
             (Some(xv), xc)
         }
         None => (None, 0),
@@ -937,13 +1017,14 @@ fn run_spur_test_impl<'py>(
 
     let req = SpurRequest {
         coords: &coords_vec,
-        n,
+        n: n_obs,
         d,
         metric,
         y: &y_vec,
         n_y,
         x_in: x_vec.as_deref(),
         k_x,
+        cluster_id: cluster_ids.as_deref(),
         draws: py_draws.as_borrowed(),
         q,
         nthreads: nthreads_usize,
@@ -974,7 +1055,7 @@ fn run_spur_test_impl<'py>(
 macro_rules! py_spur_test_fn {
     ($fn_name:ident($($x:ident)?), $is_i0:expr, $design:expr) => {
         #[pyfunction]
-        #[pyo3(signature = (coords, y, $($x,)? q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
+        #[pyo3(signature = (coords, y, $($x,)? q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None, cluster_id = None))]
         #[allow(clippy::too_many_arguments)]
         fn $fn_name<'py>(
             py: Python<'py>,
@@ -989,6 +1070,7 @@ macro_rules! py_spur_test_fn {
             tuning_draws: Option<Bound<'py, PyAny>>,
             latlong: bool,
             nthreads: Option<Bound<'py, PyAny>>,
+            cluster_id: Option<Bound<'py, PyAny>>,
         ) -> PyResult<Bound<'py, PyDict>> {
             run_spur_test_impl(
                 py,
@@ -1002,6 +1084,7 @@ macro_rules! py_spur_test_fn {
                 tuning_draws.as_ref(),
                 latlong,
                 nthreads,
+                cluster_id.as_ref(),
                 $design,
                 $is_i0,
             )
@@ -1026,19 +1109,26 @@ fn parse_hl_inputs<'py>(
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
     level: f64,
+    cluster_id: Option<Bound<'py, PyAny>>,
 ) -> PyResult<OwnedSpurHalfLifeRequest> {
     let nthreads = parse_nthreads(nthreads)?;
     let input = NumpyInput::new(py)?;
-    let (coords, n, d, metric) = input.coords(coords, latlong)?;
+    let (coords, n_sites, d, metric) = input.coords(coords, latlong)?;
+    let cluster_ids = cluster_id
+        .as_ref()
+        .map(|cid| input.indices(cid, n_sites, "cluster_id", "sites"))
+        .transpose()?;
+    let n_obs = cluster_ids.as_ref().map_or(n_sites, Vec::len);
     let y = input.vector(y, "y")?;
-    check_rows(y.len(), n, "y length")?;
+    check_rows(y.len(), n_obs, "y length")?;
     let draws = resolve_py_halflife_draws(&input, q, nrep, seed, draws.as_ref())?;
     Ok(OwnedSpurHalfLifeRequest {
         coords,
-        n,
+        n: n_obs,
         d,
         metric,
         y,
+        cluster_id: cluster_ids,
         draws,
         q,
         level,
@@ -1047,7 +1137,7 @@ fn parse_hl_inputs<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, y, q, nrep = None, seed = None, draws = None, level = 0.95, normdist = true, latlong = false, nthreads = None))]
+#[pyo3(signature = (coords, y, q, nrep = None, seed = None, draws = None, level = 0.95, normdist = true, latlong = false, nthreads = None, cluster_id = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_spur_halflife<'py>(
     py: Python<'py>,
@@ -1061,16 +1151,17 @@ fn run_spur_halflife<'py>(
     normdist: bool,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
+    cluster_id: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let request = parse_hl_inputs(
-        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level,
+        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level, cluster_id,
     )?;
     let output = allow_threads_checked(py, || request.confidence_set())?.map_err(map_core_err)?;
     build_spur_halflife_dict(py, output, normdist)
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, y, q, h0, normdist = true, nrep = None, seed = None, draws = None, level = 0.95, latlong = false, nthreads = None))]
+#[pyo3(signature = (coords, y, q, h0, normdist = true, nrep = None, seed = None, draws = None, level = 0.95, latlong = false, nthreads = None, cluster_id = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_spur_halflife_point<'py>(
     py: Python<'py>,
@@ -1085,9 +1176,10 @@ fn run_spur_halflife_point<'py>(
     #[pyo3(from_py_with = "extract_f64")] level: f64,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
+    cluster_id: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let request = parse_hl_inputs(
-        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level,
+        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level, cluster_id,
     )?;
     let output =
         allow_threads_checked(py, || request.test_point(h0, normdist))?.map_err(map_core_err)?;

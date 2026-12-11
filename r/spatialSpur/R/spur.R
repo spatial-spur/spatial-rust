@@ -109,6 +109,33 @@
   .read_coordinates(data, .coordinate_columns(lon, lat, coords_euclidean), !is.null(lon))
 }
 
+.spur_sites <- function(data, sample, row_idx, lon, lat, coords_euclidean, cluster) {
+  coords <- .spur_coords(sample, lon, lat, coords_euclidean)
+  rows <- rownames(sample)
+  if (is.null(rows)) rows <- as.character(seq_len(nrow(sample)))
+  group <- NULL
+  if (!is.null(cluster)) {
+    if (is.character(cluster) && length(cluster) == 1L && is.null(dim(cluster))) {
+      if (is.na(cluster) || !cluster %in% names(sample)) {
+        stop("Spatial cluster column '", cluster, "' is missing", call. = FALSE)
+      }
+      group <- sample[[cluster]]
+    } else {
+      if (!is.null(dim(cluster))) {
+        stop("Supply one nonmissing cluster label per observation", call. = FALSE)
+      }
+      if (length(cluster) == nrow(data)) {
+        group <- cluster[row_idx]
+      } else if (length(cluster) == nrow(sample)) {
+        group <- cluster
+      } else {
+        stop("Supply one nonmissing cluster label per observation", call. = FALSE)
+      }
+    }
+  }
+  .make_sites(coords, rows, group)
+}
+
 .response <- function(data, name) {
   values <- data[[name]]
   if (!is.numeric(values) || !is.null(dim(values)) || any(!is.finite(values))) {
@@ -130,7 +157,7 @@
   as.character(lhs)
 }
 
-.spur_fit <- function(formula, data) {
+.spur_fit <- function(formula, data, require_full_rank = TRUE) {
   .require_data_frame(data)
   formula <- stats::as.formula(formula)
   if (.has_offset(formula, data)) stop("SPUR does not support a regression offset", call. = FALSE)
@@ -139,14 +166,78 @@
   if (!is.numeric(model$y) || !is.null(dim(model$y)) || any(!is.finite(model$y))) {
     stop("SPUR requires one finite numeric response", call. = FALSE)
   }
-  .coefficient_bread(x, colnames(x))
+  if (require_full_rank) {
+    .coefficient_bread(x, colnames(x))
+  }
+  idx <- match(rownames(x), rownames(data))
   list(model = model, x = x, y = as.double(model$y),
-       sample = data[match(rownames(x), rownames(data)), , drop = FALSE])
+       sample = data[idx, , drop = FALSE], row_idx = idx)
 }
 
-.diagnostic <- function(out, type, rows, simulation, longitude, execution) {
-  structure(c(out, list(test = type), if (!is.null(rows)) list(observations = rows),
-    list(n_obs = length(rows), n_sites = length(rows),
+.explicit_design <- function(formula, design, data) {
+  if (!is.character(formula) || length(formula) != 1L || is.na(formula) ||
+      !nzchar(trimws(formula)) || grepl("~", formula, fixed = TRUE)) {
+    stop("When design is supplied, pass the response column name without '~'", call. = FALSE)
+  }
+  y <- .response(data, trimws(formula))
+  labeled <- FALSE
+  design_rows <- NULL
+  if (is.character(design) && is.null(dim(design))) {
+    col_names <- unname(design)
+    if (anyNA(col_names) || any(!nzchar(col_names))) {
+      stop("design column names must be nonempty strings", call. = FALSE)
+    }
+    missing <- setdiff(col_names, names(data))
+    if (length(missing)) {
+      stop("Design column '", missing[1L], "' is missing", call. = FALSE)
+    }
+    cols <- lapply(col_names, function(name) {
+      col <- data[[name]]
+      if (!is.numeric(col) || !is.null(dim(col)) || any(!is.finite(col))) {
+        stop("Design column '", name, "' must be finite and numeric", call. = FALSE)
+      }
+      as.double(col)
+    })
+    x <- do.call(cbind, c(list(rep(1, nrow(data))), cols))
+  } else if (is.matrix(design)) {
+    x <- .real_matrix(design, "Residual design")
+    labeled <- !is.null(rownames(design))
+    design_rows <- rownames(design)
+  } else if (is.data.frame(design)) {
+    if (ncol(design) == 0L || any(!vapply(design, function(v) is.numeric(v) && is.null(dim(v)), logical(1)))) {
+      stop("Residual design must contain only finite numeric columns", call. = FALSE)
+    }
+    x <- .real_matrix(as.matrix(design), "Residual design")
+    labeled <- TRUE
+    design_rows <- rownames(design)
+  } else {
+    stop("design must be column names, a numeric matrix, or a numeric data frame", call. = FALSE)
+  }
+  if (nrow(x) != nrow(data)) {
+    stop("design rows must match data rows", call. = FALSE)
+  }
+  if (labeled) {
+    if (anyNA(rownames(data)) || anyNA(design_rows) ||
+        anyDuplicated(rownames(data)) || anyDuplicated(design_rows)) {
+      stop("Residual design row names do not match data row names", call. = FALSE)
+    }
+    if (!identical(design_rows, rownames(data))) {
+      idx <- match(rownames(data), design_rows)
+      if (anyNA(idx)) {
+        stop("Residual design row names do not match data row names", call. = FALSE)
+      }
+      x <- x[idx, , drop = FALSE]
+    }
+  }
+  list(x = x, y = y, sample = data, row_idx = seq_len(nrow(data)))
+}
+
+.diagnostic <- function(out, type, rows, simulation, longitude, execution,
+                        n_sites = length(rows), sites = NULL) {
+  structure(c(out, list(test = type),
+    if (!is.null(rows)) list(observations = rows),
+    if (!is.null(sites)) list(sites = sites),
+    list(n_obs = length(rows), n_sites = n_sites,
          coordinate_units = if (longitude) "meters" else "coordinate units",
          normalization = "sample diameter", statistic_normalization = "unit_trace",
          simulation = simulation, execution = execution, backend = "rust")),
@@ -168,38 +259,51 @@ summary.spatial_spur_test <- function(object, ...) {
 
 spurtest <- function(formula, data, test, lon = NULL, lat = NULL, coords_euclidean = NULL,
                      q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, backend = NULL,
-                     nthreads = NULL, draws = NULL, tuning_draws = NULL) {
+                     nthreads = NULL, draws = NULL, tuning_draws = NULL, design = NULL,
+                     cluster = NULL) {
   test <- match.arg(test, c("i0", "i1", "i0resid", "i1resid"))
   .require_data_frame(data)
   execution <- .execution(backend, nthreads)
   residual <- endsWith(test, "resid")
   if (residual) {
-    fit <- .spur_fit(formula, data)
+    fit <- if (!is.null(design)) {
+      .explicit_design(formula, design, data)
+    } else {
+      .spur_fit(formula, data, require_full_rank = FALSE)
+    }
     sample <- fit$sample
+    row_idx <- fit$row_idx
     y <- fit$y
   } else {
+    if (!is.null(design)) {
+      stop("design is only supported for residual tests (i0resid, i1resid)", call. = FALSE)
+    }
     sample <- data
+    row_idx <- seq_len(nrow(data))
     y <- .response(sample, .levels_name(formula))
   }
-  coords <- .spur_coords(sample, lon, lat, coords_euclidean)
-  q <- .integer_option(q, "q", 2, nrow(sample) - if (residual) ncol(fit$x) else 1L)
+  sites <- .spur_sites(data, sample, row_idx, lon, lat, coords_euclidean, cluster)
+  n_sites <- nrow(sites$coords)
+  q <- .integer_option(q, "q", 2, n_sites - 1L)
   sim <- .draw_blocks(q, nrep, nrep_tune, seed, draws, tuning_draws, TRUE, execution$rng_id)
   y_mat <- matrix(y, ncol = 1L)
   latlong <- !is.null(lon)
+  cluster_id <- if (is.null(sites$group)) NULL else as.integer(sites$group - 1L)
   out <- .handle_native_result(switch(test,
-    i0 = .Call(wrap__rust_run_spur_i0, coords, latlong, y_mat, as.integer(q),
+    i0 = .Call(wrap__rust_run_spur_i0, sites$coords, latlong, y_mat, as.integer(q),
                sim$nrep, sim$nrep_tune, sim$seed, sim$draws, sim$tuning_draws,
-               execution$nthreads_requested),
-    i1 = .Call(wrap__rust_run_spur_i1, coords, latlong, y_mat, as.integer(q),
+               execution$nthreads_requested, cluster_id),
+    i1 = .Call(wrap__rust_run_spur_i1, sites$coords, latlong, y_mat, as.integer(q),
                sim$nrep, sim$nrep_tune, sim$seed, sim$draws, sim$tuning_draws,
-               execution$nthreads_requested),
-    i0resid = .Call(wrap__rust_run_spur_i0_resid, coords, latlong, y_mat, fit$x, as.integer(q),
+               execution$nthreads_requested, cluster_id),
+    i0resid = .Call(wrap__rust_run_spur_i0_resid, sites$coords, latlong, y_mat, fit$x, as.integer(q),
                     sim$nrep, sim$nrep_tune, sim$seed, sim$draws, sim$tuning_draws,
-                    execution$nthreads_requested),
-    i1resid = .Call(wrap__rust_run_spur_i1_resid, coords, latlong, y_mat, fit$x, as.integer(q),
+                    execution$nthreads_requested, cluster_id),
+    i1resid = .Call(wrap__rust_run_spur_i1_resid, sites$coords, latlong, y_mat, fit$x, as.integer(q),
                     sim$nrep, sim$nrep_tune, sim$seed, sim$draws, sim$tuning_draws,
-                    execution$nthreads_requested)))
-  res <- .diagnostic(out, test, rownames(sample), sim$simulation, latlong, execution)
+                    execution$nthreads_requested, cluster_id)))
+  res <- .diagnostic(out, test, rownames(sample), sim$simulation, latlong, execution,
+                     n_sites = n_sites, sites = sites$ids)
   .warn_spur_inference(q, sim$simulation$inference_draws, setNames(list(res), test))
   res
 }
@@ -211,25 +315,27 @@ spurtest_i1resid <- function(formula, data, ...) spurtest(formula, data, "i1resi
 
 spurhalflife <- function(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
                          q = 15, nrep = NULL, level = 95, normdist = FALSE, seed = 42,
-                         backend = NULL, nthreads = NULL, draws = NULL) {
+                         backend = NULL, nthreads = NULL, draws = NULL, cluster = NULL) {
   .require_data_frame(data)
   normdist <- .scalar_logical(normdist, "normdist")
   execution <- .execution(backend, nthreads)
-  q <- .integer_option(q, "q", 2, min(100L, nrow(data) - 1L))
   level <- .scalar_double(level, "level", gt = 0, lt = 100)
   geographic <- !is.null(lon)
-  coords <- .spur_coords(data, lon, lat, coords_euclidean)
+  sites <- .spur_sites(data, data, seq_len(nrow(data)), lon, lat, coords_euclidean, cluster)
+  n_sites <- nrow(sites$coords)
+  q <- .integer_option(q, "q", 2, min(100L, n_sites - 1L))
   y <- .response(data, .levels_name(formula))
   sim <- .draw_blocks(q, nrep, NULL, seed, draws, NULL, FALSE, execution$rng_id)
+  cluster_id <- if (is.null(sites$group)) NULL else as.integer(sites$group - 1L)
   out <- .handle_native_result(.Call(wrap__rust_run_spur_halflife,
-    coords, geographic, y, as.integer(q), sim$nrep, sim$seed, sim$draws,
-    level / 100, normdist, execution$nthreads_requested))
+    sites$coords, geographic, y, as.integer(q), sim$nrep, sim$seed, sim$draws,
+    level / 100, normdist, execution$nthreads_requested, cluster_id))
   .warn_spur_inference(q, sim$simulation$inference_draws, level = level,
                        all_directions = out$all_directions, advisories = out$advisories)
   colnames(out$components) <- c("lower", "upper")
   metadata <- list(level = level, normdist = normdist, normalization = "sample diameter",
-    simulation = sim$simulation, observations = rownames(data), n_obs = nrow(data),
-    n_sites = nrow(data), backend = "rust", execution = execution)
+    simulation = sim$simulation, observations = rownames(data), sites = sites$ids,
+    n_obs = nrow(data), n_sites = n_sites, backend = "rust", execution = execution)
   if (is.null(metadata$observations)) metadata$observations <- NULL
   out[names(metadata)] <- metadata
   structure(out, class = "spatial_spur_halflife")
@@ -260,24 +366,27 @@ print.spatial_spur_halflife <- function(x, ...) {
 
 spurhalflife_point <- function(formula, data, h0, lon = NULL, lat = NULL, coords_euclidean = NULL,
                                q = 15, nrep = NULL, level = 95, normdist = FALSE, seed = 42,
-                               backend = NULL, nthreads = NULL, draws = NULL) {
+                               backend = NULL, nthreads = NULL, draws = NULL, cluster = NULL) {
   .require_data_frame(data)
   normdist <- .scalar_logical(normdist, "normdist")
   if (!is.numeric(h0) || is.logical(h0) || length(h0) != 1L || is.na(h0) || h0 < 0) {
     stop("h0 must be a non-negative real scalar in [0, Inf]", call. = FALSE)
   }
   execution <- .execution(backend, nthreads)
-  q <- .integer_option(q, "q", 2, min(100L, nrow(data) - 1L))
   level <- .scalar_double(level, "level", gt = 0, lt = 100)
   geographic <- !is.null(lon)
-  coords <- .spur_coords(data, lon, lat, coords_euclidean)
+  sites <- .spur_sites(data, data, seq_len(nrow(data)), lon, lat, coords_euclidean, cluster)
+  n_sites <- nrow(sites$coords)
+  q <- .integer_option(q, "q", 2, min(100L, n_sites - 1L))
   y <- .response(data, .levels_name(formula))
   sim <- .draw_blocks(q, nrep, NULL, seed, draws, NULL, FALSE, execution$rng_id)
+  cluster_id <- if (is.null(sites$group)) NULL else as.integer(sites$group - 1L)
   out <- .handle_native_result(.Call(wrap__rust_run_spur_halflife_point,
-    coords, geographic, y, as.integer(q), sim$nrep, sim$seed, sim$draws,
-    as.double(h0), normdist, level / 100, execution$nthreads_requested))
+    sites$coords, geographic, y, as.integer(q), sim$nrep, sim$seed, sim$draws,
+    as.double(h0), normdist, level / 100, execution$nthreads_requested, cluster_id))
   metadata <- list(level = level, normdist = normdist, simulation = sim$simulation,
-    observations = rownames(data), backend = "rust", execution = execution)
+    observations = rownames(data), sites = sites$ids, n_obs = nrow(data),
+    n_sites = n_sites, backend = "rust", execution = execution)
   if (is.null(metadata$observations)) metadata$observations <- NULL
   out[names(metadata)] <- metadata
   structure(out, class = "spatial_spur_halflife_point")

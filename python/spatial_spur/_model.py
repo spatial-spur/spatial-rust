@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
-from statsmodels.regression.linear_model import OLS
+from statsmodels.regression.linear_model import OLS, WLS
 
 FloatMatrix = NDArray[np.float64]
 RANK_TOLERANCE = 1e-10
@@ -20,14 +20,16 @@ class Fit:
     estimates: FloatMatrix
     design: FloatMatrix
     instruments: FloatMatrix | None
-    scores: FloatMatrix
-    bread: FloatMatrix
+    scores: FloatMatrix | None
+    bread: FloatMatrix | None
     labels: pd.Index | None
     frame: pd.DataFrame | None
     host: str
     fe_id: NDArray[np.int64] | None = None
     residualize: Callable[[FloatMatrix], FloatMatrix] | None = None
     direction: FloatMatrix | None = None
+    weights: FloatMatrix | None = None
+    residuals: FloatMatrix | None = None
 
 
 @dataclass(frozen=True)
@@ -41,7 +43,7 @@ class Sites:
 
 def numeric_matrix(values: Any, name: str, *, width: int | None = None) -> FloatMatrix:
     if isinstance(values, pd.DataFrame):
-        if not all(is_real_numeric_dtype(values[col]) for col in values.columns):
+        if not all(is_real_numeric_dtype(dt) for dt in values.dtypes):
             raise TypeError(f"{name} must contain real numeric values")
         matrix = values.to_numpy(dtype=float, na_value=np.nan)
     else:
@@ -79,13 +81,31 @@ def is_real_numeric_dtype(values: Any) -> bool:
     )
 
 
+def _is_missing_label(value: Any) -> bool:
+    if isinstance(value, tuple):
+        return any(_is_missing_label(item) for item in value)
+    missing = pd.isna(value)
+    return bool(missing) if np.ndim(missing) == 0 else bool(np.any(missing))
+
+
 def factor_codes(values: Sequence, name: str) -> tuple[NDArray[np.int64], pd.Index]:
     if np.ndim(values) != 1:
         raise ValueError(f"{name} must be a one-dimensional vector of site labels")
-    codes, levels = pd.factorize(values if isinstance(values, pd.Series) else pd.Index(values))
-    if (codes < 0).any():
+    target = values if isinstance(values, pd.Series) else pd.Index(values)
+    if isinstance(target, pd.MultiIndex) and _has_missing_labels(target):
         raise ValueError(f"{name} contains missing labels")
-    return codes.astype(np.int64, copy=False), pd.Index(levels)
+    codes, levels = pd.factorize(target)
+    levels_idx = pd.Index(levels)
+    check_items = levels_idx.dtype == object or (
+        isinstance(levels_idx, pd.CategoricalIndex) and levels_idx.categories.dtype == object
+    )
+    if (
+        (codes < 0).any()
+        or _has_missing_labels(levels_idx)
+        or (check_items and any(_is_missing_label(v) for v in levels_idx))
+    ):
+        raise ValueError(f"{name} contains missing labels")
+    return codes.astype(np.int64, copy=False), levels_idx
 
 
 def scaled_svd(x: FloatMatrix):
@@ -120,25 +140,52 @@ def fitted_directions(x: FloatMatrix, z: FloatMatrix | None) -> FloatMatrix:
 def _extract_statsmodels(model) -> Fit:
     base = model.model
     raw = getattr(model, "_results", model)
+    is_wls = type(base) is WLS
     if (
-        type(base) is not OLS
+        type(base) not in (OLS, WLS)
         or type(raw).__name__ not in {"RegressionResults", "OLSResults"}
         or getattr(model, "method", None) in {"elastic_net", "sqrt_lasso"}
     ):
-        raise ValueError("SCPC requires an unpenalized unweighted Statsmodels OLS fit")
+        raise ValueError("SCPC requires an unpenalized Statsmodels OLS or WLS fit")
     if getattr(base, "offset", None) is not None or getattr(base, "exposure", None) is not None:
         raise ValueError("SCPC does not support regression offsets")
     for attr in ("freq_weights", "var_weights"):
         if getattr(base, attr, None) is not None:
-            raise ValueError("SCPC requires unweighted regression")
-    weights = getattr(base, "weights", None)
-    if weights is not None and not np.all(np.asarray(weights) == 1.0):
-        raise ValueError("SCPC requires unweighted regression")
+            raise ValueError("SCPC requires unweighted or analytic-weight WLS regression")
     names = tuple(base.exog_names)
     if not names:
         raise ValueError("SCPC requires at least one fitted regressor")
     x = numeric_matrix(base.exog, "Fitted design", width=len(names))
+    params = np.asarray(model.params, dtype=float)
+    if params.ndim != 1 or len(params) != len(names) or not np.isfinite(params).all():
+        raise ValueError("Fitted coefficients must be finite")
     residuals = np.asarray(model.resid, dtype=float)
+    if residuals.ndim != 1 or len(residuals) != len(x) or not np.isfinite(residuals).all():
+        raise ValueError("Fitted residuals must be finite")
+    bread: FloatMatrix | None = None
+    scores: FloatMatrix | None = None
+    weights_out: FloatMatrix | None = None
+    residuals_out: FloatMatrix | None = None
+    if is_wls:
+        raw_weights = getattr(base, "weights", None)
+        if raw_weights is None:
+            raise ValueError("SCPC WLS regression is missing observation weights")
+        w_raw = np.asarray(raw_weights)
+        if not is_real_numeric_dtype(w_raw):
+            raise ValueError("SCPC regression weights must be real numeric values")
+        w = w_raw.astype(float, copy=False)
+        if w.ndim == 0:
+            w = np.full(len(x), float(w), dtype=float)
+        if w.ndim != 1 or len(w) != len(x) or not np.isfinite(w).all() or not np.all(w > 0.0):
+            raise ValueError("SCPC regression weights must be finite and strictly positive")
+        weights_out = w
+        residuals_out = residuals
+    else:
+        weights = getattr(base, "weights", None)
+        if weights is not None and not np.all(np.asarray(weights) == 1.0):
+            raise ValueError("SCPC requires unweighted regression")
+        bread = coefficient_bread(x, names)
+        scores = x * residuals[:, None]
     data = base.data
     frame = getattr(data, "frame", None)
     labels = data.row_labels
@@ -150,15 +197,17 @@ def _extract_statsmodels(model) -> Fit:
         frame = None
     return Fit(
         names,
-        np.asarray(model.params, dtype=float),
+        params,
         x,
         None,
-        x * residuals[:, None],
-        coefficient_bread(x, names),
+        scores,
+        bread,
         labels,
         frame,
         "statsmodels",
         direction=x,
+        weights=weights_out,
+        residuals=residuals_out,
     )
 
 
@@ -252,11 +301,13 @@ def _extract_pyfixest(model) -> Fit:
 
 
 def extract_fit(model) -> Fit:
-    if type(getattr(model, "model", None)) is OLS and hasattr(model, "resid"):
+    if type(getattr(model, "model", None)) in (OLS, WLS) and hasattr(model, "resid"):
         return _extract_statsmodels(model)
     if type(model).__module__.startswith("pyfixest."):
         return _extract_pyfixest(model)
-    raise ValueError("SCPC supports unweighted Statsmodels OLS and PyFixest OLS or ordinary 2SLS")
+    raise ValueError(
+        "SCPC supports Statsmodels OLS or WLS and unweighted PyFixest OLS or ordinary 2SLS"
+    )
 
 
 def _has_missing_labels(labels: pd.Index) -> bool:

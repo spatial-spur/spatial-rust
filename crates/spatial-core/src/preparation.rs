@@ -1,12 +1,23 @@
 //! Regression-side preparation for exact and Nyström SCPC. All matrices are row-major.
 
-use crate::scpc_op::{run_scpc_prepared, Residualize, ScpcRequest};
+use crate::scpc_op::{run_scpc_prepared, ConditionalFamily, Residualize, ScpcRequest};
 use crate::{
     checked_len, linalg, nystrom::normalize_coords, AdvisoryFlags, CoreError, Metric, ScpcOutput,
 };
 
 const RANK_TOL: f64 = 1e-10;
 const RANK_WARNING_MULTIPLIER: f64 = 10.0;
+
+/// Observation-level weighted least squares inputs consolidated in the core.
+#[derive(Clone, Copy)]
+pub struct WlsInputs<'a> {
+    /// Strictly positive analytic/sampling weights (length `n_obs`).
+    pub weights: &'a [f64],
+    /// Fitted structural residuals `y - X beta` (length `n_obs`).
+    pub residuals: &'a [f64],
+    /// Full fitted coefficient vector (length `design_cols`).
+    pub full_coefficients: &'a [f64],
+}
 
 /// Inputs extracted from the fitted host model. All indices are zero-based.
 #[derive(Clone, Copy)]
@@ -17,11 +28,13 @@ pub struct ScpcPreparation<'a> {
     /// Estimates of the selected coefficients, in the order of the bread rows.
     pub coefficients: &'a [f64],
     /// Selected rows of the inverse total Hessian (k × n_scores), in fitted score order.
+    /// Must be empty when `wls` is `Some` (computed directly in equilibrated coordinates).
     pub bread: &'a [f64],
     /// Fitted score contribution for each observation (n_obs × n_scores).
+    /// Must be empty when `wls` is `Some` (computed directly in equilibrated coordinates).
     pub scores: &'a [f64],
     /// Actual regressor columns, including the fitted intercept, before FE absorption.
-    /// For IV these are the fitted structural regressors. Conditional inference requires them.
+    /// For IV these are the fitted structural regressors. Conditional inference and WLS require them.
     pub design: Option<&'a [f64]>,
     pub design_cols: usize,
     /// Full instrument design, including exogenous regressors and the fitted intercept.
@@ -33,6 +46,18 @@ pub struct ScpcPreparation<'a> {
     pub cluster_ids: Option<&'a [usize]>,
     /// One-way fixed effects; the same groups are applied later to spatial directions.
     pub fixed_effects: Option<&'a [usize]>,
+    /// Optional consolidated WLS inputs (weights, residuals, full coefficients).
+    pub wls: Option<WlsInputs<'a>>,
+}
+
+/// Owned conditional projection inputs for an additional calibration family (e.g. WLS envelope).
+#[derive(Debug)]
+pub struct ConditionalInputs {
+    pub xj: Vec<f64>,
+    pub xjs: Vec<f64>,
+    pub proj_u: Vec<f64>,
+    pub proj_v: Option<Vec<f64>>,
+    pub proj_rank: usize,
 }
 
 #[derive(Debug)]
@@ -41,10 +66,12 @@ pub struct PreparedScpcInputs {
     pub wj: Vec<f64>,
     pub xj: Option<Vec<f64>>,
     pub xjs: Option<Vec<f64>>,
-    /// Left and right projection factors, already transposed as required for IV.
+    /// Left and right projection factors, already transposed as required for IV or raw-error WLS.
     pub proj_u: Option<Vec<f64>>,
     pub proj_v: Option<Vec<f64>>,
     pub proj_rank: usize,
+    /// Optional secondary conditional benchmark (populated when WLS uses `WeightBenchmark::Both`).
+    pub extra_conditional: Option<ConditionalInputs>,
 }
 
 fn check_matrix(a: &[f64], rows: usize, cols: usize) -> Result<(), CoreError> {
@@ -75,8 +102,37 @@ impl ScpcPreparation<'_> {
             return Err(CoreError::invalid_input("invalid SCPC model dimensions"));
         }
         check_matrix(self.coefficients, 1, k)?;
-        check_matrix(self.bread, k, self.n_scores)?;
-        check_matrix(self.scores, self.n_obs, self.n_scores)?;
+        if let Some(wls) = self.wls {
+            if self.instruments.is_some()
+                || self.fixed_effects.is_some()
+                || self.direction_design.is_some()
+            {
+                return Err(CoreError::invalid_input(
+                    "weighted SCPC supports non-absorbed WLS fits only",
+                ));
+            }
+            if !self.bread.is_empty() || !self.scores.is_empty() {
+                return Err(CoreError::invalid_input(
+                    "WLS SCPC preparation takes design, weights, and residuals without host scores or bread",
+                ));
+            }
+            if self.design.is_none() || self.design_cols != self.n_scores {
+                return Err(CoreError::invalid_input(
+                    "WLS SCPC preparation requires the fitted design matrix",
+                ));
+            }
+            check_weights(wls.weights, self.n_obs)?;
+            check_matrix(wls.residuals, self.n_obs, 1)?;
+            check_matrix(wls.full_coefficients, 1, self.n_scores)?;
+            if self.coefficients != &wls.full_coefficients[..k] {
+                return Err(CoreError::invalid_input(
+                    "WLS selected coefficients must match the leading full_coefficients entries",
+                ));
+            }
+        } else {
+            check_matrix(self.bread, k, self.n_scores)?;
+            check_matrix(self.scores, self.n_obs, self.n_scores)?;
+        }
         if let Some(ids) = self.cluster_ids {
             if ids.len() != self.n_obs || ids.iter().any(|&g| g >= self.n_sites) {
                 return Err(CoreError::invalid_input("invalid SCPC cluster indices"));
@@ -136,6 +192,24 @@ impl ScpcPreparation<'_> {
         }
         Ok(())
     }
+}
+
+fn check_weights(weights: &[f64], n_obs: usize) -> Result<f64, CoreError> {
+    if weights.len() != n_obs {
+        return Err(CoreError::invalid_input(
+            "regression weights length does not match observation count",
+        ));
+    }
+    let mut max_w = 0.0_f64;
+    for &w in weights {
+        if !w.is_finite() || w <= 0.0 {
+            return Err(CoreError::invalid_input(
+                "regression weights must be finite and strictly positive",
+            ));
+        }
+        max_w = max_w.max(w);
+    }
+    Ok(max_w.sqrt())
 }
 
 /// Forward spacing within a binary64 binade, including the finite endpoint.
@@ -271,7 +345,7 @@ pub(crate) fn equilibrate(a: &mut [f64], cols: usize) -> Vec<f64> {
 pub(crate) struct ThinSvd {
     pub(crate) u: Vec<f64>,
     pub(crate) s: Vec<f64>,
-    vt: Vec<f64>,
+    pub(crate) vt: Vec<f64>,
 }
 
 pub(crate) fn thin_svd(
@@ -515,9 +589,9 @@ fn regression_scores_inner(
         }
         (fitted, csvd.vt, csvd.s, scales)
     } else {
-        let mut scaled = x.to_vec();
-        let scales = equilibrate(&mut scaled, columns);
-        let fit = thin_svd(&scaled, n, columns, true)?;
+        let mut x_scaled = x.to_vec();
+        let scales = equilibrate(&mut x_scaled, columns);
+        let fit = thin_svd(&x_scaled, n, columns, true)?;
         if fit.s[columns - 1] <= fit.s[0] * RANK_TOL || scales.contains(&0.0) {
             return Err(CoreError::invalid_input(
                 "fitted coefficients are not separately identified (rank-deficient design)",
@@ -527,7 +601,7 @@ fn regression_scores_inner(
     };
     for (row, s) in dual.chunks_exact_mut(columns).zip(singular_values) {
         for (v, scale) in row.iter_mut().zip(&scales) {
-            *v = (*v / s) / scale;
+            *v = (*v / s) / *scale;
         }
     }
     let bread = product(&dual, &dual, columns, columns, columns, true)?;
@@ -616,14 +690,278 @@ fn directions(
 
 /// Construct model influence values, conditional directions and projection factors.
 pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInputs, CoreError> {
-    prepare_scpc_inputs_with_rank_warning(req).map(|(inputs, _)| inputs)
+    prepare_scpc_inputs_with_rank_warning(req, true, WeightBenchmark::Both)
+        .map(|(inputs, _)| inputs)
+}
+
+fn prepare_wls_inputs(
+    req: ScpcPreparation<'_>,
+    wls: WlsInputs<'_>,
+    conditional: bool,
+    weight_benchmark: WeightBenchmark,
+) -> Result<(PreparedScpcInputs, bool), CoreError> {
+    let raw = req.design.expect("validated WLS design");
+    let rows = req.n_obs;
+    let p = req.design_cols;
+    let k = req.coefficients.len();
+    let sqrt_max_w = check_weights(wls.weights, rows)?;
+    let sqrt_w: Vec<f64> = wls.weights.iter().map(|&w| w.sqrt() / sqrt_max_w).collect();
+
+    // Two-stage column equilibration: scale X to [-1, 1], then equilibrate diag(sw) * X_unit
+    // so diag(sw) * X = X_tilde * diag(col_scale) without ever squaring into (X' W X)^{-1}.
+    let mut x_unit = raw.to_vec();
+    let sx = equilibrate(&mut x_unit, p);
+    let deficient = || {
+        CoreError::invalid_input(
+            "fitted coefficients are not separately identified (rank-deficient WLS design)",
+        )
+    };
+    if rows < p || sx.contains(&0.0) {
+        return Err(deficient());
+    }
+    let mut x_tilde = x_unit.clone();
+    for (row, &sw) in x_tilde.chunks_exact_mut(p).zip(&sqrt_w) {
+        for v in row {
+            *v *= sw;
+        }
+    }
+    let st = equilibrate(&mut x_tilde, p);
+    if st.contains(&0.0) {
+        return Err(deficient());
+    }
+    let col_scale: Vec<f64> = sx.iter().zip(&st).map(|(&a, &b)| a * b).collect();
+    if col_scale.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+        return Err(CoreError::invalid_input(
+            "WLS design column scales exceed the floating-point range",
+        ));
+    }
+
+    let svd = thin_svd(&x_tilde, rows, p, true)?;
+    let cutoff = RANK_TOL * svd.s[0];
+    if svd.s[p - 1] <= cutoff {
+        return Err(deficient());
+    }
+    let near_rank_cutoff = svd.s[p - 1] <= RANK_WARNING_MULTIPLIER * cutoff;
+
+    // Verify weighted normal equations U^T (sw * u) == 0 in u_max-normalized coordinates.
+    let u_raw_max = wls
+        .residuals
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    let u_tilde: Vec<f64> = wls
+        .residuals
+        .iter()
+        .zip(&sqrt_w)
+        .map(|(&u, &sw)| sw * u)
+        .collect();
+    let u_max = u_tilde.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !u_max.is_finite() || (u_raw_max > 0.0 && u_max == 0.0) {
+        return Err(CoreError::invalid_input(
+            "WLS residuals exceed the floating-point range",
+        ));
+    }
+    let u_scaled = if u_max > 0.0 {
+        let u_scaled: Vec<f64> = u_tilde.iter().map(|&v| v / u_max).collect();
+        let u_norm_scaled = linalg::norm_in_scaled_units(u_scaled.iter().copied(), 1.0);
+        let tbeta: Vec<f64> = wls
+            .full_coefficients
+            .iter()
+            .zip(&col_scale)
+            .map(|(&b, &s)| b * s)
+            .collect();
+        if tbeta.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::invalid_input(
+                "WLS fitted values exceed the floating-point range",
+            ));
+        }
+        let y_hat = product(&x_tilde, &tbeta, rows, p, 1, false)?;
+        let yh_max = y_hat.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if !yh_max.is_finite() {
+            return Err(CoreError::invalid_input(
+                "WLS fitted values exceed the floating-point range",
+            ));
+        }
+        let y_hat_norm_scaled = if yh_max > 0.0 {
+            (yh_max / u_max) * linalg::norm_in_scaled_units(y_hat.iter().copied(), yh_max)
+        } else {
+            0.0
+        };
+        let proj = product(&svd.u, &u_scaled, p, rows, 1, true)?;
+        let proj_scaled = proj.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let tol = 1e-6 * u_norm_scaled
+            + 64.0 * (rows as f64).sqrt() * f64::EPSILON * (y_hat_norm_scaled + u_norm_scaled);
+        if !proj_scaled.is_finite() || !tol.is_finite() || proj_scaled > tol {
+            return Err(CoreError::invalid_input(
+                "fitted WLS model does not satisfy the weighted normal equations",
+            ));
+        }
+        Some(u_scaled)
+    } else {
+        None
+    };
+
+    // Equilibrated factor A = U Sigma^{-1} V_{:,0..k}' (rows x k) is O(1) and unit-invariant:
+    //   influence:           wj[:, j] = (n_sites * u_max / col_scale[j]) * grouped(A[:, j] * u_scaled)
+    //   precision direction: xj_prec ~ A
+    //   raw direction:       xj_raw  ~ diag(sw) * A
+    let mut v_inv_s_k = vec![0.0_f64; p * k];
+    for (r, &s_val) in svd.s.iter().enumerate() {
+        let vt_row = &svd.vt[r * p..(r + 1) * p];
+        for j in 0..k {
+            v_inv_s_k[r * k + j] = vt_row[j] / s_val;
+        }
+    }
+    let a_mat = product(&svd.u, &v_inv_s_k, rows, p, k, false)?;
+    let wj = if let Some(u_scaled) = u_scaled {
+        let mut obs_infl = a_mat.clone();
+        for (row, &us) in obs_infl.chunks_exact_mut(k).zip(&u_scaled) {
+            for v in row {
+                *v *= us;
+            }
+        }
+        let mut wj = if let Some(ids) = req.cluster_ids {
+            let mut sums = crate::zeroed(&[req.n_sites, k], "grouped WLS influence")?;
+            linalg::add_grouped_rows(&obs_infl, ids, k, &mut sums);
+            sums
+        } else {
+            obs_infl
+        };
+        let n_sites = req.n_sites as f64;
+        for j in 0..k {
+            let factor = (u_max / col_scale[j]) * n_sites;
+            if !factor.is_finite() || factor == 0.0 {
+                return Err(CoreError::invalid_input(
+                    "SCPC model influence values exceed the floating-point range",
+                ));
+            }
+            for g in 0..req.n_sites {
+                wj[g * k + j] *= factor;
+            }
+        }
+        wj
+    } else {
+        vec![0.0_f64; checked_len(&[req.n_sites, k])?]
+    };
+    if wj.iter().any(|v| !v.is_finite()) {
+        return Err(CoreError::invalid_input(
+            "SCPC model influence values are non-finite",
+        ));
+    }
+
+    let mut out = PreparedScpcInputs {
+        wj,
+        xj: None,
+        xjs: None,
+        proj_u: None,
+        proj_v: None,
+        proj_rank: 0,
+        extra_conditional: None,
+    };
+    if !conditional {
+        return Ok((out, near_rank_cutoff));
+    }
+
+    let want_raw = matches!(
+        weight_benchmark,
+        WeightBenchmark::Raw | WeightBenchmark::Both
+    );
+    let want_prec = matches!(
+        weight_benchmark,
+        WeightBenchmark::Precision | WeightBenchmark::Both
+    );
+
+    let raw_family = if want_raw {
+        let mut xj_raw = a_mat.clone();
+        for (row, &sw) in xj_raw.chunks_exact_mut(k).zip(&sqrt_w) {
+            for v in row {
+                *v *= sw;
+            }
+        }
+        equilibrate(&mut xj_raw, k);
+        let xjs_raw = directions(&xj_raw, k, req.n_sites, req.cluster_ids)?;
+        // Oblique M_WLS' = I - (W'^{1/2} U)((X_unit / st) V Sigma^{-1})'.
+        let mut proj_u_raw = svd.u.clone();
+        for (row, &sw) in proj_u_raw.chunks_exact_mut(p).zip(&sqrt_w) {
+            for v in row {
+                *v *= sw;
+            }
+        }
+        let mut x_eq = x_unit;
+        for row in x_eq.chunks_exact_mut(p) {
+            for (v, &tsc) in row.iter_mut().zip(&st) {
+                *v /= tsc;
+            }
+        }
+        if x_eq.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::invalid_input(
+                "WLS raw-error conditional projection exceeded floating-point range",
+            ));
+        }
+        let mut v_inv_s = vec![0.0_f64; p * p];
+        for (r, &s_val) in svd.s.iter().enumerate() {
+            let vt_row = &svd.vt[r * p..(r + 1) * p];
+            for c in 0..p {
+                v_inv_s[c * p + r] = vt_row[c] / s_val;
+            }
+        }
+        let proj_v_raw = product(&x_eq, &v_inv_s, rows, p, p, false)?;
+        if proj_v_raw.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::invalid_input(
+                "WLS raw-error conditional projection exceeded floating-point range",
+            ));
+        }
+        Some(ConditionalInputs {
+            xj: xj_raw,
+            xjs: xjs_raw,
+            proj_u: proj_u_raw,
+            proj_v: Some(proj_v_raw),
+            proj_rank: p,
+        })
+    } else {
+        None
+    };
+
+    let prec_family = if want_prec {
+        let mut xj_prec = a_mat;
+        equilibrate(&mut xj_prec, k);
+        let xjs_prec = directions(&xj_prec, k, req.n_sites, req.cluster_ids)?;
+        Some(ConditionalInputs {
+            xj: xj_prec,
+            xjs: xjs_prec,
+            proj_u: svd.u,
+            proj_v: None,
+            proj_rank: p,
+        })
+    } else {
+        None
+    };
+
+    let (primary, secondary) = match (raw_family, prec_family) {
+        (Some(r), Some(pr)) => (r, Some(pr)),
+        (Some(r), None) => (r, None),
+        (None, Some(pr)) => (pr, None),
+        (None, None) => unreachable!(),
+    };
+    out.xj = Some(primary.xj);
+    out.xjs = Some(primary.xjs);
+    out.proj_u = Some(primary.proj_u);
+    out.proj_v = primary.proj_v;
+    out.proj_rank = primary.proj_rank;
+    out.extra_conditional = secondary;
+    Ok((out, near_rank_cutoff))
 }
 
 fn prepare_scpc_inputs_with_rank_warning(
     req: ScpcPreparation<'_>,
+    conditional: bool,
+    weight_benchmark: WeightBenchmark,
 ) -> Result<(PreparedScpcInputs, bool), CoreError> {
     crate::threads::check_native_process()?;
     req.validate()?;
+    if let Some(wls) = req.wls {
+        return prepare_wls_inputs(req, wls, conditional, weight_benchmark);
+    }
     let k = req.coefficients.len();
     let mut bread_t = vec![0.0; req.bread.len()];
     transpose::transpose(req.bread, &mut bread_t, req.n_scores, k);
@@ -653,12 +991,14 @@ fn prepare_scpc_inputs_with_rank_warning(
         proj_u: None,
         proj_v: None,
         proj_rank: 0,
+        extra_conditional: None,
     };
     let Some(raw) = req.design else {
         return Ok((out, false));
     };
     let rows = req.n_obs;
     let p = req.design_cols;
+
     let mut x = raw.to_vec();
     if let Some(ids) = req.fixed_effects {
         within(&mut x, p, ids, true)?;
@@ -743,10 +1083,34 @@ fn prepare_scpc_inputs_with_rank_warning(
     Ok((out, near_rank_cutoff))
 }
 
+/// Conditional error benchmark for weighted least squares (`ScpcInference::ConditionalWls`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WeightBenchmark {
+    /// Conservative worst-case envelope over both `Raw` and `Precision` conditional families.
+    #[default]
+    Both,
+    /// Structural level-error benchmark (`e = S_j eta`, oblique `M_WLS'`).
+    Raw,
+    /// Precision-weighted inverse-variance benchmark (`sqrt(w) * e = S_j eta`, symmetric `M_tilde`).
+    Precision,
+}
+
+impl WeightBenchmark {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "both" => Some(Self::Both),
+            "raw" => Some(Self::Raw),
+            "precision" => Some(Self::Precision),
+            _ => None,
+        }
+    }
+}
+
 /// Statistical procedure requested by the host adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScpcInference {
     ConditionalOls,
+    ConditionalWls(WeightBenchmark),
     ConditionalTwoStageLeastSquares,
     Unconditional,
 }
@@ -803,24 +1167,49 @@ pub fn run_fitted_scpc(
             "invalid SCPC coordinate dimensions",
         ));
     }
-    match options.inference {
+    if prep.wls.is_some()
+        && (prep.instruments.is_some()
+            || prep.fixed_effects.is_some()
+            || prep.direction_design.is_some()
+            || residualize.is_some())
+    {
+        return Err(CoreError::invalid_input(
+            "weighted SCPC supports non-absorbed WLS fits only",
+        ));
+    }
+    let (conditional, weight_benchmark) = match options.inference {
         ScpcInference::Unconditional => {
-            prep.design = None;
-            prep.design_cols = 0;
+            if prep.wls.is_none() {
+                prep.design = None;
+                prep.design_cols = 0;
+            }
             prep.instruments = None;
             prep.instrument_cols = 0;
             prep.direction_design = None;
             prep.fixed_effects = None;
+            (false, WeightBenchmark::Both)
         }
-        ScpcInference::ConditionalOls if prep.design.is_some() && prep.instruments.is_none() => {}
+        ScpcInference::ConditionalOls
+            if prep.design.is_some() && prep.instruments.is_none() && prep.wls.is_none() =>
+        {
+            (true, WeightBenchmark::Both)
+        }
+        ScpcInference::ConditionalWls(benchmark)
+            if prep.design.is_some() && prep.instruments.is_none() && prep.wls.is_some() =>
+        {
+            (true, benchmark)
+        }
         ScpcInference::ConditionalTwoStageLeastSquares
-            if prep.design.is_some() && prep.instruments.is_some() => {}
+            if prep.design.is_some() && prep.instruments.is_some() && prep.wls.is_none() =>
+        {
+            (true, WeightBenchmark::Both)
+        }
         _ => {
             return Err(CoreError::invalid_input(
                 "fitted design does not match the requested SCPC procedure",
             ))
         }
-    }
+    };
     if residualize.is_some() && (!within_design || prep.fixed_effects.is_some()) {
         return Err(CoreError::invalid_input(
             "host projection requires stored within-transformed matrices",
@@ -830,7 +1219,8 @@ pub fn run_fitted_scpc(
     if within_design {
         prep.fixed_effects = None;
     }
-    let (inputs, near_rank_cutoff) = prepare_scpc_inputs_with_rank_warning(prep)?;
+    let (inputs, near_rank_cutoff) =
+        prepare_scpc_inputs_with_rank_warning(prep, conditional, weight_benchmark)?;
     let add_rank_advisory = |mut out: ScpcOutput| {
         if near_rank_cutoff {
             out.advisory_flags
@@ -838,6 +1228,20 @@ pub fn run_fitted_scpc(
         }
         out
     };
+    let extra_cond: Vec<ConditionalFamily<'_>> = inputs
+        .extra_conditional
+        .as_ref()
+        .map(|alt| ConditionalFamily {
+            xj: &alt.xj,
+            xjs: &alt.xjs,
+            projection: Some((
+                &alt.proj_u,
+                alt.proj_v.as_deref().unwrap_or(&alt.proj_u),
+                alt.proj_rank,
+            )),
+        })
+        .into_iter()
+        .collect();
     let request = ScpcRequest {
         coords,
         n,
@@ -856,7 +1260,7 @@ pub fn run_fitted_scpc(
         options,
     };
     if options.geometry == ScpcGeometry::Exact {
-        return run_scpc_prepared(request, residualize).map(add_rank_advisory);
+        return run_scpc_prepared(request, residualize, &extra_cond).map(add_rank_advisory);
     }
     let (coords, perm) = normalize_coords(coords, n, d, metric)?;
     let wj: Vec<_> = perm
@@ -879,6 +1283,7 @@ pub fn run_fitted_scpc(
             ..request
         },
         residualize,
+        &extra_cond,
     )?;
     let width = out.q + 1;
     out.wfin = inverse
@@ -923,9 +1328,10 @@ mod tests {
                     direction_design: None,
                     cluster_ids: None,
                     fixed_effects: None,
+                    wls: None,
                 };
                 assert_eq!(
-                    prepare_scpc_inputs_with_rank_warning(req)
+                    prepare_scpc_inputs_with_rank_warning(req, true, WeightBenchmark::Both)
                         .ok()
                         .map(|(_, warning)| warning),
                     warning,
@@ -937,7 +1343,7 @@ mod tests {
                     ..req
                 };
                 assert_eq!(
-                    prepare_scpc_inputs_with_rank_warning(iv)
+                    prepare_scpc_inputs_with_rank_warning(iv, true, WeightBenchmark::Both)
                         .ok()
                         .map(|(_, warning)| warning),
                     warning,
@@ -1002,6 +1408,7 @@ mod tests {
             direction_design: None,
             cluster_ids: None,
             fixed_effects: None,
+            wls: None,
         };
         let fit = |prep| {
             let opts = ScpcOptions {
@@ -1050,6 +1457,7 @@ mod tests {
             direction_design: Some(&fitted),
             cluster_ids: Some(&[0, 0, 1, 1, 2, 2]),
             fixed_effects: Some(&fe),
+            wls: None,
         };
         let out = prepare_scpc_inputs(req).unwrap();
         assert_eq!(out.wj, [-6., 0., 6.]);
@@ -1090,6 +1498,7 @@ mod tests {
                 direction_design: None,
                 cluster_ids: None,
                 fixed_effects: None,
+                wls: None,
             };
             assert!(prepare_scpc_inputs(req)
                 .unwrap_err()
@@ -1116,6 +1525,7 @@ mod tests {
             direction_design: None,
             cluster_ids: None,
             fixed_effects: None,
+            wls: None,
         };
         for bad in [Some(0), Some(crate::threads::MAX_THREADS + 1)] {
             let opts = ScpcOptions {
@@ -1156,5 +1566,576 @@ mod tests {
         assert!(thin_svd(&[], 0, 2, false).is_err());
         assert!(thin_svd(&[], 2, 0, false).is_err());
         assert!(thin_svd(&[1.0, 2.0, 3.0], 2, 2, false).is_err());
+    }
+
+    #[test]
+    fn wls_scpc_benchmarks_satisfy_identities_and_invariance() {
+        // Deliberately unsorted coordinates to exercise Nyström row-permutation alignment.
+        let coords = [
+            0.71, 0.12, 0.96, 0.27, 0.52, 0.05, 0.88, 0.34, 0.63, 0.19, 0.80, 0.41,
+        ];
+        let n = coords.len();
+        let x: Vec<f64> = (0..n).flat_map(|i| [1.0, (i as f64 - 5.5) / 3.0]).collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| 1.0 + 0.5 * ((i as f64 - 5.5) / 3.0) + (i as f64 * 1.7).sin() * 0.4)
+            .collect();
+        let w: Vec<f64> = (0..n)
+            .map(|i| 0.2 + 5.0 * ((i % 4) as f64 + 0.3).powi(2))
+            .collect();
+
+        let solve_wls = |design: &[f64], y_vec: &[f64], weights: &[f64]| {
+            let max_w = weights.iter().copied().fold(0.0_f64, f64::max);
+            let mut xtwx = [0.0; 4];
+            let mut xtwy = [0.0; 2];
+            for i in 0..n {
+                let (wi, x0, x1) = (weights[i] / max_w, design[2 * i], design[2 * i + 1]);
+                xtwy[0] += wi * x0 * y_vec[i];
+                xtwy[1] += wi * x1 * y_vec[i];
+                xtwx[0] += wi * x0 * x0;
+                xtwx[1] += wi * x0 * x1;
+                xtwx[2] += wi * x1 * x0;
+                xtwx[3] += wi * x1 * x1;
+            }
+            let det = xtwx[0] * xtwx[3] - xtwx[1] * xtwx[2];
+            let beta = [
+                (xtwx[3] * xtwy[0] - xtwx[1] * xtwy[1]) / det,
+                (-xtwx[2] * xtwy[0] + xtwx[0] * xtwy[1]) / det,
+            ];
+            let resid: Vec<f64> = (0..n)
+                .map(|i| y_vec[i] - beta[0] * design[2 * i] - beta[1] * design[2 * i + 1])
+                .collect();
+            (beta, resid)
+        };
+
+        let run_ols = |c: &[f64],
+                       n_sites: usize,
+                       beta: &[f64],
+                       bread: &[f64],
+                       scores: &[f64],
+                       design: &[f64],
+                       geometry: ScpcGeometry| {
+            run_fitted_scpc(
+                ScpcPreparation {
+                    n_sites,
+                    n_obs: n,
+                    n_scores: 2,
+                    coefficients: beta,
+                    bread,
+                    scores,
+                    design: Some(design),
+                    design_cols: 2,
+                    instruments: None,
+                    instrument_cols: 0,
+                    direction_design: None,
+                    cluster_ids: None,
+                    fixed_effects: None,
+                    wls: None,
+                },
+                c,
+                1,
+                Metric::Euclidean,
+                ScpcOptions {
+                    inference: ScpcInference::ConditionalOls,
+                    geometry,
+                    avc: 0.1,
+                    cvs: true,
+                    cv_tolerance: 0.001,
+                    nthreads: Some(1),
+                },
+                false,
+                None,
+            )
+            .unwrap()
+        };
+
+        let run_wls = |c: &[f64],
+                       n_sites: usize,
+                       beta_sel: &[f64],
+                       beta_all: &[f64],
+                       resid: &[f64],
+                       design: &[f64],
+                       weights: &[f64],
+                       cluster_ids: Option<&[usize]>,
+                       inference: ScpcInference,
+                       geometry: ScpcGeometry| {
+            run_fitted_scpc(
+                ScpcPreparation {
+                    n_sites,
+                    n_obs: n,
+                    n_scores: 2,
+                    coefficients: beta_sel,
+                    bread: &[],
+                    scores: &[],
+                    design: Some(design),
+                    design_cols: 2,
+                    instruments: None,
+                    instrument_cols: 0,
+                    direction_design: None,
+                    cluster_ids,
+                    fixed_effects: None,
+                    wls: Some(WlsInputs {
+                        weights,
+                        residuals: resid,
+                        full_coefficients: beta_all,
+                    }),
+                },
+                c,
+                1,
+                Metric::Euclidean,
+                ScpcOptions {
+                    inference,
+                    geometry,
+                    avc: 0.1,
+                    cvs: true,
+                    cv_tolerance: 0.001,
+                    nthreads: Some(1),
+                },
+                false,
+                None,
+            )
+            .unwrap()
+        };
+
+        let nystrom = ScpcGeometry::Nystrom {
+            seed: 7,
+            landmarks: 8,
+            samples: 3,
+        };
+        let ones = vec![3.7; n];
+        let (beta_c, resid_c) = solve_wls(&x, &y, &ones);
+        let reg_ols = regression_scores_with_directions(&x, &resid_c, 2, None).unwrap();
+        let (beta_w, resid_w) = solve_wls(&x, &y, &w);
+        let x_tilde: Vec<f64> = (0..n)
+            .flat_map(|i| [x[2 * i] * w[i].sqrt(), x[2 * i + 1] * w[i].sqrt()])
+            .collect();
+        let r_tilde: Vec<f64> = (0..n)
+            .map(|i| {
+                y[i] * w[i].sqrt() - beta_w[0] * x_tilde[2 * i] - beta_w[1] * x_tilde[2 * i + 1]
+            })
+            .collect();
+        let reg_tilde = regression_scores_with_directions(&x_tilde, &r_tilde, 2, None).unwrap();
+
+        // 1 & 2. Exact AND Nyström (unsorted coords): constant-weight OLS parity,
+        //        Precision == sqrt(w)-rescaled OLS, and Both == max(Raw, Precision).
+        for geom in [ScpcGeometry::Exact, nystrom] {
+            let ols_ref = run_ols(
+                &coords,
+                n,
+                &beta_c,
+                &reg_ols.bread,
+                &reg_ols.scores,
+                &x,
+                geom,
+            );
+            for bench in [
+                WeightBenchmark::Both,
+                WeightBenchmark::Raw,
+                WeightBenchmark::Precision,
+            ] {
+                let w_const = run_wls(
+                    &coords,
+                    n,
+                    &beta_c,
+                    &beta_c,
+                    &resid_c,
+                    &x,
+                    &ones,
+                    None,
+                    ScpcInference::ConditionalWls(bench),
+                    geom,
+                );
+                for (a, b) in ols_ref.scpcstats.iter().zip(&w_const.scpcstats) {
+                    assert!(
+                        (a - b).abs() < 1e-11,
+                        "geom={geom:?} bench={bench:?}: {a} vs {b}"
+                    );
+                }
+            }
+            let out_raw = run_wls(
+                &coords,
+                n,
+                &beta_w,
+                &beta_w,
+                &resid_w,
+                &x,
+                &w,
+                None,
+                ScpcInference::ConditionalWls(WeightBenchmark::Raw),
+                geom,
+            );
+            let out_prec = run_wls(
+                &coords,
+                n,
+                &beta_w,
+                &beta_w,
+                &resid_w,
+                &x,
+                &w,
+                None,
+                ScpcInference::ConditionalWls(WeightBenchmark::Precision),
+                geom,
+            );
+            let out_both = run_wls(
+                &coords,
+                n,
+                &beta_w,
+                &beta_w,
+                &resid_w,
+                &x,
+                &w,
+                None,
+                ScpcInference::ConditionalWls(WeightBenchmark::Both),
+                geom,
+            );
+            let out_tilde = run_ols(
+                &coords,
+                n,
+                &beta_w,
+                &reg_tilde.bread,
+                &reg_tilde.scores,
+                &x_tilde,
+                geom,
+            );
+            for (a, b) in out_prec.scpcstats.iter().zip(&out_tilde.scpcstats) {
+                assert!(
+                    (a - b).abs() < 1e-11,
+                    "geom={geom:?} prec vs tilde: {a} vs {b}"
+                );
+            }
+            for j in 0..2 {
+                assert_eq!(out_both.scpcstats[j * 6 + 1], out_raw.scpcstats[j * 6 + 1]);
+                assert!(
+                    (out_both.scpcstats[j * 6 + 3]
+                        - out_raw.scpcstats[j * 6 + 3].max(out_prec.scpcstats[j * 6 + 3]))
+                    .abs()
+                        < 1e-12
+                );
+                assert!(
+                    (out_both.critical_95[j] - out_raw.critical_95[j].max(out_prec.critical_95[j]))
+                        .abs()
+                        < 1e-12
+                );
+            }
+            let cvs_both = out_both.scpccvs.as_ref().unwrap();
+            for ((&b, &r), &p) in cvs_both
+                .iter()
+                .zip(out_raw.scpccvs.as_ref().unwrap())
+                .zip(out_prec.scpccvs.as_ref().unwrap())
+            {
+                assert!((b - r.max(p)).abs() < 1e-12);
+            }
+        }
+
+        // 3. Weight scaling (1e-160..1e160), slope unit invariance (1e-200..1e200) for both
+        //    conditional and unconditional WLS, k < p subset, and clustered WLS.
+        let out_base = run_wls(
+            &coords,
+            n,
+            &beta_w,
+            &beta_w,
+            &resid_w,
+            &x,
+            &w,
+            None,
+            ScpcInference::ConditionalWls(WeightBenchmark::Both),
+            ScpcGeometry::Exact,
+        );
+        let out_uncond = run_wls(
+            &coords,
+            n,
+            &beta_w,
+            &beta_w,
+            &resid_w,
+            &x,
+            &w,
+            None,
+            ScpcInference::Unconditional,
+            ScpcGeometry::Exact,
+        );
+        for factor in [1e-160, 1e160] {
+            let w_scaled: Vec<f64> = w.iter().map(|v| v * factor).collect();
+            let out_s = run_wls(
+                &coords,
+                n,
+                &beta_w,
+                &beta_w,
+                &resid_w,
+                &x,
+                &w_scaled,
+                None,
+                ScpcInference::ConditionalWls(WeightBenchmark::Both),
+                ScpcGeometry::Exact,
+            );
+            for (a, b) in out_base.scpcstats.iter().zip(&out_s.scpcstats) {
+                assert!((a - b).abs() < 1e-10, "factor={factor}: {a} vs {b}");
+            }
+        }
+        for unit_scale in [1e-200, 1e-170, 1e170, 1e200] {
+            let x_unit: Vec<f64> = (0..n)
+                .flat_map(|i| [x[2 * i], x[2 * i + 1] * unit_scale])
+                .collect();
+            let beta_unit = [beta_w[0], beta_w[1] / unit_scale];
+            for (inf, base) in [
+                (
+                    ScpcInference::ConditionalWls(WeightBenchmark::Both),
+                    &out_base,
+                ),
+                (ScpcInference::Unconditional, &out_uncond),
+            ] {
+                let out_u = run_wls(
+                    &coords,
+                    n,
+                    &beta_unit,
+                    &beta_unit,
+                    &resid_w,
+                    &x_unit,
+                    &w,
+                    None,
+                    inf,
+                    ScpcGeometry::Exact,
+                );
+                // t-stat and p-value are unit-invariant for both intercept and scaled slope.
+                for j in 0..2 {
+                    assert!(
+                        (out_u.scpcstats[j * 6 + 2] - base.scpcstats[j * 6 + 2]).abs() < 1e-10,
+                        "scale={unit_scale} inf={inf:?} j={j} t mismatch"
+                    );
+                    assert!(
+                        (out_u.scpcstats[j * 6 + 3] - base.scpcstats[j * 6 + 3]).abs() < 1e-10,
+                        "scale={unit_scale} inf={inf:?} j={j} p mismatch"
+                    );
+                }
+            }
+        }
+        let out_k1 = run_wls(
+            &coords,
+            n,
+            &beta_w[..1],
+            &beta_w,
+            &resid_w,
+            &x,
+            &w,
+            None,
+            ScpcInference::ConditionalWls(WeightBenchmark::Both),
+            ScpcGeometry::Exact,
+        );
+        for (a, b) in out_k1.scpcstats.iter().zip(&out_base.scpcstats[..6]) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        let cl_ids: Vec<usize> = (0..n).map(|i| i % 6).collect();
+        let cl_coords = [0.71, 0.12, 0.96, 0.27, 0.52, 0.05];
+        for geom in [
+            ScpcGeometry::Exact,
+            ScpcGeometry::Nystrom {
+                seed: 7,
+                landmarks: 4,
+                samples: 3,
+            },
+        ] {
+            let cl_raw = run_wls(
+                &cl_coords,
+                6,
+                &beta_w,
+                &beta_w,
+                &resid_w,
+                &x,
+                &w,
+                Some(&cl_ids),
+                ScpcInference::ConditionalWls(WeightBenchmark::Raw),
+                geom,
+            );
+            let cl_prec = run_wls(
+                &cl_coords,
+                6,
+                &beta_w,
+                &beta_w,
+                &resid_w,
+                &x,
+                &w,
+                Some(&cl_ids),
+                ScpcInference::ConditionalWls(WeightBenchmark::Precision),
+                geom,
+            );
+            let cl_both = run_wls(
+                &cl_coords,
+                6,
+                &beta_w,
+                &beta_w,
+                &resid_w,
+                &x,
+                &w,
+                Some(&cl_ids),
+                ScpcInference::ConditionalWls(WeightBenchmark::Both),
+                geom,
+            );
+            for j in 0..2 {
+                assert!(
+                    (cl_both.scpcstats[j * 6 + 3]
+                        - cl_raw.scpcstats[j * 6 + 3].max(cl_prec.scpcstats[j * 6 + 3]))
+                    .abs()
+                        < 1e-12
+                );
+            }
+        }
+
+        // 4. Oblique annihilation (I - U_raw V_raw')(W X) == 0 across wide weight ratios.
+        let w_wide: Vec<f64> = (0..n).map(|i| 10.0_f64.powi(i as i32 - 6)).collect();
+        let (bw, rw) = solve_wls(&x, &y, &w_wide);
+        let prep_wide = ScpcPreparation {
+            n_sites: n,
+            n_obs: n,
+            n_scores: 2,
+            coefficients: &bw,
+            bread: &[],
+            scores: &[],
+            design: Some(&x),
+            design_cols: 2,
+            instruments: None,
+            instrument_cols: 0,
+            direction_design: None,
+            cluster_ids: None,
+            fixed_effects: None,
+            wls: Some(WlsInputs {
+                weights: &w_wide,
+                residuals: &rw,
+                full_coefficients: &bw,
+            }),
+        };
+        let (prepared, _) =
+            prepare_scpc_inputs_with_rank_warning(prep_wide, true, WeightBenchmark::Raw).unwrap();
+        let (u, v) = (prepared.proj_u.unwrap(), prepared.proj_v.unwrap());
+        let wx: Vec<f64> = (0..n)
+            .flat_map(|i| [w_wide[i] * x[2 * i], w_wide[i] * x[2 * i + 1]])
+            .collect();
+        let vtwx = product(&v, &wx, 2, n, 2, true).unwrap();
+        let proj = product(&u, &vtwx, n, 2, 2, false).unwrap();
+        let max_wx = wx.iter().map(|val| val.abs()).fold(0.0_f64, f64::max);
+        let max_err = wx
+            .iter()
+            .zip(&proj)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_err <= 1e-12 * max_wx, "oblique resid err={max_err}");
+
+        // 5. Reject non-positive weights, failed weighted normal equations, direction_design,
+        //    and absorbed FE; extreme positive ratios [1e308, 1e-320] stay strictly positive.
+        let mut bad_w = w.clone();
+        for bad in [0.0, -1.0, f64::NAN] {
+            bad_w[0] = bad;
+            assert!(prepare_scpc_inputs(ScpcPreparation {
+                wls: Some(WlsInputs {
+                    weights: &bad_w,
+                    residuals: &resid_w,
+                    full_coefficients: &beta_w,
+                }),
+                ..prep_wide
+            })
+            .is_err());
+        }
+        // Unweighted OLS residuals fail weighted normal equations under non-constant weights,
+        // and huge residuals (~1e308) or mismatched selected coefficients are also rejected.
+        let err_ne = prepare_scpc_inputs(ScpcPreparation {
+            coefficients: &beta_c,
+            wls: Some(WlsInputs {
+                weights: &w,
+                residuals: &resid_c,
+                full_coefficients: &beta_c,
+            }),
+            ..prep_wide
+        })
+        .unwrap_err();
+        assert!(err_ne.message().contains("normal equations"));
+        let err_huge_ne = prepare_scpc_inputs(ScpcPreparation {
+            coefficients: &[0.0, 0.0],
+            wls: Some(WlsInputs {
+                weights: &w,
+                residuals: &vec![1e308; n],
+                full_coefficients: &[0.0, 0.0],
+            }),
+            ..prep_wide
+        })
+        .unwrap_err();
+        assert!(err_huge_ne.message().contains("normal equations"));
+        let err_coef_mismatch = prepare_scpc_inputs(ScpcPreparation {
+            coefficients: &[bw[0] + 1.0],
+            ..prep_wide
+        })
+        .unwrap_err();
+        assert!(err_coef_mismatch.message().contains("full_coefficients"));
+        // Pathological underflow (sw * u underflowing completely to 0) errors cleanly.
+        let w_tiny: Vec<f64> = (0..n)
+            .map(|i| if i < n / 2 { 1.0 } else { 1e-300 })
+            .collect();
+        let u_tiny: Vec<f64> = (0..n)
+            .map(|i| if i < n / 2 { 0.0 } else { 1e-200 })
+            .collect();
+        assert!(prepare_scpc_inputs(ScpcPreparation {
+            coefficients: &[0.0, 0.0],
+            wls: Some(WlsInputs {
+                weights: &w_tiny,
+                residuals: &u_tiny,
+                full_coefficients: &[0.0, 0.0],
+            }),
+            ..prep_wide
+        })
+        .unwrap_err()
+        .message()
+        .contains("floating-point range"));
+        for ext_w in [
+            {
+                let mut v = vec![1e-165; n];
+                v[..5].fill(1e165);
+                v
+            },
+            vec![1e308; n],
+            vec![1e-320; n],
+            {
+                let mut v = vec![1e-320; n];
+                v[..5].fill(1e308);
+                v
+            },
+        ] {
+            let (be, re) = solve_wls(&x, &y, &ext_w);
+            assert!(prepare_scpc_inputs(ScpcPreparation {
+                coefficients: &be,
+                wls: Some(WlsInputs {
+                    weights: &ext_w,
+                    residuals: &re,
+                    full_coefficients: &be,
+                }),
+                ..prep_wide
+            })
+            .is_ok());
+        }
+        let fe = vec![0; n];
+        for bad_prep in [
+            ScpcPreparation {
+                fixed_effects: Some(&fe),
+                ..prep_wide
+            },
+            ScpcPreparation {
+                direction_design: Some(&x),
+                ..prep_wide
+            },
+        ] {
+            let err = run_fitted_scpc(
+                bad_prep,
+                &coords,
+                1,
+                Metric::Euclidean,
+                ScpcOptions {
+                    inference: ScpcInference::ConditionalWls(WeightBenchmark::Both),
+                    geometry: ScpcGeometry::Exact,
+                    avc: 0.1,
+                    cvs: false,
+                    cv_tolerance: 0.001,
+                    nthreads: Some(1),
+                },
+                false,
+                None,
+            )
+            .unwrap_err();
+            assert!(err.message().contains("non-absorbed WLS"));
+        }
     }
 }

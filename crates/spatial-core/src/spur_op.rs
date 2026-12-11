@@ -167,8 +167,12 @@ pub enum SpurDraws<'a> {
     },
 }
 
-/// Canonical 0.6.0 SPUR diagnostic request supporting separate inference/tuning counts
-/// and core-owned RNG.
+/// Canonical 0.6.0 SPUR diagnostic request supporting separate inference/tuning counts,
+/// optional site clustering (`cluster_id`), and core-owned RNG.
+///
+/// When `cluster_id` is `Some(ids)` (length `n`), `coords` holds the `n_sites x d`
+/// distinct site coordinates (`n_sites = coords.len() / d <= n`), while `y` and `x_in`
+/// remain observation-indexed (`n` rows).
 #[derive(Clone, Copy, Debug)]
 pub struct SpurRequest<'a> {
     pub coords: &'a [f64],
@@ -179,6 +183,7 @@ pub struct SpurRequest<'a> {
     pub n_y: usize,
     pub x_in: Option<&'a [f64]>,
     pub k_x: usize,
+    pub cluster_id: Option<&'a [usize]>,
     pub draws: SpurDraws<'a>,
     pub q: usize,
     pub nthreads: Option<usize>,
@@ -354,9 +359,14 @@ pub(super) fn select_lbm_leading_basis(
     select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)
 }
 
-/// Validate residual design via column-equilibrated thin SVD (`1e-10 * sigma_max`).
-fn orthonormal_design_basis(x_in: &[f64], n: usize, k_x: usize) -> Result<Vec<f64>, CoreError> {
-    if k_x == 0 || k_x >= n || x_in.len() != checked_len(&[n, k_x])? {
+/// Build an orthonormal column-space basis for `X` via column-equilibrated thin SVD,
+/// dropping zero and linearly redundant columns (`sigma <= 1e-10 * sigma_max`).
+fn orthonormal_design_basis(
+    x_in: &[f64],
+    n: usize,
+    k_x: usize,
+) -> Result<(Vec<f64>, usize), CoreError> {
+    if n < 2 || k_x == 0 || x_in.len() != checked_len(&[n, k_x])? {
         return Err(CoreError::invalid_input(
             "invalid residual test design matrix dimensions",
         ));
@@ -366,21 +376,48 @@ fn orthonormal_design_basis(x_in: &[f64], n: usize, k_x: usize) -> Result<Vec<f6
             "residual test design matrix must be finite",
         ));
     }
-    let deficient = || {
-        CoreError::invalid_input(
-            "design matrix is rank-deficient; residual tests require full column rank",
-        )
-    };
-    let mut scaled = x_in.to_vec();
-    if crate::preparation::equilibrate(&mut scaled, k_x).contains(&0.0) {
-        return Err(deficient());
+    let mut col_max = vec![0.0_f64; k_x];
+    for row in x_in.chunks_exact(k_x) {
+        for (m, &v) in col_max.iter_mut().zip(row) {
+            *m = m.max(v.abs());
+        }
     }
-    let svd = crate::preparation::thin_svd(&scaled, n, k_x, false)?;
+    let active: Vec<usize> = col_max
+        .iter()
+        .enumerate()
+        .filter_map(|(j, &m)| (m > 0.0).then_some(j))
+        .collect();
+    if active.is_empty() {
+        return Err(CoreError::invalid_input(
+            "residual test design matrix has zero column rank",
+        ));
+    }
+    let width = active.len();
+    let mut scaled = crate::zeroed(&[n, width], "equilibrated SPUR design")?;
+    for (i, row) in x_in.chunks_exact(k_x).enumerate() {
+        let dst = &mut scaled[i * width..(i + 1) * width];
+        for (c, &j) in active.iter().enumerate() {
+            dst[c] = row[j] / col_max[j];
+        }
+    }
+    let svd = crate::preparation::thin_svd(&scaled, n, width, false)?;
+    let s_len = svd.s.len();
     let rank = svd.s.iter().take_while(|&&s| s > 1e-10 * svd.s[0]).count();
-    if rank < k_x {
-        return Err(deficient());
+    if rank == 0 || rank >= n {
+        return Err(CoreError::invalid_input(
+            "residual test design matrix leaves no residual degrees of freedom",
+        ));
     }
-    Ok(svd.u)
+    let qx = if rank == s_len {
+        svd.u
+    } else {
+        let mut out = Vec::with_capacity(checked_len(&[n, rank])?);
+        for row in svd.u.chunks_exact(s_len) {
+            out.extend_from_slice(&row[..rank]);
+        }
+        out
+    };
+    Ok((qx, rank))
 }
 
 /// Normalize a symmetric `q x q` covariance to unit trace (`H = Omega / tr(Omega)`).
@@ -682,6 +719,7 @@ struct SpurBasis {
     meta: BasisMetadata,
     mr: Vec<f64>,
     om_bm: Vec<f64>,
+    n_obs: usize,
 }
 
 fn select_leading_basis(
@@ -694,6 +732,156 @@ fn select_leading_basis(
     select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)
 }
 
+/// Validate 0-based site cluster IDs and return per-site observation counts.
+pub(super) fn validate_cluster_sites(
+    coords_len: usize,
+    n_obs: usize,
+    d: usize,
+    cluster_id: Option<&[usize]>,
+) -> Result<(usize, Option<Vec<usize>>), CoreError> {
+    let Some(ids) = cluster_id else {
+        return Ok((n_obs, None));
+    };
+    if d == 0 || coords_len == 0 || !coords_len.is_multiple_of(d) {
+        return Err(CoreError::invalid_input(
+            "invalid SPUR site coordinate dimensions",
+        ));
+    }
+    let n_sites = coords_len / d;
+    if n_sites < 2 || n_obs < n_sites || ids.len() != n_obs {
+        return Err(CoreError::invalid_input("invalid SPUR cluster indices"));
+    }
+    let mut counts = vec![0usize; n_sites];
+    for &g in ids {
+        if g >= n_sites {
+            return Err(CoreError::invalid_input(
+                "SPUR cluster index out of bounds for site count",
+            ));
+        }
+        counts[g] += 1;
+    }
+    if counts.contains(&0) {
+        return Err(CoreError::invalid_input(
+            "SPUR cluster indices must cover every spatial site",
+        ));
+    }
+    Ok((n_sites, Some(counts)))
+}
+
+/// Compute within-site order-independent, overflow-safe per-site means of `y`
+/// (`n_obs x n_y`) -> `n_sites x n_y`, rejecting site-mean variation that is
+/// indistinguishable from floating-point averaging roundoff.
+pub(super) fn site_mean_responses(
+    y: &[f64],
+    n_obs: usize,
+    n_y: usize,
+    n_sites: usize,
+    cluster_id: &[usize],
+    counts: &[usize],
+) -> Result<Vec<f64>, CoreError> {
+    if n_y == 0 || y.len() != checked_len(&[n_obs, n_y])? {
+        return Err(CoreError::invalid_input("invalid response Y dimensions"));
+    }
+    if y.iter().any(|v| !v.is_finite()) {
+        return Err(CoreError::invalid_input("response Y values must be finite"));
+    }
+    let mut offsets = vec![0usize; n_sites + 1];
+    for g in 0..n_sites {
+        offsets[g + 1] = offsets[g] + counts[g];
+    }
+    let mut cursor = offsets[..n_sites].to_vec();
+    let mut site_rows = vec![0usize; n_obs];
+    for (i, &g) in cluster_id.iter().enumerate() {
+        site_rows[cursor[g]] = i;
+        cursor[g] += 1;
+    }
+    let mut buf = Vec::with_capacity(counts.iter().copied().max().unwrap_or(0));
+    let mut means = crate::zeroed(&[n_sites, n_y], "SPUR site mean responses")?;
+    for j in 0..n_y {
+        let mut summed_scale = 0.0_f64;
+        let (mut lo_mean, mut hi_mean) = (f64::INFINITY, f64::NEG_INFINITY);
+        for g in 0..n_sites {
+            let rows = &site_rows[offsets[g]..offsets[g + 1]];
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &i in rows {
+                let v = y[i * n_y + j];
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            let mean = if lo == hi {
+                if lo == 0.0 {
+                    0.0
+                } else {
+                    lo
+                }
+            } else {
+                let cnt = rows.len() as f64;
+                let max_abs = lo.abs().max(hi.abs());
+                summed_scale = summed_scale.max(max_abs);
+                // Scale by an exact power of two only if the sum could overflow.
+                let scale = if max_abs > f64::MAX / (2.0 * cnt) {
+                    2.0_f64.powi(usize::BITS as i32 - rows.len().leading_zeros() as i32 + 1)
+                } else {
+                    1.0
+                };
+                let inv_scale = scale.recip();
+                buf.clear();
+                for &i in rows {
+                    buf.push(y[i * n_y + j] * inv_scale);
+                }
+                buf.sort_unstable_by(f64::total_cmp);
+                let mut sum = 0.0_f64;
+                let mut comp = 0.0_f64;
+                for &v in &buf {
+                    let t = sum + v;
+                    comp += if sum.abs() >= v.abs() {
+                        (sum - t) + v
+                    } else {
+                        (v - t) + sum
+                    };
+                    sum = t;
+                }
+                scale * ((sum + comp) / cnt)
+            };
+            lo_mean = lo_mean.min(mean);
+            hi_mean = hi_mean.max(mean);
+            means[g * n_y + j] = mean;
+        }
+        if n_sites >= 2
+            && summed_scale > 0.0
+            && (hi_mean / summed_scale - lo_mean / summed_scale) <= 1e-12
+        {
+            return Err(CoreError::degenerate(
+                "site-mean response variation is indistinguishable from roundoff",
+            )
+            .with_message(format!(
+                "clustered response Y column {j} has site-mean variation indistinguishable from floating-point roundoff"
+            )));
+        }
+    }
+    Ok(means)
+}
+
+/// Canonicalize the sign of each clustered eigenvector column by its earliest
+/// near-maximum site entry in `mr`.
+fn orient_columns(mr: &mut [f64], basis_r: &mut [f64], m: usize, q: usize) {
+    for j in 0..q {
+        let max_abs = (0..m).map(|g| mr[g * q + j].abs()).fold(0.0_f64, f64::max);
+        let cutoff = (1.0 - 1e-9) * max_abs;
+        if (0..m)
+            .find(|&g| mr[g * q + j].abs() >= cutoff)
+            .is_some_and(|g| mr[g * q + j] < 0.0)
+        {
+            for row in mr.chunks_exact_mut(q) {
+                row[j] = -row[j];
+            }
+            for row in basis_r.chunks_exact_mut(q) {
+                row[j] = -row[j];
+            }
+        }
+    }
+}
+
 fn select_leading_subspace(
     values: &[f64],
     vectors: &[f64],
@@ -701,18 +889,29 @@ fn select_leading_subspace(
     geom: &UnitDiameterGeometry<'_>,
     q: usize,
 ) -> Result<(Vec<f64>, BasisMetadata), CoreError> {
-    let n = geom.n();
+    select_leading_subspace_with_dim(values, vectors, next, geom, geom.n(), geom.n(), q)
+}
+
+fn select_leading_subspace_with_dim(
+    values: &[f64],
+    vectors: &[f64],
+    next: Option<f64>,
+    geom: &UnitDiameterGeometry<'_>,
+    vec_dim: usize,
+    m_op: usize,
+    q: usize,
+) -> Result<(Vec<f64>, BasisMetadata), CoreError> {
     let lead = values[0];
-    let pos_thresh = positive_eigen_threshold(lead, n);
+    let pos_thresh = positive_eigen_threshold(lead, m_op);
     let observed_rank = values.partition_point(|&v| v > pos_thresh);
     if observed_rank < q {
         return Err(CoreError::invalid_input("insufficient positive rank").with_message(format!(
             "SPUR covariance basis has insufficient positive rank for requested q={q} (positive rank {observed_rank}, lambda_max={lead:.3e}, tau_floor={:.3e}). {}",
-            basis::tau_floor(n),
+            basis::tau_floor(m_op),
             geom.site_summary()
         )));
     }
-    let blocks = basis::positive_blocks(&values[..q], values.get(q).copied().or(next), n);
+    let blocks = basis::positive_blocks(&values[..q], values.get(q).copied().or(next), m_op);
     if blocks.cutoff_tied {
         return Err(
             CoreError::tied("requested q splits a tied eigenspace").with_message(format!(
@@ -722,10 +921,9 @@ fn select_leading_subspace(
             )),
         );
     }
-    // No bespoke projector orientation (`orient_block` removed per 0.6.0 contract);
-    // transpose leading eigenvectors cleanly into `n x q` row-major.
-    let mut r = crate::zeroed(&[n, q], "SPUR directions")?;
-    for (col_idx, vec_col) in vectors.chunks_exact(n).take(q).enumerate() {
+    // Transpose leading eigenvectors into `vec_dim x q` row-major.
+    let mut r = crate::zeroed(&[vec_dim, q], "SPUR directions")?;
+    for (col_idx, vec_col) in vectors.chunks_exact(vec_dim).take(q).enumerate() {
         for (i, &val) in vec_col.iter().enumerate() {
             r[i * q + col_idx] = val;
         }
@@ -1232,8 +1430,9 @@ fn run_spur_i1_from_basis(
     let mut advisories = AdvisoryFlags::for_basis(&meta);
     let ho_f = factor_omega_spectral(&basis.om_bm, q)?;
 
-    // Contrast-scaled decay anchor: c_ref = n / (2 * tr(Omega_B)) (`spur.md` §3).
-    let c_ref_norm = (geom.n() as f64) / (2.0 * ho_f.trace);
+    // Contrast-scaled decay anchor: c_ref = n_obs / (2 * tr(Omega_B)) (`spur.md` §3).
+    // Using `basis.n_obs` preserves exact uniform site-duplication invariance for clustered residuals.
+    let c_ref_norm = (basis.n_obs as f64) / (2.0 * ho_f.trace);
     let c_ref_phys = geom.rate_to_physical(c_ref_norm);
     if !c_ref_norm.is_finite() || c_ref_norm <= 0.0 || !c_ref_phys.is_finite() {
         return Err(CoreError::numerical_accuracy(
@@ -1343,6 +1542,7 @@ fn prepare_lbm_basis(
         meta,
         mr,
         om_bm,
+        n_obs: geom.n(),
     })
 }
 
@@ -1352,8 +1552,8 @@ fn prepare_resid_design(
     k_x: usize,
     q: usize,
 ) -> Result<Vec<f64>, CoreError> {
-    let qx = orthonormal_design_basis(x_in, n, k_x)?;
-    let residual_df = n - k_x;
+    let (qx, rank) = orthonormal_design_basis(x_in, n, k_x)?;
+    let residual_df = n - rank;
     if q > residual_df {
         return Err(
             CoreError::invalid_input("q exceeds residual dimension").with_message(format!(
@@ -1362,10 +1562,10 @@ fn prepare_resid_design(
         );
     }
     let unit_constant = vec![(n as f64).sqrt().recip(); n];
-    let unit_once = residual_project_matrix(&unit_constant, &qx, n, k_x, 1);
-    let constant_residual = residual_project_matrix(&unit_once, &qx, n, k_x, 1);
+    let unit_once = residual_project_matrix(&unit_constant, &qx, n, rank, 1);
+    let constant_residual = residual_project_matrix(&unit_once, &qx, n, rank, 1);
     let norm_sq = constant_residual.iter().map(|v| v * v).sum::<f64>();
-    let bound = 64.0 * f64::EPSILON * k_x as f64;
+    let bound = 64.0 * f64::EPSILON * (rank as f64);
     if norm_sq.sqrt() > bound {
         return Err(CoreError::invalid_input(
             "SPUR residual tests require a design spanning a constant vector",
@@ -1408,7 +1608,212 @@ fn prepare_resid_basis(
         meta,
         mr,
         om_bm,
+        n_obs: n,
     })
+}
+
+fn prepare_clustered_resid_basis(
+    site_geom: &UnitDiameterGeometry<'_>,
+    qx: &[f64],
+    n_obs: usize,
+    cluster_id: &[usize],
+    site_counts: &[usize],
+    q: usize,
+) -> Result<SpurBasis, CoreError> {
+    let m = site_geom.n();
+    let rank_x = qx.len() / n_obs;
+    let dense_budget = basis::DENSE_EIGEN_LIMIT * basis::DENSE_EIGEN_LIMIT;
+    if m <= basis::DENSE_EIGEN_LIMIT && n_obs.saturating_mul(m) <= dense_budget {
+        // Form G = M_X A (n_obs x m) without materializing A explicitly:
+        // (Q_X^T A)[l, g] = sum_{i: cluster_id[i] == g} Q_X[i, l].
+        let mut qt_a = crate::zeroed(&[rank_x, m], "clustered residual design projection")?;
+        for (i, &g) in cluster_id.iter().enumerate() {
+            let qrow = &qx[i * rank_x..(i + 1) * rank_x];
+            for l in 0..rank_x {
+                qt_a[l * m + g] += qrow[l];
+            }
+        }
+        let mut g_mat = crate::zeroed(&[n_obs, m], "clustered residual site operator")?;
+        linalg::multiply(qx, &qt_a, &mut g_mat, n_obs, rank_x, m, false);
+        drop(qt_a);
+        for v in &mut g_mat {
+            *v = -*v;
+        }
+        for (i, &g) in cluster_id.iter().enumerate() {
+            g_mat[i * m + g] += 1.0;
+        }
+        let mut proj_scratch = (Vec::new(), Vec::new());
+        residual_project_twice_in_place(&mut g_mat, qx, n_obs, rank_x, m, &mut proj_scratch)?;
+        drop(proj_scratch);
+
+        let g_max = g_mat.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if !g_max.is_finite() || g_max <= 1e-12 {
+            return Err(
+                CoreError::invalid_input("insufficient positive rank").with_message(format!(
+                    "SPUR residual spatial subspace has zero rank after partialling out X (requested q={q}). {}",
+                    site_geom.site_summary()
+                )),
+            );
+        }
+
+        // Thin SVD G = Q_G diag(s) V_G^T (n_obs >= m -> s.len() == m).
+        let svd = crate::preparation::thin_svd(&g_mat, n_obs, m, true)?;
+        drop(g_mat);
+        let s_cutoff = 1e-10 * svd.s[0];
+        let rank_g = svd.s.iter().take_while(|&&s| s > s_cutoff).count();
+        if rank_g < q {
+            return Err(
+                CoreError::invalid_input("insufficient positive rank").with_message(format!(
+                    "SPUR residual spatial subspace has insufficient positive rank for requested q={q} (residual site rank {rank_g}). {}",
+                    site_geom.site_summary()
+                )),
+            );
+        }
+
+        let mut q_g = crate::zeroed(&[n_obs, rank_g], "clustered residual left singular basis")?;
+        for (dst, src) in q_g.chunks_exact_mut(rank_g).zip(svd.u.chunks_exact(m)) {
+            dst.copy_from_slice(&src[..rank_g]);
+        }
+        let mut t_mat = crate::zeroed(&[rank_g, m], "clustered residual site factor")?;
+        let mut t_mat_t = crate::zeroed(&[m, rank_g], "clustered residual site factor transpose")?;
+        for r in 0..rank_g {
+            let sr = svd.s[r];
+            let vt_row = &svd.vt[r * m..(r + 1) * m];
+            let t_row = &mut t_mat[r * m..(r + 1) * m];
+            for c in 0..m {
+                let val = sr * vt_row[c];
+                t_row[c] = val;
+                t_mat_t[c * rank_g + r] = val;
+            }
+        }
+        drop(svd);
+
+        let b_site = site_geom.sigma_lbm_dm()?;
+        let mut tb = crate::zeroed(&[rank_g, m], "clustered residual Brownian product")?;
+        linalg::multiply(&t_mat, &b_site, &mut tb, rank_g, m, m, false);
+        drop(b_site);
+        drop(t_mat);
+        let mut h_g = crate::zeroed(&[rank_g, rank_g], "clustered residual Brownian spectrum")?;
+        linalg::multiply(&tb, &t_mat_t, &mut h_g, rank_g, m, rank_g, false);
+        drop(tb);
+        linalg::symmetrize(&mut h_g, rank_g, |a, b| 0.5 * (a + b));
+
+        let eigen = basis::dense_eigen(&mut h_g, rank_g, rank_g)?;
+        let (u_q, meta) = select_leading_subspace_with_dim(
+            &eigen.values,
+            &eigen.vectors,
+            None,
+            site_geom,
+            rank_g,
+            n_obs,
+            q,
+        )?;
+        let mut basis_r = crate::zeroed(&[n_obs, q], "clustered SPUR directions")?;
+        linalg::multiply(&q_g, &u_q, &mut basis_r, n_obs, rank_g, q, false);
+        let mut mr = crate::zeroed(&[m, q], "clustered SPUR site projections")?;
+        linalg::multiply(&t_mat_t, &u_q, &mut mr, m, rank_g, q, false);
+        orient_columns(&mut mr, &mut basis_r, m, q);
+        let om_bm = site_geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
+        return Ok(SpurBasis {
+            basis_r,
+            meta,
+            mr,
+            om_bm,
+            n_obs,
+        });
+    }
+
+    // Precheck max_g ||M_X a_g||_2^2 = max_g (n_g - ||Q_X^T a_g||_2^2) in O(n_obs * rank_x) time
+    // and O(m) memory so site-collinear designs (G = 0) fail cleanly with InvalidInput.
+    let mut col_sums = crate::zeroed(&[m], "clustered residual rank precheck")?;
+    let mut site_proj_sq = crate::zeroed(&[m], "clustered residual site projection")?;
+    for l in 0..rank_x {
+        col_sums.fill(0.0);
+        for (i, &g) in cluster_id.iter().enumerate() {
+            col_sums[g] += qx[i * rank_x + l];
+        }
+        for (sq, &v) in site_proj_sq.iter_mut().zip(&col_sums) {
+            *sq += v * v;
+        }
+    }
+    let max_site_count = site_counts.iter().copied().max().unwrap_or(1);
+    let max_site_res_sq = site_counts
+        .iter()
+        .zip(&site_proj_sq)
+        .map(|(&cnt, &proj)| (cnt as f64) - proj)
+        .fold(0.0_f64, f64::max);
+    let zero_tol = 64.0 * f64::EPSILON * (rank_x.max(1) as f64) * (max_site_count as f64);
+    if !max_site_res_sq.is_finite() || max_site_res_sq <= zero_tol {
+        return Err(
+            CoreError::invalid_input("insufficient positive rank").with_message(format!(
+                "SPUR residual spatial subspace has zero rank after partialling out X (requested q={q}). {}",
+                site_geom.site_summary()
+            )),
+        );
+    }
+
+    // Large-m / large-n matrix-free tiled block-Krylov fallback for M_X A Sigma_LBM_dm A^T M_X.
+    let mut proj_scratch = (Vec::new(), Vec::new());
+    let eigen = basis::clustered_projected_kernel_eigenpairs(
+        site_geom,
+        n_obs,
+        cluster_id,
+        Kernel::Brownian,
+        q,
+        |block, cols| {
+            residual_project_twice_in_place(block, qx, n_obs, rank_x, cols, &mut proj_scratch)
+        },
+    )?;
+    let (mut basis_r, meta) = select_leading_subspace_with_dim(
+        &eigen.values,
+        &eigen.vectors,
+        eigen.next_value,
+        site_geom,
+        n_obs,
+        n_obs,
+        q,
+    )?;
+    let mr_obs = residual_project_matrix(&basis_r, qx, n_obs, rank_x, q);
+    let mut mr = crate::zeroed(&[m, q], "clustered SPUR site projections")?;
+    linalg::add_grouped_rows(&mr_obs, cluster_id, q, &mut mr);
+    orient_columns(&mut mr, &mut basis_r, m, q);
+    let om_bm = site_geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
+    Ok(SpurBasis {
+        basis_r,
+        meta,
+        mr,
+        om_bm,
+        n_obs,
+    })
+}
+
+/// If every site has the same observation count and `x` is constant within every
+/// site (`X = A X_site`), return the `n_sites x k_x` site design `X_site`.
+fn site_constant_uniform_design(
+    x: &[f64],
+    n_obs: usize,
+    k_x: usize,
+    n_sites: usize,
+    ids: &[usize],
+    counts: &[usize],
+) -> Option<Vec<f64>> {
+    if k_x == 0 || x.len() != n_obs.checked_mul(k_x)? || !counts.iter().all(|&c| c == counts[0]) {
+        return None;
+    }
+    let mut first = vec![usize::MAX; n_sites];
+    for (i, &g) in ids.iter().enumerate() {
+        let row = &x[i * k_x..(i + 1) * k_x];
+        if first[g] == usize::MAX {
+            first[g] = i;
+        } else if row != &x[first[g] * k_x..(first[g] + 1) * k_x] {
+            return None;
+        }
+    }
+    let mut x_site = Vec::with_capacity(n_sites * k_x);
+    for &i in &first {
+        x_site.extend_from_slice(&x[i * k_x..(i + 1) * k_x]);
+    }
+    Some(x_site)
 }
 
 fn run_spur<T: Send>(
@@ -1422,7 +1827,9 @@ fn run_spur<T: Send>(
         ) -> Result<T, CoreError>
         + Send,
 ) -> Result<T, CoreError> {
-    let draws = resolve_draws(req.draws, req.n, req.q)?;
+    let (n_sites, site_counts) =
+        validate_cluster_sites(req.coords.len(), req.n, req.d, req.cluster_id)?;
+    let draws = resolve_draws(req.draws, n_sites, req.q)?;
     let x = match (residual, req.x_in) {
         (true, None) => {
             return Err(CoreError::invalid_input(
@@ -1433,22 +1840,61 @@ fn run_spur<T: Send>(
         (false, _) => None,
     };
     run_with_threads(req.nthreads, || {
-        let design = x
-            .map(|x| prepare_resid_design(x, req.n, req.k_x, req.q))
-            .transpose()?;
-        let geom = UnitDiameterGeometry::for_spur(req.coords, req.n, req.d, req.metric)?;
-        let basis = match design.as_deref() {
-            Some(qx) => prepare_resid_basis(&geom, qx, req.q)?,
-            None => prepare_lbm_basis(&geom, select_lbm_leading_basis(&geom, req.q)?)?,
+        let geom = UnitDiameterGeometry::for_spur(req.coords, n_sites, req.d, req.metric)?;
+        let (basis, p) = match (x, req.cluster_id) {
+            (Some(x_raw), Some(ids)) => {
+                let counts = site_counts.as_deref().expect("validated site counts");
+                if let Some(x_site) =
+                    site_constant_uniform_design(x_raw, req.n, req.k_x, n_sites, ids, counts)
+                {
+                    let qx = prepare_resid_design(&x_site, n_sites, req.k_x, req.q)?;
+                    let y_sites = site_mean_responses(req.y, req.n, req.n_y, n_sites, ids, counts)?;
+                    let basis = prepare_resid_basis(&geom, &qx, req.q)?;
+                    let p = prepare_y_projections(
+                        &y_sites,
+                        n_sites,
+                        req.n_y,
+                        &basis.basis_r,
+                        req.q,
+                        Some(&qx),
+                    )?;
+                    (basis, p)
+                } else {
+                    let qx = prepare_resid_design(x_raw, req.n, req.k_x, req.q)?;
+                    let basis =
+                        prepare_clustered_resid_basis(&geom, &qx, req.n, ids, counts, req.q)?;
+                    let p = prepare_y_projections(
+                        req.y,
+                        req.n,
+                        req.n_y,
+                        &basis.basis_r,
+                        req.q,
+                        Some(&qx),
+                    )?;
+                    (basis, p)
+                }
+            }
+            (Some(x_raw), None) => {
+                let qx = prepare_resid_design(x_raw, req.n, req.k_x, req.q)?;
+                let basis = prepare_resid_basis(&geom, &qx, req.q)?;
+                let p =
+                    prepare_y_projections(req.y, req.n, req.n_y, &basis.basis_r, req.q, Some(&qx))?;
+                (basis, p)
+            }
+            (None, Some(ids)) => {
+                let counts = site_counts.as_deref().expect("validated site counts");
+                let y_sites = site_mean_responses(req.y, req.n, req.n_y, n_sites, ids, counts)?;
+                let basis = prepare_lbm_basis(&geom, select_lbm_leading_basis(&geom, req.q)?)?;
+                let p =
+                    prepare_y_projections(&y_sites, n_sites, req.n_y, &basis.basis_r, req.q, None)?;
+                (basis, p)
+            }
+            (None, None) => {
+                let basis = prepare_lbm_basis(&geom, select_lbm_leading_basis(&geom, req.q)?)?;
+                let p = prepare_y_projections(req.y, req.n, req.n_y, &basis.basis_r, req.q, None)?;
+                (basis, p)
+            }
         };
-        let p = prepare_y_projections(
-            req.y,
-            req.n,
-            req.n_y,
-            &basis.basis_r,
-            req.q,
-            design.as_deref(),
-        )?;
         infer(&geom, &basis, &p, &draws)
     })?
 }
@@ -1491,6 +1937,11 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
 
     run_with_threads(req.nthreads, || {
         let design = prepare_resid_design(req.x_in, req.n, req.k_x, req.q)?;
+        if design.len() / req.n < req.k_x {
+            return Err(CoreError::invalid_input(
+                "residual test design matrix is rank deficient",
+            ));
+        }
         let geom = UnitDiameterGeometry::for_spur(req.coords, req.n, req.d, req.metric)?;
         let (lbm, transformed_vars, whitening_rank) = if req.n <= basis::DENSE_EIGEN_LIMIT {
             let mut sigdm_lbm = geom.sigma_lbm_dm()?;
