@@ -357,6 +357,7 @@ fn spur_cbar_and_diagnostics_are_deterministic_and_thread_invariant() {
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
         nthreads: Some(2),
@@ -371,6 +372,7 @@ fn spur_cbar_and_diagnostics_are_deterministic_and_thread_invariant() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x: 3,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
         nthreads: Some(2),
@@ -436,6 +438,7 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &emat,
             b: nrep,
@@ -451,6 +454,7 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &emat,
             b: nrep,
@@ -480,6 +484,7 @@ fn spur_halflife_and_lbmgls_invariance_and_colocation() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y_aff,
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &emat,
             b: nrep,
@@ -589,6 +594,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
             n_y: 1,
             x_in: Some(&x_in),
             k_x,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &emat_bad,
                 nrep: 50,
@@ -607,6 +613,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
             n_y: 1,
             x_in: Some(&x_in),
             k_x,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &emat_bad,
                 nrep: 50,
@@ -630,6 +637,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &emat_legal,
             nrep: 60,
@@ -656,6 +664,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &emat_rank,
             nrep: 40,
@@ -674,6 +683,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &emat_1,
             b: 50,
@@ -693,6 +703,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &emat_1,
             nrep: 50,
@@ -727,6 +738,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         d: 2,
         metric: Metric::Euclidean,
         y: &[0.0, 1.0, -0.5],
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &emat_2,
             b: 50,
@@ -758,6 +770,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         n_y: 1,
         x_in: Some(&intercept),
         k_x: 1,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &diagnostic_draws,
             nrep: 50,
@@ -794,6 +807,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         d: 2,
         metric: Metric::Euclidean,
         y: &const_y,
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &emat_2,
             b: 50,
@@ -814,6 +828,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y_3,
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &emat_2,
             b: 50,
@@ -852,6 +867,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
             n_y: 1,
             x_in: Some(xm),
             k_x: 2,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &emat_s,
                 nrep: 200,
@@ -887,6 +903,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         n_y: 1,
         x_in: Some(&x_dep),
         k_x: 4,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &emat_s,
             nrep: 200,
@@ -933,6 +950,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
             n_y: 1,
             x_in: Some(xm),
             k_x: kx,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &emat_small,
                 nrep: 80,
@@ -1083,6 +1101,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
             d: 2,
             metric: Metric::Euclidean,
             y: &y_hl,
+            cluster_id: None,
             draws: HalfLifeDraws::Supplied {
                 emat: &emat_hl,
                 b: nrep_hl,
@@ -1180,6 +1199,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y_hl,
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &emat_tiny,
             b: 100,
@@ -1195,6 +1215,7 @@ fn optimized_omega_grid_quantiles_halflife_and_tiny_coords_match_reference() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y_hl,
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &emat_tiny,
             b: 100,
@@ -1297,6 +1318,7 @@ fn residual_tests_require_constant_span_and_are_invariant_to_x_beta_shifts() {
         n_y: 1,
         x_in: Some(&x),
         k_x: 1,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
         nthreads: Some(1),
@@ -1441,6 +1463,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
             n_y: 1,
             x_in: None,
             k_x: 0,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &zero_draws,
                 nrep,
@@ -1458,6 +1481,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
             n_y: 1,
             x_in: None,
             k_x: 0,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &zero_draws,
                 nrep,
@@ -1472,6 +1496,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
             d: 1,
             metric: Metric::Euclidean,
             y: &y,
+            cluster_id: None,
             draws: HalfLifeDraws::Supplied {
                 emat: &zero_draws[..q * nrep],
                 b: nrep,
@@ -1498,6 +1523,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
         nthreads: Some(1),
@@ -1512,6 +1538,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
         nthreads: Some(1),
@@ -1532,6 +1559,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
         nthreads: Some(1),
@@ -1546,6 +1574,7 @@ fn spur_rejects_zero_draws_reports_tuning_power_and_is_row_permutation_invariant
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined { emat: &emat, nrep },
         q,
         nthreads: Some(1),
@@ -1600,6 +1629,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &base_emat,
             nrep,
@@ -1617,6 +1647,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &base_emat,
             nrep,
@@ -1634,6 +1665,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x: 2,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &base_emat,
             nrep,
@@ -1651,6 +1683,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         n_y: 1,
         x_in: Some(&x_in),
         k_x: 2,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &base_emat,
             nrep,
@@ -1683,6 +1716,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
+        cluster_id: None,
         draws: HalfLifeDraws::Supplied {
             emat: &base_emat[..q * nrep],
             b: nrep,
@@ -1704,6 +1738,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             n_y: 1,
             x_in: None,
             k_x: 0,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &scaled,
                 nrep,
@@ -1721,6 +1756,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             n_y: 1,
             x_in: None,
             k_x: 0,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &scaled,
                 nrep,
@@ -1738,6 +1774,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             n_y: 1,
             x_in: Some(&x_in),
             k_x: 2,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &scaled,
                 nrep,
@@ -1755,6 +1792,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             n_y: 1,
             x_in: Some(&x_in),
             k_x: 2,
+            cluster_id: None,
             draws: SpurDraws::SuppliedCombined {
                 emat: &scaled,
                 nrep,
@@ -1787,6 +1825,7 @@ fn spur_explicit_draws_are_scale_invariant_across_extreme_magnitudes() {
             d: 2,
             metric: Metric::Euclidean,
             y: &y,
+            cluster_id: None,
             draws: HalfLifeDraws::Supplied {
                 emat: &scaled[..q * nrep],
                 b: nrep,
@@ -1857,6 +1896,7 @@ fn i0_resid_covers_small_correlation_tail_below_1e4_and_adaptive_halflife_refine
         n_y: 1,
         x_in: Some(&x_in),
         k_x,
+        cluster_id: None,
         draws: SpurDraws::SuppliedCombined {
             emat: &emat,
             nrep: 100,
@@ -1948,6 +1988,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedSeparate {
             emat_inf: &e_inf_a,
             b_inf,
@@ -1967,6 +2008,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedSeparate {
             emat_inf: &e_inf_b,
             b_inf,
@@ -1990,6 +2032,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedSeparate {
             emat_inf: &e_inf_a,
             b_inf,
@@ -2009,6 +2052,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedSeparate {
             emat_inf: &e_inf_b,
             b_inf,
@@ -2033,6 +2077,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
+        cluster_id: None,
         draws: crate::HalfLifeDraws::Supplied {
             emat: &e_inf_a,
             b: b_inf,
@@ -2048,6 +2093,7 @@ fn v06_joint_rotation_invariance_37_deg_under_tied_eigenspace() {
         d: 2,
         metric: Metric::Euclidean,
         y: &y,
+        cluster_id: None,
         draws: crate::HalfLifeDraws::Supplied {
             emat: &e_inf_b,
             b: b_inf,
@@ -2086,6 +2132,7 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
         d: 1,
         metric: Metric::Euclidean,
         y: &y,
+        cluster_id: None,
         draws: HalfLifeDraws::Seeded { seed: 42, b: 4999 },
         q: 8,
         level: 0.85,
@@ -2184,6 +2231,7 @@ fn halflife_physical_overflow_and_initial_grid_cache() {
         n_y: 1,
         x_in: None,
         k_x: 0,
+        cluster_id: None,
         draws: SpurDraws::SuppliedSeparate {
             emat_inf: &e_inf_ind,
             b_inf,
@@ -2244,6 +2292,7 @@ fn seeded_diagnostics_use_the_design_only_for_residual_tests() {
             n_y: 1,
             x_in: Some(&x),
             k_x: 2,
+            cluster_id: None,
             draws: SpurDraws::Seeded {
                 seed,
                 b_inf: 101,
@@ -2417,4 +2466,467 @@ fn tiled_residual_and_levels_lbm_match_dense() {
     .unwrap();
     assert_eq!(eigen_res.values.len(), q_res);
     assert_eq!(eigen_res.next_value, Some(0.0));
+}
+
+#[test]
+fn clustered_spur_identities_colocation_duplication_rank_and_tiled_parity() {
+    use rand::Rng;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    let mut rng = ChaCha8Rng::seed_from_u64(314_159);
+    let m = 24usize;
+    let coords: Vec<f64> = (0..m * 2).map(|_| rng.gen_range(-2.0..2.0)).collect();
+    let y: Vec<f64> = (0..m)
+        .map(|i| coords[2 * i] + rng.gen_range(-0.5..0.5))
+        .collect();
+    let x: Vec<f64> = (0..m)
+        .flat_map(|i| [1.0, coords[2 * i + 1] + rng.gen_range(-0.4..0.4)])
+        .collect();
+    let q = 4usize;
+    let draws = SpurDraws::Seeded {
+        seed: 19,
+        b_inf: 120,
+        b_tune: 40,
+    };
+    let hl_draws = HalfLifeDraws::Seeded { seed: 19, b: 120 };
+
+    // 1. Singleton clusters (1 obs per site) match unclustered identically across all procedures.
+    let singletons: Vec<usize> = (0..m).collect();
+    let req_u = SpurRequest {
+        coords: &coords,
+        n: m,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        n_y: 1,
+        x_in: Some(&x),
+        k_x: 2,
+        cluster_id: None,
+        draws,
+        q,
+        nthreads: Some(1),
+    };
+    let req_c = SpurRequest {
+        cluster_id: Some(&singletons),
+        ..req_u
+    };
+    for (a, b) in [
+        (
+            run_spur_i0(&req_u).unwrap().lr[0],
+            run_spur_i0(&req_c).unwrap().lr[0],
+        ),
+        (
+            run_spur_i1(&req_u).unwrap().lr[0],
+            run_spur_i1(&req_c).unwrap().lr[0],
+        ),
+        (
+            run_spur_i0_resid(&req_u).unwrap().lr[0],
+            run_spur_i0_resid(&req_c).unwrap().lr[0],
+        ),
+        (
+            run_spur_i1_resid(&req_u).unwrap().lr[0],
+            run_spur_i1_resid(&req_c).unwrap().lr[0],
+        ),
+    ] {
+        assert!((a - b).abs() < 1e-11, "singleton mismatch: {a} vs {b}");
+    }
+    let hl_u = run_spur_halflife(&SpurHalfLifeRequest {
+        coords: &coords,
+        n: m,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        cluster_id: None,
+        draws: hl_draws,
+        q,
+        level: 0.95,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    let hl_c = run_spur_halflife(&SpurHalfLifeRequest {
+        coords: &coords,
+        n: m,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        cluster_id: Some(&singletons),
+        draws: hl_draws,
+        q,
+        level: 0.95,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert_eq!(hl_u.trace, hl_c.trace);
+
+    // 2. Uniform 4x duplication (96 obs across 24 sites -> obs coloc = 3/95 > 0.03 while site coloc == 0).
+    let k_rep = 4usize;
+    let n_dup = m * k_rep;
+    let mut dup_ids = Vec::with_capacity(n_dup);
+    let mut dup_coords = Vec::with_capacity(n_dup * 2);
+    let mut dup_y = Vec::with_capacity(n_dup);
+    let mut dup_x = Vec::with_capacity(n_dup * 2);
+    for g in 0..m {
+        for _ in 0..k_rep {
+            dup_ids.push(g);
+            dup_coords.extend_from_slice(&coords[g * 2..(g + 1) * 2]);
+            dup_y.push(y[g]);
+            dup_x.extend_from_slice(&x[g * 2..(g + 1) * 2]);
+        }
+    }
+    // Unclustered I(0) on duplicated obs exceeds 0.03 colocation floor and fails.
+    let err_uncl = run_spur_i0_resid(&SpurRequest {
+        coords: &dup_coords,
+        n: n_dup,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &dup_y,
+        n_y: 1,
+        x_in: Some(&dup_x),
+        k_x: 2,
+        cluster_id: None,
+        draws,
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap_err();
+    assert_eq!(err_uncl.kind(), ErrorKind::CalibrationFailed);
+
+    // Clustered I(0), I(1), I(0)resid, I(1)resid, and half-life are exactly invariant to uniform duplication.
+    let req_dup = SpurRequest {
+        coords: &coords,
+        n: n_dup,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &dup_y,
+        n_y: 1,
+        x_in: Some(&dup_x),
+        k_x: 2,
+        cluster_id: Some(&dup_ids),
+        draws,
+        q,
+        nthreads: Some(1),
+    };
+    let i0_dup = run_spur_i0(&req_dup).unwrap();
+    let i1_dup = run_spur_i1(&req_dup).unwrap();
+    let i0r_dup = run_spur_i0_resid(&req_dup).unwrap();
+    let i1r_dup = run_spur_i1_resid(&req_dup).unwrap();
+    let i0_ref = run_spur_i0(&req_u).unwrap();
+    let i1_ref = run_spur_i1(&req_u).unwrap();
+    let i0r_ref = run_spur_i0_resid(&req_u).unwrap();
+    let i1r_ref = run_spur_i1_resid(&req_u).unwrap();
+    assert_eq!(i0r_dup.mesh_summary.colocation_fraction, 0.0);
+    assert!((i0_dup.lr[0] - i0_ref.lr[0]).abs() < 1e-11);
+    assert!((i1_dup.lr[0] - i1_ref.lr[0]).abs() < 1e-11);
+    assert!((i0r_dup.lr[0] - i0r_ref.lr[0]).abs() < 1e-11);
+    assert!((i1r_dup.lr[0] - i1r_ref.lr[0]).abs() < 1e-11);
+    assert!((i1r_dup.c_ref_norm - i1r_ref.c_ref_norm).abs() < 1e-11);
+    assert!((i1r_dup.pvalue[0] - i1r_ref.pvalue[0]).abs() < 1e-12);
+    let hl_dup = run_spur_halflife(&SpurHalfLifeRequest {
+        coords: &coords,
+        n: n_dup,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &dup_y,
+        cluster_id: Some(&dup_ids),
+        draws: hl_draws,
+        q,
+        level: 0.95,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert_eq!(hl_dup.trace, hl_u.trace);
+
+    // 3. Low residual site rank (Pandey shape: 10 sites, 3 block FEs -> residual site rank 7 < q = 8).
+    let m_low = 10usize;
+    let n_low = 50usize;
+    let low_coords = &coords[..m_low * 2];
+    let low_ids: Vec<usize> = (0..n_low).map(|i| i % m_low).collect();
+    let low_y: Vec<f64> = (0..n_low).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let mut low_x = Vec::with_capacity(n_low * 4);
+    for (i, &g) in low_ids.iter().enumerate() {
+        let block = if g < 3 {
+            0
+        } else if g < 6 {
+            1
+        } else {
+            2
+        };
+        low_x.extend_from_slice(&[
+            1.0,
+            if block == 1 { 1.0 } else { 0.0 },
+            if block == 2 { 1.0 } else { 0.0 },
+            (i as f64) * 0.1,
+        ]);
+    }
+    let err_rank = run_spur_i0_resid(&SpurRequest {
+        coords: low_coords,
+        n: n_low,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &low_y,
+        n_y: 1,
+        x_in: Some(&low_x),
+        k_x: 4,
+        cluster_id: Some(&low_ids),
+        draws,
+        q: 8,
+        nthreads: Some(1),
+    })
+    .unwrap_err();
+    assert!(err_rank.message().contains("insufficient positive rank"));
+
+    // 4. Unbalanced cluster sizes + within-site varying X and y:
+    //    (a) Dense SVD basis matches tiled Krylov basis AND unclustered obs-level M_X B_obs M_X.
+    //    (b) Clustered i1resid c_ref_norm and LR match exact unclustered obs-level i1resid.
+    //    (c) Overflow-safe site_mean_responses handles [-1e308, 1e308] + non-constant within-site y.
+    //    (d) Exact site FEs (G = 0) return InvalidInput on both dense and Krylov paths.
+    //    (e) Clustered halflife point-null supports h0 = 0 / Inf and rejects invalid cluster_id.
+    let m_t = 48usize;
+    let coords_t: Vec<f64> = (0..m_t * 2).map(|_| rng.gen_range(-2.0..2.0)).collect();
+    let mut ids_t = Vec::new();
+    let mut counts_t = vec![0usize; m_t];
+    for (g, slot) in counts_t.iter_mut().enumerate() {
+        let cnt = 1 + (g % 5); // unbalanced cluster sizes 1..=5 -> n_t = 144
+        *slot = cnt;
+        for _ in 0..cnt {
+            ids_t.push(g);
+        }
+    }
+    let n_t = ids_t.len();
+    let x_t: Vec<f64> = (0..n_t)
+        .flat_map(|i| [1.0, rng.gen_range(-1.0..1.0), (i as f64) * 0.01])
+        .collect();
+    let y_t: Vec<f64> = (0..n_t).map(|_| rng.gen_range(-2.0..2.0)).collect();
+    let obs_coords_t: Vec<f64> = ids_t
+        .iter()
+        .flat_map(|&g| coords_t[g * 2..(g + 1) * 2].iter().copied())
+        .collect();
+    let qx_t = prepare_resid_design(&x_t, n_t, 3, q).unwrap();
+    let geom_t = UnitDiameterGeometry::for_spur(&coords_t, m_t, 2, Metric::Euclidean).unwrap();
+    let obs_geom_t =
+        UnitDiameterGeometry::for_spur(&obs_coords_t, n_t, 2, Metric::Euclidean).unwrap();
+    let dense_basis =
+        prepare_clustered_resid_basis(&geom_t, &qx_t, n_t, &ids_t, &counts_t, q).unwrap();
+    let obs_basis = prepare_resid_basis(&obs_geom_t, &qx_t, q).unwrap();
+    let mut scratch_t = (Vec::new(), Vec::new());
+    let eigen_t = basis::clustered_projected_kernel_eigenpairs(
+        &geom_t,
+        n_t,
+        &ids_t,
+        Kernel::Brownian,
+        q,
+        |block, cols| residual_project_twice_in_place(block, &qx_t, n_t, 3, cols, &mut scratch_t),
+    )
+    .unwrap();
+    let (r_tiled, _) = select_leading_subspace_with_dim(
+        &eigen_t.values,
+        &eigen_t.vectors,
+        eigen_t.next_value,
+        &geom_t,
+        n_t,
+        n_t,
+        q,
+    )
+    .unwrap();
+    for other_r in [&r_tiled, &obs_basis.basis_r] {
+        let mut rot = vec![0.0_f64; q * q];
+        linalg::multiply(&dense_basis.basis_r, other_r, &mut rot, q, n_t, q, true);
+        let mut gram = vec![0.0_f64; q * q];
+        linalg::multiply(&rot, &rot, &mut gram, q, q, q, true);
+        for i in 0..q {
+            for j in 0..q {
+                let target = if i == j { 1.0 } else { 0.0 };
+                assert!((gram[i * q + j] - target).abs() < 1e-9);
+            }
+        }
+    }
+
+    // Unbalanced clustered i1resid matches exact obs-level i1resid on c_ref_norm and LR.
+    let draws_unbal = SpurDraws::Seeded {
+        seed: 23,
+        b_inf: 200,
+        b_tune: 500,
+    };
+    let i1r_cl_unbal = run_spur_i1_resid(&SpurRequest {
+        coords: &coords_t,
+        n: n_t,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y_t,
+        n_y: 1,
+        x_in: Some(&x_t),
+        k_x: 3,
+        cluster_id: Some(&ids_t),
+        draws: draws_unbal,
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    let i1r_obs_unbal = run_spur_i1_resid(&SpurRequest {
+        coords: &obs_coords_t,
+        n: n_t,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y_t,
+        n_y: 1,
+        x_in: Some(&x_t),
+        k_x: 3,
+        cluster_id: None,
+        draws: draws_unbal,
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert!((i1r_cl_unbal.c_ref_norm - i1r_obs_unbal.c_ref_norm).abs() < 1e-11);
+    assert!((i1r_cl_unbal.lr[0] - i1r_obs_unbal.lr[0]).abs() < 1e-10);
+
+    // Extreme finite response span [-1e308, 1e308] does not overflow site_mean_responses.
+    let mut y_extreme = vec![0.0_f64; n_t];
+    for (i, &g) in ids_t.iter().enumerate() {
+        y_extreme[i] = if g == 0 {
+            if i % 2 == 0 {
+                1.0e308
+            } else {
+                -1.0e308
+            }
+        } else {
+            ((g as f64) - 24.0) * 1.0e306 + (i as f64) * 1.0e304
+        };
+    }
+    let ext_means = site_mean_responses(&y_extreme, n_t, 1, m_t, &ids_t, &counts_t).unwrap();
+    assert!(ext_means.iter().all(|v| v.is_finite()));
+    let i0_ext = run_spur_i0(&SpurRequest {
+        coords: &coords_t,
+        n: n_t,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y_extreme,
+        n_y: 1,
+        x_in: None,
+        k_x: 0,
+        cluster_id: Some(&ids_t),
+        draws,
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert!(i0_ext.lr[0].is_finite());
+
+    // Exact site FEs (G = 0) return InvalidInput on both dense and Krylov paths.
+    let mut x_site_fe = vec![0.0_f64; n_t * m_t];
+    for (i, &g) in ids_t.iter().enumerate() {
+        x_site_fe[i * m_t + g] = 1.0;
+    }
+    let qx_fe = prepare_resid_design(&x_site_fe, n_t, m_t, q).unwrap();
+    let err_fe_dense = prepare_clustered_resid_basis(&geom_t, &qx_fe, n_t, &ids_t, &counts_t, q)
+        .err()
+        .expect("site FE design should fail dense path");
+    assert_eq!(err_fe_dense.kind(), ErrorKind::InvalidInput);
+    let mut scratch_fe = (Vec::new(), Vec::new());
+    let err_fe_krylov = basis::clustered_projected_kernel_eigenpairs(
+        &geom_t,
+        n_t,
+        &ids_t,
+        Kernel::Brownian,
+        q,
+        |block, cols| {
+            residual_project_twice_in_place(block, &qx_fe, n_t, m_t, cols, &mut scratch_fe)
+        },
+    )
+    .err()
+    .expect("site FE design should fail Krylov path");
+    assert_eq!(err_fe_krylov.kind(), ErrorKind::InvalidInput);
+
+    // Clustered half-life point-null endpoints (0 and Inf) and invalid cluster_id errors.
+    for h0 in [0.0, f64::INFINITY] {
+        let pt_u = run_spur_halflife_point(&SpurHalfLifePointRequest {
+            coords: &coords,
+            n: m,
+            d: 2,
+            metric: Metric::Euclidean,
+            y: &y,
+            cluster_id: None,
+            draws: hl_draws,
+            q,
+            h0_norm: h0,
+            level: 0.95,
+            nthreads: Some(1),
+        })
+        .unwrap();
+        let pt_d = run_spur_halflife_point(&SpurHalfLifePointRequest {
+            coords: &coords,
+            n: n_dup,
+            d: 2,
+            metric: Metric::Euclidean,
+            y: &dup_y,
+            cluster_id: Some(&dup_ids),
+            draws: hl_draws,
+            q,
+            h0_norm: h0,
+            level: 0.95,
+            nthreads: Some(1),
+        })
+        .unwrap();
+        assert_eq!(pt_u.pvalue, pt_d.pvalue);
+        assert_eq!(pt_u.accepted, pt_d.accepted);
+    }
+
+    // 5. Invalid cluster_id cases fail cleanly for both SPUR diagnostics and half-life.
+    let mut missing_site = singletons.clone();
+    missing_site[0] = 1;
+    assert_eq!(
+        run_spur_i0(&SpurRequest {
+            cluster_id: Some(&missing_site),
+            ..req_u
+        })
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        run_spur_halflife(&SpurHalfLifeRequest {
+            coords: &coords,
+            n: m,
+            d: 2,
+            metric: Metric::Euclidean,
+            y: &y,
+            cluster_id: Some(&missing_site),
+            draws: hl_draws,
+            q,
+            level: 0.95,
+            nthreads: Some(1),
+        })
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidInput
+    );
+    let mut oob_site = singletons;
+    oob_site[0] = m;
+    assert_eq!(
+        run_spur_i0(&SpurRequest {
+            cluster_id: Some(&oob_site),
+            ..req_u
+        })
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        run_spur_halflife(&SpurHalfLifeRequest {
+            coords: &coords,
+            n: m,
+            d: 2,
+            metric: Metric::Euclidean,
+            y: &y,
+            cluster_id: Some(&oob_site),
+            draws: hl_draws,
+            q,
+            level: 0.95,
+            nthreads: Some(1),
+        })
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidInput
+    );
 }

@@ -53,7 +53,8 @@ spur(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
 
 spurtest(formula, data, test, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, backend = NULL,
-  nthreads = NULL, draws = NULL, tuning_draws = NULL, design = NULL)
+  nthreads = NULL, draws = NULL, tuning_draws = NULL, design = NULL,
+  cluster = NULL)
 spurtest_i0(formula, data, ...)
 spurtest_i1(formula, data, ...)
 spurtest_i0resid(formula, data, ...)
@@ -61,11 +62,11 @@ spurtest_i1resid(formula, data, ...)
 
 spurhalflife(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, level = 95, normdist = FALSE, seed = 42,
-  backend = NULL, nthreads = NULL, draws = NULL)
+  backend = NULL, nthreads = NULL, draws = NULL, cluster = NULL)
 
 spurhalflife_point(formula, data, h0, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, level = 95, normdist = FALSE, seed = 42,
-  backend = NULL, nthreads = NULL, draws = NULL)
+  backend = NULL, nthreads = NULL, draws = NULL, cluster = NULL)
 
 spurtransform(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   prefix = "h_", transformation = "lbmgls", radius = NULL,

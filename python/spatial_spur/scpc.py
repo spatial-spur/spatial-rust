@@ -103,7 +103,8 @@ class _SampleResult:
 
     @property
     def n_sites(self) -> int:
-        return len(self.observations)
+        sites = getattr(self, "sites", None)
+        return len(sites) if sites is not None else len(self.observations)
 
     def __str__(self) -> str:
         return self.summary()

@@ -276,6 +276,76 @@ assert_error(spurtest_i0resid(y ~ x, d_col, design = "x", lon = "lon", lat = "la
 assert_error(spurtest_i0resid("y", d_col, design = matrix("x", nrow = nrow(d_col), ncol = 1L), lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "numeric")
 assert_error(spurtest_i0resid("y", d_col, design = x_mat[-1L, , drop = FALSE], lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "design rows")
 
+# Site-clustered SPUR diagnostics and half-life (uniform 4x duplication & colocation relief)
+set.seed(2027)
+m_cl <- 24L
+d_site <- data.frame(
+  site = paste0("s", seq_len(m_cl)),
+  a = runif(m_cl, 0, 4),
+  b = runif(m_cl, 0, 4),
+  x = rnorm(m_cl),
+  y = rnorm(m_cl),
+  stringsAsFactors = FALSE
+)
+cl_u_i0 <- spurtest_i0("y", d_site, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L)
+cl_u_i1 <- spurtest_i1("y", d_site, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L)
+cl_u_i0r <- spurtest_i0resid(y ~ x, d_site, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L)
+cl_u_i1r <- spurtest_i1resid(y ~ x, d_site, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L)
+cl_s_i1r <- spurtest_i1resid(y ~ x, d_site, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L, cluster = "site")
+cl_u_hl <- spurhalflife("y", d_site, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, seed = 19L, nthreads = 1L)
+cl_u_pt <- spurhalflife_point("y", d_site, 0.5, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, seed = 19L, nthreads = 1L)
+
+d_dup <- d_site[rep(seq_len(m_cl), 4L), ]
+rownames(d_dup) <- NULL
+assert_error(
+  spurtest_i0resid(y ~ x, d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L),
+  "co-located|0.03|calibration"
+)
+cl_d_i0 <- spurtest_i0("y", d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L, cluster = "site")
+cl_d_i1 <- spurtest_i1("y", d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L, cluster = "site")
+cl_d_i0r <- spurtest_i0resid(y ~ x, d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L, cluster = "site")
+cl_d_i1r <- spurtest_i1resid(y ~ x, d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L, cluster = "site")
+cl_d_des <- spurtest_i0resid("y", d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 200L, seed = 19L, nthreads = 1L, design = "x", cluster = d_dup$site)
+cl_d_hl <- spurhalflife("y", d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, seed = 19L, nthreads = 1L, cluster = "site")
+cl_d_pt <- spurhalflife_point("y", d_dup, 0.5, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, seed = 19L, nthreads = 1L, cluster = "site")
+stopifnot(
+  abs(cl_u_i0$lr - cl_d_i0$lr) < 1e-11, identical(cl_u_i0$pvalue, cl_d_i0$pvalue),
+  abs(cl_u_i1$lr - cl_d_i1$lr) < 1e-11, identical(cl_u_i1$pvalue, cl_d_i1$pvalue),
+  abs(cl_u_i0r$lr - cl_d_i0r$lr) < 1e-11, identical(cl_u_i0r$pvalue, cl_d_i0r$pvalue),
+  abs(cl_u_i1r$lr - cl_d_i1r$lr) < 1e-11, identical(cl_u_i1r$pvalue, cl_d_i1r$pvalue),
+  abs(cl_s_i1r$lr - cl_d_i1r$lr) < 1e-11, identical(cl_s_i1r$pvalue, cl_d_i1r$pvalue),
+  abs(cl_u_i1r$c_ref_norm - cl_d_i1r$c_ref_norm) < 1e-12,
+  abs(cl_u_i0r$lr - cl_d_des$lr) < 1e-11, identical(cl_u_i0r$pvalue, cl_d_des$pvalue),
+  identical(cl_d_i0r$n_obs, 4L * m_cl), identical(cl_d_i0r$n_sites, m_cl),
+  identical(cl_d_hl$n_obs, 4L * m_cl), identical(cl_d_hl$n_sites, m_cl),
+  identical(cl_d_pt$n_obs, 4L * m_cl), identical(cl_d_pt$n_sites, m_cl),
+  identical(cl_u_pt$pvalue, cl_d_pt$pvalue),
+  isTRUE(all.equal(cl_u_hl$hl_ci_lower, cl_d_hl$hl_ci_lower, tolerance = 1e-12)),
+  isTRUE(all.equal(cl_u_hl$hl_ci_upper, cl_d_hl$hl_ci_upper, tolerance = 1e-12))
+)
+d_dup_na <- d_dup
+d_dup_na$y[1L] <- NA_real_
+cl_na_col <- spurtest_i0resid(y ~ x, d_dup_na, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 40L, seed = 19L, nthreads = 1L, cluster = "site")
+cl_na_vec <- spurtest_i0resid(y ~ x, d_dup_na, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, nrep_tune = 40L, seed = 19L, nthreads = 1L, cluster = d_dup_na$site)
+stopifnot(abs(cl_na_col$lr - cl_na_vec$lr) < 1e-12, identical(cl_na_col$n_obs, 4L * m_cl - 1L), identical(cl_na_col$n_sites, m_cl))
+
+d_bad_cl <- d_dup
+d_bad_cl$a[m_cl + 1L] <- d_bad_cl$a[m_cl + 1L] + 0.25
+assert_error(spurtest_i0("y", d_bad_cl, coords_euclidean = c("a", "b"), q = 4L, nrep = 60L, nrep_tune = 31L, cluster = "site"), "constant within each spatial cluster")
+assert_error(spurtest_i0("y", d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 60L, nrep_tune = 31L, cluster = "missing_col"), "is missing")
+pt_inf_u <- spurhalflife_point("y", d_site, Inf, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, seed = 19L, nthreads = 1L)
+pt_inf_d <- spurhalflife_point("y", d_dup, Inf, coords_euclidean = c("a", "b"), q = 4L, nrep = 120L, seed = 19L, nthreads = 1L, cluster = "site")
+stopifnot(identical(pt_inf_u$pvalue, pt_inf_d$pvalue), identical(pt_inf_u$accepted, pt_inf_d$accepted))
+d_geo_cl <- data.frame(
+  site = rep(seq_len(12L), each = 3L),
+  lon = rep(seq(-180, 170, length.out = 12L), each = 3L),
+  lat = rep(seq(-30, 30, length.out = 12L), each = 3L),
+  y = rnorm(36L)
+)
+d_geo_cl$lon[2L] <- 180
+geo_cl_res <- spurtest_i0("y", d_geo_cl, lon = "lon", lat = "lat", cluster = "site", q = 4L, nrep = 60L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+stopifnot(identical(geo_cl_res$n_obs, 36L), identical(geo_cl_res$n_sites, 12L), is.finite(geo_cl_res$lr))
+
 base_1d <- data.frame(s = c(0, 1, 17 / 8), y = c(0, 1, 4))
 shift_1d <- transform(base_1d, s = s + 1e15)
 stopifnot(isTRUE(all.equal(spurtransform("y", base_1d, coords_euclidean = "s", transformation = "nn", nthreads = 1L)$h_y, c(-1, 1, 3), tolerance = 1e-12)),
@@ -529,11 +599,14 @@ if (requireNamespace("fixest", quietly = TRUE)) {
             max(abs(t_fe$pvalue - t_dum$pvalue)) < 1e-10)
 }
 
-# GC torture smoke test for R PROTECT/UNPROTECT LIFO safety on SCPC WLS and SVP wrappers
+# GC torture smoke test for R PROTECT/UNPROTECT LIFO safety on SCPC WLS, clustered SPUR, and SVP wrappers
 gctorture(TRUE)
 gc_ok <- FALSE
 tryCatch({
   invisible(scpc(wls_fit, d_w, lon = "lon", lat = "lat", nthreads = 1L))
+  invisible(spurtest_i0resid(y ~ x, d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 60L, nrep_tune = 31L, seed = 19L, nthreads = 1L, cluster = "site"))
+  invisible(spurhalflife("y", d_dup, coords_euclidean = c("a", "b"), q = 4L, nrep = 60L, seed = 19L, nthreads = 1L, cluster = "site"))
+  invisible(spurhalflife_point("y", d_dup, 0.5, coords_euclidean = c("a", "b"), q = 4L, nrep = 60L, seed = 19L, nthreads = 1L, cluster = "site"))
   invisible(svptest(svp_fit, d, lon = "lon", lat = "lat", q = 4L, nthreads = 1L))
   invisible(svpscale(svp_fit, d, lon = "lon", lat = "lat", q = 4L, nrep = 600L, seed = 11L, nthreads = 1L))
   gc_ok <- TRUE

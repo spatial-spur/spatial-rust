@@ -31,6 +31,7 @@ Levels diagnostics ({cmd:i0}, {cmd:i1}) take a single numeric variable; residual
 {synopt :{opt nrep_tune(#)}}number of Monte Carlo draws for alternative tuning; default is {cmd:100000} (or {opt nrep()} when only {opt drawfile()} is given){p_end}
 {synopt :{opt seed(#)}}random seed in {cmd:[0, 4294967295]}; default is {cmd:42}{p_end}
 {synopt :{opt lat:long}}interpret {cmd:s_1}, {cmd:s_2} as latitude and longitude in degrees{p_end}
+{synopt :{opt cl:uster(varname)}}spatial site identifier with constant coordinates within each cluster{p_end}
 {synopt :{opt back:end(string)}}native backend ({cmd:rust} or {cmd:auto}){p_end}
 {synopt :{opt nt:hreads(#)}}thread count override for the Rust backend{p_end}
 {synopt :{opt drawfile(filename)}}precomputed little-endian float64 inference draws of dimension {cmd:q x nrep} (or legacy {cmd:2*q x nrep}){p_end}
@@ -82,6 +83,7 @@ Levels diagnostics ({cmd:i0}, {cmd:i1}) take a single numeric variable; residual
 {synopt:{cmd:r(normalization)}}{cmd:sample diameter}{p_end}
 {synopt:{cmd:r(statistic_normalization)}}{cmd:unit_trace}{p_end}
 {synopt:{cmd:r(coordinate_units)}}{cmd:meters} or {cmd:coordinate units}{p_end}
+{synopt:{cmd:r(spatial_cluster)}}spatial site identifier variable name when {opt cluster()} is specified{p_end}
 {synopt:{cmd:r(calibration_status)}, {cmd:r(tuning_status)}}calibration and tuning status labels{p_end}
 {synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(profile_id)}, {cmd:r(rng_id)}, {cmd:r(provider)}}Rust runtime and 0.6.0 metadata{p_end}
 

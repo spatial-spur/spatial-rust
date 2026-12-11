@@ -306,7 +306,7 @@ pub(crate) fn equilibrate(a: &mut [f64], cols: usize) -> Vec<f64> {
 pub(crate) struct ThinSvd {
     pub(crate) u: Vec<f64>,
     pub(crate) s: Vec<f64>,
-    vt: Vec<f64>,
+    pub(crate) vt: Vec<f64>,
 }
 
 pub(crate) fn thin_svd(

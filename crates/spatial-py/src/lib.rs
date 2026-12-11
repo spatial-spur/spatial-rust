@@ -935,18 +935,23 @@ fn run_spur_test_impl<'py>(
     tuning_draws: Option<&Bound<'py, PyAny>>,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
+    cluster_id: Option<&Bound<'py, PyAny>>,
     x_in: Option<&Bound<'py, PyAny>>,
     is_i0: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let nthreads_usize = parse_nthreads(nthreads)?;
     let input = NumpyInput::new(py)?;
-    let (coords_vec, n, d, metric) = input.coords(coords, latlong)?;
-    let (y_vec, n_y, _) = input.responses(y, n, "y")?;
+    let (coords_vec, n_sites, d, metric) = input.coords(coords, latlong)?;
+    let cluster_ids = cluster_id
+        .map(|cid| input.indices(cid, n_sites, "cluster_id", "sites"))
+        .transpose()?;
+    let n_obs = cluster_ids.as_ref().map_or(n_sites, Vec::len);
+    let (y_vec, n_y, _) = input.responses(y, n_obs, "y")?;
     let py_draws = resolve_py_spur_draws(&input, q, nrep, nrep_tune, seed, draws, tuning_draws)?;
     let (x_vec, k_x) = match x_in {
         Some(x_obj) => {
             let (xv, xr, xc) = input.matrix(x_obj, "x_in")?;
-            check_rows(xr, n, "x_in rows")?;
+            check_rows(xr, n_obs, "x_in rows")?;
             (Some(xv), xc)
         }
         None => (None, 0),
@@ -954,13 +959,14 @@ fn run_spur_test_impl<'py>(
 
     let req = SpurRequest {
         coords: &coords_vec,
-        n,
+        n: n_obs,
         d,
         metric,
         y: &y_vec,
         n_y,
         x_in: x_vec.as_deref(),
         k_x,
+        cluster_id: cluster_ids.as_deref(),
         draws: py_draws.as_borrowed(),
         q,
         nthreads: nthreads_usize,
@@ -991,7 +997,7 @@ fn run_spur_test_impl<'py>(
 macro_rules! py_spur_test_fn {
     ($fn_name:ident($($x:ident)?), $is_i0:expr, $design:expr) => {
         #[pyfunction]
-        #[pyo3(signature = (coords, y, $($x,)? q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None))]
+        #[pyo3(signature = (coords, y, $($x,)? q, nrep = None, nrep_tune = None, seed = None, draws = None, tuning_draws = None, latlong = false, nthreads = None, cluster_id = None))]
         #[allow(clippy::too_many_arguments)]
         fn $fn_name<'py>(
             py: Python<'py>,
@@ -1006,6 +1012,7 @@ macro_rules! py_spur_test_fn {
             tuning_draws: Option<Bound<'py, PyAny>>,
             latlong: bool,
             nthreads: Option<Bound<'py, PyAny>>,
+            cluster_id: Option<Bound<'py, PyAny>>,
         ) -> PyResult<Bound<'py, PyDict>> {
             run_spur_test_impl(
                 py,
@@ -1019,6 +1026,7 @@ macro_rules! py_spur_test_fn {
                 tuning_draws.as_ref(),
                 latlong,
                 nthreads,
+                cluster_id.as_ref(),
                 $design,
                 $is_i0,
             )
@@ -1043,19 +1051,26 @@ fn parse_hl_inputs<'py>(
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
     level: f64,
+    cluster_id: Option<Bound<'py, PyAny>>,
 ) -> PyResult<OwnedSpurHalfLifeRequest> {
     let nthreads = parse_nthreads(nthreads)?;
     let input = NumpyInput::new(py)?;
-    let (coords, n, d, metric) = input.coords(coords, latlong)?;
+    let (coords, n_sites, d, metric) = input.coords(coords, latlong)?;
+    let cluster_ids = cluster_id
+        .as_ref()
+        .map(|cid| input.indices(cid, n_sites, "cluster_id", "sites"))
+        .transpose()?;
+    let n_obs = cluster_ids.as_ref().map_or(n_sites, Vec::len);
     let y = input.vector(y, "y")?;
-    check_rows(y.len(), n, "y length")?;
+    check_rows(y.len(), n_obs, "y length")?;
     let draws = resolve_py_halflife_draws(&input, q, nrep, seed, draws.as_ref())?;
     Ok(OwnedSpurHalfLifeRequest {
         coords,
-        n,
+        n: n_obs,
         d,
         metric,
         y,
+        cluster_id: cluster_ids,
         draws,
         q,
         level,
@@ -1064,7 +1079,7 @@ fn parse_hl_inputs<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, y, q, nrep = None, seed = None, draws = None, level = 0.95, normdist = true, latlong = false, nthreads = None))]
+#[pyo3(signature = (coords, y, q, nrep = None, seed = None, draws = None, level = 0.95, normdist = true, latlong = false, nthreads = None, cluster_id = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_spur_halflife<'py>(
     py: Python<'py>,
@@ -1078,16 +1093,17 @@ fn run_spur_halflife<'py>(
     normdist: bool,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
+    cluster_id: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let request = parse_hl_inputs(
-        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level,
+        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level, cluster_id,
     )?;
     let output = allow_threads_checked(py, || request.confidence_set())?.map_err(map_core_err)?;
     build_spur_halflife_dict(py, output, normdist)
 }
 
 #[pyfunction]
-#[pyo3(signature = (coords, y, q, h0, normdist = true, nrep = None, seed = None, draws = None, level = 0.95, latlong = false, nthreads = None))]
+#[pyo3(signature = (coords, y, q, h0, normdist = true, nrep = None, seed = None, draws = None, level = 0.95, latlong = false, nthreads = None, cluster_id = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_spur_halflife_point<'py>(
     py: Python<'py>,
@@ -1102,9 +1118,10 @@ fn run_spur_halflife_point<'py>(
     #[pyo3(from_py_with = "extract_f64")] level: f64,
     latlong: bool,
     nthreads: Option<Bound<'py, PyAny>>,
+    cluster_id: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let request = parse_hl_inputs(
-        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level,
+        py, coords, y, q, nrep, seed, draws, latlong, nthreads, level, cluster_id,
     )?;
     let output =
         allow_threads_checked(py, || request.test_point(h0, normdist))?.map_err(map_core_err)?;

@@ -130,7 +130,7 @@ fn cluster_coordinates(
     let m_obs = cl_raw.len();
     if m_obs < 2 {
         return Err(format!(
-            "too few active observations ({m_obs}) for clustered SCPC"
+            "too few active observations ({m_obs}) for clustered spatial estimation"
         ));
     }
     let mut cluster_id = Vec::with_capacity(m_obs);
@@ -145,7 +145,9 @@ fn cluster_coordinates(
     }
     let n_clust = max_id + 1;
     if n_clust < 2 {
-        return Err(format!("too few active clusters ({n_clust}) for SCPC"));
+        return Err(format!(
+            "too few active clusters ({n_clust}) for spatial estimation"
+        ));
     }
 
     let mut seen = vec![false; n_clust];

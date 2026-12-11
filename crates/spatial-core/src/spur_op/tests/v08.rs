@@ -105,6 +105,7 @@ fn v08_release_gate_060_vs_050_vs_oracle() {
             d: 2,
             metric,
             y,
+            cluster_id: None,
             draws: HalfLifeDraws::Seeded { seed, b },
             q,
             level,

@@ -11,6 +11,7 @@ from spatial_spur import (
     spurhalflife_point,
     spurtest_i0,
     spurtest_i0resid,
+    spurtest_i1,
     spurtest_i1resid,
     spurtransform,
 )
@@ -629,3 +630,164 @@ def test_rank_tolerant_and_non_formula_residual_spur():
         spurtest_i0resid("y", df, design=df["x"].to_numpy(), **opts)
     with pytest.raises(ValueError, match="constant"):
         spurtest_i0resid("y", df, design=df[["x"]].to_numpy(), **opts)
+
+
+def test_clustered_spur_and_halflife():
+    rng = np.random.default_rng(2027)
+    m = 24
+    sites_df = pd.DataFrame(
+        {
+            "site": [f"s{i}" for i in range(m)],
+            "a": rng.uniform(0.0, 4.0, size=m),
+            "b": rng.uniform(0.0, 4.0, size=m),
+            "x": rng.normal(size=m),
+            "y": rng.normal(size=m),
+        }
+    )
+    opts = {
+        "coords_euclidean": ["a", "b"],
+        "q": 4,
+        "nrep": 120,
+        "nrep_tune": 200,
+        "seed": 19,
+        "nthreads": 1,
+    }
+    hl_opts = {
+        "coords_euclidean": ["a", "b"],
+        "q": 4,
+        "nrep": 120,
+        "seed": 19,
+        "nthreads": 1,
+    }
+
+    # 1. Singleton clusters match unclustered exactly across all diagnostics and half-life.
+    u_i0 = spurtest_i0("y", sites_df, **opts)
+    u_i1 = spurtest_i1("y", sites_df, **opts)
+    u_i0r = spurtest_i0resid("y ~ x", sites_df, **opts)
+    u_i1r = spurtest_i1resid("y ~ x", sites_df, **opts)
+    u_hl = spurhalflife("y", sites_df, **hl_opts)
+    u_pt = spurhalflife_point("y", sites_df, 0.5, **hl_opts)
+
+    c_i0 = spurtest_i0("y", sites_df, cluster="site", **opts)
+    c_i1 = spurtest_i1("y", sites_df, cluster="site", **opts)
+    c_i0r = spurtest_i0resid("y ~ x", sites_df, cluster="site", **opts)
+    c_i1r = spurtest_i1resid("y ~ x", sites_df, cluster="site", **opts)
+    c_hl = spurhalflife("y", sites_df, cluster="site", **hl_opts)
+    c_pt = spurhalflife_point("y", sites_df, 0.5, cluster="site", **hl_opts)
+
+    for u, c in ((u_i0, c_i0), (u_i1, c_i1), (u_i0r, c_i0r), (u_i1r, c_i1r)):
+        assert np.isclose(u.lr, c.lr, atol=1e-12)
+        assert u.pvalue == c.pvalue
+        assert c.n_obs == m and c.n_sites == m
+    assert np.isclose(u_hl.ci_lower, c_hl.ci_lower, atol=1e-12, equal_nan=True)
+    assert np.isclose(u_hl.ci_upper, c_hl.ci_upper, atol=1e-12, equal_nan=True)
+    assert u_pt.pvalue == c_pt.pvalue and c_pt.n_obs == m and c_pt.n_sites == m
+
+    # 2. Uniform 4x duplication (96 obs / 24 sites -> obs coloc 3/95 > 0.03): unclustered fails,
+    #    clustered succeeds and matches 24-site results identically.
+    dup = pd.concat([sites_df] * 4, ignore_index=True)
+    with pytest.raises(ValueError, match="co-located|0.03|calibration"):
+        spurtest_i0resid("y ~ x", dup, **opts)
+
+    d_i0 = spurtest_i0("y", dup, cluster="site", **opts)
+    d_i1 = spurtest_i1("y", dup, cluster="site", **opts)
+    d_i0r = spurtest_i0resid("y ~ x", dup, cluster="site", **opts)
+    d_i1r = spurtest_i1resid("y ~ x", dup, cluster="site", **opts)
+    d_design = spurtest_i0resid("y", dup, design=["x"], cluster=dup["site"].to_numpy(), **opts)
+    d_hl = spurhalflife("y", dup, cluster="site", **hl_opts)
+    d_pt = spurhalflife_point("y", dup, 0.5, cluster="site", **hl_opts)
+
+    for u, d in (
+        (u_i0, d_i0),
+        (u_i1, d_i1),
+        (u_i0r, d_i0r),
+        (u_i1r, d_i1r),
+        (u_i0r, d_design),
+    ):
+        assert np.isclose(u.lr, d.lr, atol=1e-11)
+        assert u.pvalue == d.pvalue
+        assert d.n_obs == 4 * m and d.n_sites == m
+    assert d_i0r.mesh_summary["colocation_fraction"] == 0.0
+    assert d_hl.n_obs == 4 * m and d_hl.n_sites == m
+    assert np.isclose(u_hl.ci_lower, d_hl.ci_lower, atol=1e-12, equal_nan=True)
+    assert np.isclose(u_hl.ci_upper, d_hl.ci_upper, atol=1e-12, equal_nan=True)
+    assert d_pt.pvalue == u_pt.pvalue and d_pt.n_obs == 4 * m and d_pt.n_sites == m
+
+    # 3. Formula NA dropping aligns external cluster vector identically to column-name cluster.
+    dup_na = dup.copy()
+    dup_na.loc[0, "y"] = np.nan
+    na_col = spurtest_i0resid("y ~ x", dup_na, cluster="site", **opts)
+    na_vec = spurtest_i0resid("y ~ x", dup_na, cluster=dup_na["site"].to_list(), **opts)
+    assert np.isclose(na_col.lr, na_vec.lr, atol=1e-12)
+    assert na_col.n_obs == 4 * m - 1 and na_col.n_sites == m
+
+    # 4. Pandey-like rank deficiency (10 sites, 3 block FEs -> residual site rank 7 < q = 8).
+    low = pd.DataFrame(
+        {
+            "site": np.arange(50) % 10,
+            "a": sites_df["a"].to_numpy()[np.arange(50) % 10],
+            "b": sites_df["b"].to_numpy()[np.arange(50) % 10],
+            "block": (np.arange(50) % 10) // 4,
+            "x": rng.normal(size=50),
+            "y": rng.normal(size=50),
+        }
+    )
+    with pytest.raises(ValueError, match="rank"):
+        spurtest_i0resid(
+            "y ~ x + C(block)",
+            low,
+            cluster="site",
+            coords_euclidean=["a", "b"],
+            q=8,
+            nrep=80,
+            nrep_tune=30,
+            seed=5,
+            nthreads=1,
+        )
+
+    # 5. Non-constant coordinates within cluster, missing cluster, and bad cluster types error cleanly.
+    bad_coords = dup.copy()
+    bad_coords.loc[m, "a"] += 0.25
+    with pytest.raises(ValueError, match="constant within each spatial cluster"):
+        spurtest_i0("y", bad_coords, cluster="site", **opts)
+    bad_na = dup.copy()
+    bad_na.loc[0, "site"] = None
+    with pytest.raises(ValueError, match="missing labels"):
+        spurtest_i0("y", bad_na, cluster="site", **opts)
+    with pytest.raises(ValueError, match="Spatial cluster column"):
+        spurtest_i0("y", dup, cluster="missing_col", **opts)
+    with pytest.raises(TypeError, match="cluster"):
+        spurtest_i0("y", dup, cluster=b"site", **opts)
+    with pytest.raises(ValueError, match="one-dimensional"):
+        spurtest_i0("y", dup, cluster=np.array("s0"), **opts)
+
+    # 6. MultiIndex cluster labels on formula call, h0=inf with cluster, and ±180 seam canonicalization.
+    mi_labels = pd.MultiIndex.from_tuples([(s, 1) for s in dup_na["site"]])
+    na_mi = spurtest_i0resid("y ~ x", dup_na, cluster=mi_labels, **opts)
+    assert np.isclose(na_col.lr, na_mi.lr, atol=1e-12)
+    pt_inf_u = spurhalflife_point("y", sites_df, np.inf, **hl_opts)
+    pt_inf_d = spurhalflife_point("y", dup, np.inf, cluster="site", **hl_opts)
+    assert pt_inf_u.pvalue == pt_inf_d.pvalue and pt_inf_u.accepted == pt_inf_d.accepted
+
+    geo = pd.DataFrame(
+        {
+            "site": np.repeat(np.arange(12), 3),
+            "lon": np.repeat(np.linspace(-180.0, 170.0, 12), 3),
+            "lat": np.repeat(np.linspace(-30.0, 30.0, 12), 3),
+            "y": rng.normal(size=36),
+        }
+    )
+    geo.loc[1, "lon"] = 180.0  # canonicalizes to -180.0 matching site 0
+    geo_res = spurtest_i0(
+        "y",
+        geo,
+        lon="lon",
+        lat="lat",
+        cluster="site",
+        q=4,
+        nrep=60,
+        nrep_tune=30,
+        seed=7,
+        nthreads=1,
+    )
+    assert geo_res.n_obs == 36 and geo_res.n_sites == 12 and np.isfinite(geo_res.lr)

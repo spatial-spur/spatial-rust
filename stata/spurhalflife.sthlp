@@ -29,6 +29,7 @@
 {synopt :{opt h0(string)}}point-null half-life value in {cmd:[0, inf]} (in coordinate units/meters, or diameters with {opt normdist}){p_end}
 {synopt :{opt lat:long}}interpret {cmd:s_1}, {cmd:s_2} as latitude and longitude in degrees{p_end}
 {synopt :{opt norm:dist}}report endpoints (or interpret {opt h0()}) divided by sample diameter{p_end}
+{synopt :{opt cl:uster(varname)}}spatial site identifier with constant coordinates within each cluster{p_end}
 {synopt :{opt back:end(string)}}native backend ({cmd:rust} or {cmd:auto}){p_end}
 {synopt :{opt nt:hreads(#)}}thread count override for the Rust backend{p_end}
 {synopt :{opt drawfile(filename)}}precomputed little-endian float64 draws of dimension {cmd:q x nrep}{p_end}
@@ -76,6 +77,7 @@ By default, endpoints are expressed in coordinate units (or meters with {opt lat
 {synopt:{cmd:r(status)}, {cmd:r(bypass_reason)}}half-life search status or point-null bypass label{p_end}
 {synopt:{cmd:r(distance_units)}}{cmd:meters} or {cmd:input_units}{p_end}
 {synopt:{cmd:r(normalization)}}{cmd:sample diameter} (confidence-set mode){p_end}
+{synopt:{cmd:r(spatial_cluster)}}spatial site identifier variable name when {opt cluster()} is specified{p_end}
 {synopt:{cmd:r(backend)}, {cmd:r(specification)}, {cmd:r(profile_id)}, {cmd:r(rng_id)}, {cmd:r(provider)}}Rust runtime and 0.6.0 metadata{p_end}
 
 {p2col 5 22 26 2: Matrices}{p_end}

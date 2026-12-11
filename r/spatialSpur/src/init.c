@@ -133,12 +133,12 @@ SP_DEF_GETTER(sp_r_ncols, int, Rf_ncols, 0)
     entry(wrap__rust_run_model_scpc, 21) \
     entry(wrap__rust_build_info, 0) \
     entry(wrap__rust_canonical_lonlat, 1) \
-    entry(wrap__rust_run_spur_i0, 10) \
-    entry(wrap__rust_run_spur_i1, 10) \
-    entry(wrap__rust_run_spur_i0_resid, 11) \
-    entry(wrap__rust_run_spur_i1_resid, 11) \
-    entry(wrap__rust_run_spur_halflife, 10) \
-    entry(wrap__rust_run_spur_halflife_point, 11) \
+    entry(wrap__rust_run_spur_i0, 11) \
+    entry(wrap__rust_run_spur_i1, 11) \
+    entry(wrap__rust_run_spur_i0_resid, 12) \
+    entry(wrap__rust_run_spur_i1_resid, 12) \
+    entry(wrap__rust_run_spur_halflife, 11) \
+    entry(wrap__rust_run_spur_halflife_point, 12) \
     entry(wrap__rust_run_spur_transform, 8) \
     entry(wrap__rust_run_spur_pipeline, 12) \
     entry(wrap__rust_run_svp_test, 12) \

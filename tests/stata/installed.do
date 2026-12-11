@@ -504,4 +504,78 @@ capture quietly scpc, nthreads(1)
 assert _rc == 198
 restore
 
+// Site-clustered SPUR diagnostics and half-life (uniform 4x duplication & colocation relief).
+preserve
+clear
+set seed 2027
+set obs 24
+gen int site = _n
+gen double s_1 = runiform(0, 4)
+gen double s_2 = runiform(0, 4)
+gen double x = rnormal()
+gen double y = rnormal()
+quietly spurtest i0 y, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+local ref_i0_stat = r(teststat)
+local ref_i0_p = r(p)
+quietly spurtest i1 y, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+local ref_i1_stat = r(teststat)
+quietly spurtest i0resid y x, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+local ref_i0r_stat = r(teststat)
+local ref_i0r_p = r(p)
+quietly spurtest i1resid y x, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+local ref_i1r_stat = r(teststat)
+quietly spurhalflife y, q(4) nrep(120) seed(19) nthreads(1)
+local ref_hl_l = r(ci_l)
+local ref_hl_u = r(ci_u)
+quietly spurhalflife y, h0(0.5) q(4) nrep(120) seed(19) nthreads(1)
+local ref_pt_p = r(p)
+
+expand 4
+capture quietly spurtest i0resid y x, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert _rc != 0
+
+quietly spurtest i0 y, cluster(site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i0_stat') < 1e-11 & abs(r(p) - `ref_i0_p') < 1e-12
+assert r(n_obs) == 96 & r(n_sites) == 24 & "`r(spatial_cluster)'" == "site"
+quietly spurtest i1 y, cluster(site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i1_stat') < 1e-11 & r(n_obs) == 96 & r(n_sites) == 24
+quietly spurtest i0resid y x, cluster(site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i0r_stat') < 1e-11 & abs(r(p) - `ref_i0r_p') < 1e-12
+assert r(n_obs) == 96 & r(n_sites) == 24 & "`r(spatial_cluster)'" == "site"
+quietly spurtest i1resid y x, cluster(site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i1r_stat') < 1e-11 & r(n_obs) == 96 & r(n_sites) == 24
+quietly spurhalflife y, cluster(site) q(4) nrep(120) seed(19) nthreads(1)
+assert r(n_obs) == 96 & r(n_sites) == 24 & "`r(spatial_cluster)'" == "site"
+assert (missing(`ref_hl_l') & missing(r(ci_l))) | abs(r(ci_l) - `ref_hl_l') < 1e-12
+assert (missing(`ref_hl_u') & missing(r(ci_u))) | abs(r(ci_u) - `ref_hl_u') < 1e-12
+quietly spurhalflife y, h0(0.5) cluster(site) q(4) nrep(120) seed(19) nthreads(1)
+assert abs(r(p) - `ref_pt_p') < 1e-12 & r(n_obs) == 96 & r(n_sites) == 24 & "`r(spatial_cluster)'" == "site"
+quietly spurhalflife y, h0(inf) cluster(site) q(4) nrep(120) seed(19) nthreads(1)
+assert r(n_obs) == 96 & r(n_sites) == 24 & r(t0) == 1
+
+// String cluster(), if-sample filtering with missing cluster outside sample, and missing inside sample.
+gen str8 cl_site = "site_" + string(site)
+quietly spurtest i0 y, cluster(cl_site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i0_stat') < 1e-11 & "`r(spatial_cluster)'" == "cl_site"
+replace cl_site = "" in 1
+capture quietly spurtest i0 y, cluster(cl_site) q(4) nrep(60) nrep_tune(31) seed(19) nthreads(1)
+assert _rc == 198
+quietly spurtest i0 y if _n > 1, cluster(cl_site) q(4) nrep(60) nrep_tune(31) seed(19) nthreads(1)
+assert r(n_obs) == 95 & r(n_sites) == 24
+
+// Non-constant coordinates within cluster rejected; latlong ±180 seam canonicalized within cluster.
+replace s_1 = s_1 + 0.25 in 25
+capture quietly spurtest i0 y, cluster(site) q(4) nrep(60) nrep_tune(31) seed(19) nthreads(1)
+assert _rc != 0
+clear
+set obs 36
+gen int site = ceil(_n / 3)
+gen double s_1 = -30 + (site - 1) * 5
+gen double s_2 = -180 + (site - 1) * 30
+replace s_2 = 180 in 2
+gen double y = rnormal()
+quietly spurtest i0 y, latlong cluster(site) q(4) nrep(60) nrep_tune(31) seed(7) nthreads(1)
+assert r(n_obs) == 36 & r(n_sites) == 12
+restore
+
 di "Stata installed integration checks passed"
