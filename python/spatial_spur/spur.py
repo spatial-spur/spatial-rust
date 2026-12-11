@@ -500,6 +500,21 @@ def _explicit_design(
             cols.append(values)
         x = np.column_stack(cols)
     else:
+        if isinstance(design, pd.DataFrame):
+            if len(design) != len(data):
+                raise ValueError("design rows must match data rows")
+            if not design.index.equals(data.index):
+                if (
+                    design.index.isna().any()
+                    or data.index.isna().any()
+                    or not data.index.is_unique
+                    or not design.index.is_unique
+                ):
+                    raise ValueError("Residual design index does not match data index")
+                pos = design.index.get_indexer(data.index)
+                if (pos < 0).any():
+                    raise ValueError("Residual design index does not match data index")
+                design = design.iloc[pos]
         x = numeric_matrix(design, "Residual design")
     if len(x) != len(data):
         raise ValueError("design rows must match data rows")

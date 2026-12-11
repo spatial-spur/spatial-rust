@@ -567,9 +567,19 @@ def test_rank_tolerant_and_non_formula_residual_spur():
     x_mat = np.column_stack([np.ones(n), df["x"].to_numpy()])
     by_arr = spurtest_i0resid("y", df, design=x_mat, **opts)
     by_df = spurtest_i0resid("y", df, design=pd.DataFrame(x_mat, columns=["c", "x"]), **opts)
-    for res in (by_cols, by_idx, by_cols_dup, by_arr, by_df):
+    by_df_shuf = spurtest_i0resid(
+        "y", df, design=pd.DataFrame(x_mat, index=df.index, columns=["c", "x"]).iloc[::-1], **opts
+    )
+    for res in (by_cols, by_idx, by_cols_dup, by_arr, by_df, by_df_shuf):
         assert np.isclose(res.lr, ref_x.lr, atol=1e-11)
         assert res.pvalue == ref_x.pvalue
+    with pytest.raises(ValueError, match="index"):
+        spurtest_i0resid(
+            "y",
+            df,
+            design=pd.DataFrame(x_mat, index=np.arange(n) + 1000, columns=["c", "x"]),
+            **opts,
+        )
 
     # Multi-way FE concat with overlapping column names (0, 1, ...) must succeed.
     fe_dup_df = pd.concat(

@@ -263,8 +263,11 @@ res_cols <- spurtest_i0resid("y", d_col, design = c(deparse.level = "x", b = "x_
 x_mat <- cbind(1, d_col$x)
 res_mat <- spurtest_i0resid("y", d_col, design = x_mat, lon = "lon", lat = "lat", q = 4L,
                             nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
-res_df <- spurtest_i0resid("y", d_col, design = data.frame(c = 1, x = d_col$x), lon = "lon", lat = "lat", q = 4L,
+res_df <- spurtest_i0resid("y", d_col, design = data.frame(c = 1, x = d_col$x, row.names = rownames(d_col)), lon = "lon", lat = "lat", q = 4L,
                            nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+x_df_labeled <- data.frame(c = 1, x = d_col$x, row.names = rownames(d_col))[rev(seq_len(nrow(d_col))), , drop = FALSE]
+res_df_shuf <- spurtest_i0resid("y", d_col, design = x_df_labeled, lon = "lon", lat = "lat", q = 4L,
+                                nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
 res_int_ref <- spurtest_i0resid(y ~ 1, d_col, lon = "lon", lat = "lat", q = 4L,
                                 nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
 res_empty <- spurtest_i0resid("y", d_col, design = character(0), lon = "lon", lat = "lat", q = 4L,
@@ -276,6 +279,7 @@ stopifnot(abs(res_base$lr - res_col$lr) < 1e-11, identical(res_base$pvalue, res_
           abs(res_cols$lr - res_ref_x$lr) < 1e-11, identical(res_cols$pvalue, res_ref_x$pvalue),
           abs(res_mat$lr - res_ref_x$lr) < 1e-11, identical(res_mat$pvalue, res_ref_x$pvalue),
           abs(res_df$lr - res_ref_x$lr) < 1e-11, identical(res_df$pvalue, res_ref_x$pvalue),
+          abs(res_df_shuf$lr - res_ref_x$lr) < 1e-11, identical(res_df_shuf$pvalue, res_ref_x$pvalue),
           abs(res_empty$lr - res_int_ref$lr) < 1e-11, identical(res_empty$pvalue, res_int_ref$pvalue),
           abs(res_wide_r$lr - res_ref_x$lr) < 1e-11, identical(res_wide_r$pvalue, res_ref_x$pvalue))
 assert_error(spur(y ~ x + x_alias, d_col, lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "not separately identified")
@@ -283,6 +287,7 @@ assert_error(spurtest_i0("y", d_col, design = "x", lon = "lon", lat = "lat", q =
 assert_error(spurtest_i0resid(y ~ x, d_col, design = "x", lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "without")
 assert_error(spurtest_i0resid("y", d_col, design = matrix("x", nrow = nrow(d_col), ncol = 1L), lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "numeric")
 assert_error(spurtest_i0resid("y", d_col, design = x_mat[-1L, , drop = FALSE], lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "design rows")
+assert_error(spurtest_i0resid("y", d_col, design = data.frame(c = 1, x = d_col$x, row.names = paste0("bad_", seq_len(nrow(d_col)))), lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "row names")
 
 # Site-clustered SPUR diagnostics and half-life (uniform 4x duplication & colocation relief)
 set.seed(2027)

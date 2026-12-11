@@ -174,6 +174,8 @@
     stop("When design is supplied, pass the response column name without '~'", call. = FALSE)
   }
   y <- .response(data, trimws(formula))
+  labeled <- FALSE
+  design_rows <- NULL
   if (is.character(design) && is.null(dim(design))) {
     col_names <- unname(design)
     if (anyNA(col_names) || any(!nzchar(col_names))) {
@@ -193,16 +195,31 @@
     x <- do.call(cbind, c(list(rep(1, nrow(data))), cols))
   } else if (is.matrix(design)) {
     x <- .real_matrix(design, "Residual design")
+    labeled <- !is.null(rownames(design))
+    design_rows <- rownames(design)
   } else if (is.data.frame(design)) {
     if (ncol(design) == 0L || any(!vapply(design, function(v) is.numeric(v) && is.null(dim(v)), logical(1)))) {
       stop("Residual design must contain only finite numeric columns", call. = FALSE)
     }
     x <- .real_matrix(as.matrix(design), "Residual design")
+    labeled <- TRUE
+    design_rows <- rownames(design)
   } else {
     stop("design must be column names, a numeric matrix, or a numeric data frame", call. = FALSE)
   }
   if (nrow(x) != nrow(data)) {
     stop("design rows must match data rows", call. = FALSE)
+  }
+  if (labeled && !identical(design_rows, rownames(data))) {
+    if (anyNA(rownames(data)) || anyNA(design_rows) ||
+        anyDuplicated(rownames(data)) || anyDuplicated(design_rows)) {
+      stop("Residual design row names do not match data row names", call. = FALSE)
+    }
+    idx <- match(rownames(data), design_rows)
+    if (anyNA(idx)) {
+      stop("Residual design row names do not match data row names", call. = FALSE)
+    }
+    x <- x[idx, , drop = FALSE]
   }
   list(x = x, y = y, sample = data, row_idx = seq_len(nrow(data)))
 }
