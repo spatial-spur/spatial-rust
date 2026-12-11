@@ -66,7 +66,11 @@
          paste(coefficients[aliased], collapse = ", "), call. = FALSE)
   }
   factor <- sweep(sweep(decomp$v, 2L, decomp$d, "/"), 1L, decomp$scale, "/")
-  tcrossprod(factor)
+  bread <- tcrossprod(factor)
+  if (any(!is.finite(bread))) {
+    stop("Fitted coefficient covariance exceeds the floating-point range", call. = FALSE)
+  }
+  bread
 }
 
 .has_offset <- function(formula, data = NULL) {
@@ -102,9 +106,25 @@
     if (length(w) != nrow(x) || any(!is.finite(w)) || any(w <= 0)) {
       stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
     }
-    w_norm <- w / max(w)
-    bread <- .coefficient_bread(x * sqrt(w_norm), names(coefficients))
+    min_w <- min(w)
+    max_w <- max(w)
+    scale <- if (min_w == max_w) max_w else exp(0.5 * (log(min_w) + log(max_w)))
+    if (!(min_w / scale > 0 && is.finite(max_w / scale))) {
+      stop("SCPC regression weights exceed the representable dynamic range", call. = FALSE)
+    }
+    w_norm <- w / scale
+    xw <- x * sqrt(w_norm)
+    if (any(!is.finite(xw))) {
+      stop("SCPC weighted regression design exceeds the floating-point range", call. = FALSE)
+    }
+    bread <- .coefficient_bread(xw, names(coefficients))
+    if (any(diag(bread) <= 0)) {
+      stop("Fitted coefficient covariance exceeds the floating-point range", call. = FALSE)
+    }
     scores <- (x * w_norm) * model$residuals
+    if (any(!is.finite(scores))) {
+      stop("SCPC weighted regression scores exceed floating-point range", call. = FALSE)
+    }
     weights <- w_norm
   } else {
     bread <- .coefficient_bread(x, names(coefficients))

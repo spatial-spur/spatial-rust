@@ -491,10 +491,23 @@ def test_wls_scpc_benchmarks_identities_and_validation():
         atol=1e-12,
     )
 
-    # Weight scaling invariance, no-intercept WLS, unconditional WLS, clustered WLS, Nystrom WLS.
+    # Weight scaling invariance, extreme positive weight ratio preservation, no-intercept WLS,
+    # unconditional WLS, clustered WLS, Nystrom WLS.
     wls_scaled = smf.wls("y ~ x", d, weights=w * 1e5).fit()
     res_scaled = scpc(wls_scaled, d, **opts)
     np.testing.assert_allclose(res_scaled.scpcstats, res_both.scpcstats, rtol=1e-10, atol=1e-10)
+
+    w_ext = np.where(np.arange(len(d)) < 5, 1e165, 1e-165)
+    wls_ext = sm.WLS(d["y"], sm.add_constant(d[["x"]]), weights=w_ext).fit()
+    res_ext_cond = scpc(wls_ext, d, **opts)
+    res_ext_uncond = scpc(wls_ext, d, uncond=True, **opts)
+    assert np.all(np.isfinite(res_ext_cond.scpcstats))
+    assert np.all(np.isfinite(res_ext_uncond.scpcstats))
+    w_overflow = np.where(np.arange(len(d)) < 5, 1e308, 1e-320)
+    wls_over = sm.WLS(d["y"], sm.add_constant(d[["x"]]), weights=w_overflow).fit()
+    for uncond_flag in (False, True):
+        with pytest.raises(ValueError, match="dynamic range"):
+            scpc(wls_over, d, uncond=uncond_flag, **opts)
 
     wls_nocons = smf.wls("y ~ 0 + x + z", d, weights=w).fit()
     res_nocons = scpc(wls_nocons, d, **opts)

@@ -234,6 +234,14 @@ assert_error(scpc(wls_fit, d_w, lon = "lon", lat = "lat", weight_benchmark = "bo
 d_w0 <- d_w
 d_w0$wt[1L] <- 0
 assert_error(scpc(lm(y ~ x, d_w0, weights = wt), d_w0, lon = "lon", lat = "lat", nthreads = 1L), "strictly positive")
+w_ext_r <- ifelse(seq_len(nrow(d_w)) <= 5L, 1e165, 1e-165)
+wls_ext_r <- lm(y ~ x, d_w, weights = w_ext_r)
+stopifnot(all(is.finite(scpc(wls_ext_r, d_w, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats)),
+          all(is.finite(scpc(wls_ext_r, d_w, lon = "lon", lat = "lat", uncond = TRUE, nthreads = 1L)$scpcstats)))
+w_over_r <- ifelse(seq_len(nrow(d_w)) <= 5L, 1e308, 1e-320)
+wls_over_r <- lm(y ~ x, d_w, weights = w_over_r)
+assert_error(scpc(wls_over_r, d_w, lon = "lon", lat = "lat", nthreads = 1L), "dynamic range")
+assert_error(scpc(wls_over_r, d_w, lon = "lon", lat = "lat", uncond = TRUE, nthreads = 1L), "dynamic range")
 assert_error(svptest(wls_fit, d_w, lon = "lon", lat = "lat", q = 4L, nthreads = 1L), "unweighted")
 
 d_sep <- transform(d, my_const = 2.5, g_fac = factor(g))

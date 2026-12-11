@@ -161,16 +161,36 @@ fn check_weights(weights: &[f64], n_obs: usize) -> Result<f64, CoreError> {
             "regression weights length does not match observation count",
         ));
     }
-    let mut max_w = 0.0_f64;
+    let (mut min_w, mut max_w) = (f64::INFINITY, 0.0_f64);
     for &w in weights {
         if !w.is_finite() || w <= 0.0 {
             return Err(CoreError::invalid_input(
                 "regression weights must be finite and strictly positive",
             ));
         }
+        min_w = min_w.min(w);
         max_w = max_w.max(w);
     }
-    Ok(max_w)
+    let scale = if min_w == max_w {
+        max_w
+    } else {
+        (0.5 * (min_w.ln() + max_w.ln())).exp()
+    };
+    if !(min_w / scale > 0.0 && (max_w / scale).is_finite()) {
+        return Err(CoreError::invalid_input(
+            "regression weights exceed the representable dynamic range",
+        ));
+    }
+    Ok(scale)
+}
+
+/// Validate strictly positive weights and rescale in place by their geometric midpoint.
+pub fn normalize_weights(weights: &mut [f64]) -> Result<(), CoreError> {
+    let scale = check_weights(weights, weights.len())?;
+    for w in weights {
+        *w /= scale;
+    }
+    Ok(())
 }
 
 /// Forward spacing within a binary64 binade, including the finite endpoint.
@@ -581,11 +601,17 @@ fn regression_scores_inner(
                 .zip(scores_out.chunks_exact_mut(columns))
                 .zip(w)
             {
-                let sw = (wi / w_scale).sqrt();
+                let wn = wi / w_scale;
+                let sw = wn.sqrt();
                 for (sv, dv) in s_row.iter_mut().zip(d_row.iter_mut()) {
                     *sv *= sw;
-                    *dv *= wi;
+                    *dv *= wn;
                 }
+            }
+            if x_scaled.iter().any(|v| !v.is_finite()) {
+                return Err(CoreError::invalid_input(
+                    "weighted regression design exceeds the floating-point range",
+                ));
             }
         }
         let scales = equilibrate(&mut x_scaled, columns);
@@ -597,10 +623,9 @@ fn regression_scores_inner(
         }
         (scores_out, fit.vt, fit.s, scales)
     };
-    let sqrt_w_scale = weight_scale.map_or(1.0, f64::sqrt);
     for (row, s) in dual.chunks_exact_mut(columns).zip(singular_values) {
         for (v, scale) in row.iter_mut().zip(&scales) {
-            *v = ((*v / s) / *scale) / sqrt_w_scale;
+            *v = (*v / s) / *scale;
         }
     }
     let bread = product(&dual, &dual, columns, columns, columns, true)?;
@@ -629,7 +654,10 @@ fn regression_scores_inner(
             *value *= u;
         }
     }
-    if scores.iter().any(|v| !v.is_finite()) || bread.iter().any(|v| !v.is_finite()) {
+    if scores.iter().any(|v| !v.is_finite())
+        || bread.iter().any(|v| !v.is_finite())
+        || (weights.is_some() && (0..columns).any(|j| bread[j * columns + j] <= 0.0))
+    {
         return Err(CoreError::invalid_input(
             "regression scores or bread exceed the floating-point range",
         ));
@@ -754,6 +782,11 @@ fn prepare_scpc_inputs_with_rank_warning(
                 *value *= sw;
             }
         }
+        if x_tilde.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::invalid_input(
+                "weighted regression design exceeds the floating-point range",
+            ));
+        }
         let scales = equilibrate(&mut x_tilde, p);
         let deficient = CoreError::invalid_input("WLS residualizer is rank deficient");
         if rows < p || scales.contains(&0.0) {
@@ -786,9 +819,8 @@ fn prepare_scpc_inputs_with_rank_warning(
         let build_scaled_xj = |row_scale: &[f64]| -> Result<(Vec<f64>, Vec<f64>), CoreError> {
             let mut xj = x_bread.clone();
             for (row, &s) in xj.chunks_exact_mut(k).zip(row_scale) {
-                let factor = n * s;
                 for v in row {
-                    *v *= factor;
+                    *v *= s;
                 }
             }
             if xj.iter().any(|v| !v.is_finite()) {
@@ -1792,12 +1824,22 @@ mod tests {
             .fold(0.0_f64, f64::max);
         assert!(max_err <= 1e-12 * max_wx, "oblique resid err={max_err}");
 
-        // 5. Reject non-positive weights, direction_design, and absorbed FE on WLS.
+        // 5. Reject non-positive weights, extreme unrepresentable ratios, direction_design, and absorbed FE on WLS.
         let mut bad_w = w;
         for bad in [0.0, -1.0, f64::NAN] {
             bad_w[0] = bad;
             assert!(weighted_regression_scores(&x, &rw, &bad_w, 2).is_err());
         }
+        let mut ext_w = vec![1e-165; n];
+        for v in &mut ext_w[..5] {
+            *v = 1e165;
+        }
+        assert!(check_weights(&ext_w, n).is_ok());
+        assert!(weighted_regression_scores(&x, &rw, &vec![1e308; n], 2).is_ok());
+        assert!(weighted_regression_scores(&x, &rw, &vec![1e-320; n], 2).is_ok());
+        ext_w[0] = 1e308;
+        ext_w[n - 1] = 1e-320;
+        assert!(check_weights(&ext_w, n).is_err());
         let fe = vec![0; n];
         for bad_prep in [
             ScpcPreparation {
