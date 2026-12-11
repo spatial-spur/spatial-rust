@@ -32,7 +32,7 @@
 \alias{spatial_build_info}
 \title{Spatial Correlation-Robust Inference, SVP Stability Tests, and SPUR Diagnostics}
 \description{
-Calculate spatial correlation-robust intervals for fitted unweighted regressions,
+Calculate spatial correlation-robust intervals for fitted linear regressions,
 test for spatially varying coefficients (\code{svptest}) and estimate variation
 scale (\code{svpscale}), run spatial unit root diagnostics, invert spatial
 half-life tests, and transform spatial observations. The functions use a shared
