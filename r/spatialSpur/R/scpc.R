@@ -57,8 +57,9 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
                  cluster = NULL, ncoef = NULL, avc = 0.03, method = "auto",
                  large_n_seed = 1, uncond = FALSE, cvs = FALSE, backend = NULL,
                  nthreads = NULL, coords = NULL, geographic = FALSE, row_id = NULL,
-                 units = NULL, inference = NULL, weight_benchmark = NULL,
-                 landmarks = 1000L, landmark_samples = 20L, cv_tolerance = 0.001) {
+                 units = NULL, inference = NULL, landmarks = 1000L,
+                 landmark_samples = 20L, cv_tolerance = 0.001,
+                 weight_benchmark = NULL) {
   execution <- .execution(backend, nthreads)
   uncond <- .scalar_logical(uncond, "uncond")
   cvs <- .scalar_logical(cvs, "cvs")

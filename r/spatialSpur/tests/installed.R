@@ -288,6 +288,8 @@ assert_error(spurtest_i0resid(y ~ x, d_col, design = "x", lon = "lon", lat = "la
 assert_error(spurtest_i0resid("y", d_col, design = matrix("x", nrow = nrow(d_col), ncol = 1L), lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "numeric")
 assert_error(spurtest_i0resid("y", d_col, design = x_mat[-1L, , drop = FALSE], lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "design rows")
 assert_error(spurtest_i0resid("y", d_col, design = data.frame(c = 1, x = d_col$x, row.names = paste0("bad_", seq_len(nrow(d_col)))), lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "row names")
+# Confirm positional compatibility of scpc() formal parameters (weight_benchmark appended last).
+stopifnot(identical(tail(names(formals(scpc)), 4L), c("landmarks", "landmark_samples", "cv_tolerance", "weight_benchmark")))
 
 # Site-clustered SPUR diagnostics and half-life (uniform 4x duplication & colocation relief)
 set.seed(2027)

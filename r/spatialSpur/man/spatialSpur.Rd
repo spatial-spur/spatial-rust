@@ -43,8 +43,8 @@ scpc(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = NULL,
   cluster = NULL, ncoef = NULL, avc = 0.03, method = "auto",
   large_n_seed = 1, uncond = FALSE, cvs = FALSE, backend = NULL,
   nthreads = NULL, coords = NULL, geographic = FALSE, row_id = NULL,
-  units = NULL, inference = NULL, weight_benchmark = NULL,
-  landmarks = 1000L, landmark_samples = 20L, cv_tolerance = 0.001)
+  units = NULL, inference = NULL, landmarks = 1000L,
+  landmark_samples = 20L, cv_tolerance = 0.001, weight_benchmark = NULL)
 
 spur(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, avc = 0.03,
