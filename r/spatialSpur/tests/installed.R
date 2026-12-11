@@ -241,6 +241,41 @@ sep_pipe <- do.call(spur, c(list(y ~ 0 + my_const + x, d_sep), opts))
 stopifnot(sep_pipe$n_obs == sep_pipe$levels$n_obs, sep_pipe$whitening_rank >= 2L)
 assert_error(do.call(spur, c(list(y ~ 0 + g_fac + x, d_sep), opts)), "separable nonzero constant")
 
+# Rank-tolerant and non-formula design= residual SPUR diagnostics.
+d_col <- transform(d_w, x_alias = 2.5 * x, g2 = factor(g), g2_dup = factor(g))
+res_base <- spurtest_i0resid(y ~ x + g2, d_col, lon = "lon", lat = "lat", q = 4L,
+                             nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+res_col <- spurtest_i0resid(y ~ x + x_alias + g2 + g2_dup, d_col, lon = "lon", lat = "lat", q = 4L,
+                            nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+res_ref_x <- spurtest_i0resid(y ~ x, d_col, lon = "lon", lat = "lat", q = 4L,
+                              nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+res_cols <- spurtest_i0resid("y", d_col, design = c(deparse.level = "x", b = "x_alias"),
+                             lon = "lon", lat = "lat", q = 4L,
+                             nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+x_mat <- cbind(1, d_col$x)
+res_mat <- spurtest_i0resid("y", d_col, design = x_mat, lon = "lon", lat = "lat", q = 4L,
+                            nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+res_df <- spurtest_i0resid("y", d_col, design = data.frame(c = 1, x = d_col$x), lon = "lon", lat = "lat", q = 4L,
+                           nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+res_int_ref <- spurtest_i0resid(y ~ 1, d_col, lon = "lon", lat = "lat", q = 4L,
+                                nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+res_empty <- spurtest_i0resid("y", d_col, design = character(0), lon = "lon", lat = "lat", q = 4L,
+                              nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+x_wide_r <- cbind(1, matrix(d_col$x, nrow = nrow(d_col), ncol = nrow(d_col)))
+res_wide_r <- spurtest_i0resid("y", d_col, design = x_wide_r, lon = "lon", lat = "lat", q = 4L,
+                               nrep = 120L, nrep_tune = 31L, seed = 7L, nthreads = 1L)
+stopifnot(abs(res_base$lr - res_col$lr) < 1e-11, identical(res_base$pvalue, res_col$pvalue),
+          abs(res_cols$lr - res_ref_x$lr) < 1e-11, identical(res_cols$pvalue, res_ref_x$pvalue),
+          abs(res_mat$lr - res_ref_x$lr) < 1e-11, identical(res_mat$pvalue, res_ref_x$pvalue),
+          abs(res_df$lr - res_ref_x$lr) < 1e-11, identical(res_df$pvalue, res_ref_x$pvalue),
+          abs(res_empty$lr - res_int_ref$lr) < 1e-11, identical(res_empty$pvalue, res_int_ref$pvalue),
+          abs(res_wide_r$lr - res_ref_x$lr) < 1e-11, identical(res_wide_r$pvalue, res_ref_x$pvalue))
+assert_error(spur(y ~ x + x_alias, d_col, lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "not separately identified")
+assert_error(spurtest_i0("y", d_col, design = "x", lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "residual tests")
+assert_error(spurtest_i0resid(y ~ x, d_col, design = "x", lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "without")
+assert_error(spurtest_i0resid("y", d_col, design = matrix("x", nrow = nrow(d_col), ncol = 1L), lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "numeric")
+assert_error(spurtest_i0resid("y", d_col, design = x_mat[-1L, , drop = FALSE], lon = "lon", lat = "lat", q = 4L, nrep = 40L, nrep_tune = 31L), "design rows")
+
 base_1d <- data.frame(s = c(0, 1, 17 / 8), y = c(0, 1, 4))
 shift_1d <- transform(base_1d, s = s + 1e15)
 stopifnot(isTRUE(all.equal(spurtransform("y", base_1d, coords_euclidean = "s", transformation = "nn", nthreads = 1L)$h_y, c(-1, 1, 3), tolerance = 1e-12)),

@@ -53,7 +53,7 @@ spur(formula, data, lon = NULL, lat = NULL, coords_euclidean = NULL,
 
 spurtest(formula, data, test, lon = NULL, lat = NULL, coords_euclidean = NULL,
   q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, backend = NULL,
-  nthreads = NULL, draws = NULL, tuning_draws = NULL)
+  nthreads = NULL, draws = NULL, tuning_draws = NULL, design = NULL)
 spurtest_i0(formula, data, ...)
 spurtest_i1(formula, data, ...)
 spurtest_i0resid(formula, data, ...)
@@ -135,6 +135,9 @@ unconditional inference.}
 \item{formula}{A regression formula, one-response formula, or supplied variable
 names, depending on the procedure.}
 \item{test}{One of \code{"i0"}, \code{"i1"}, \code{"i0resid"}, or \code{"i1resid"}.}
+\item{design}{Optional non-formula residual design for \code{i0resid} and \code{i1resid}:
+a character vector of column names in \code{data} (an intercept is prepended automatically),
+a numeric matrix, or a numeric data frame. When supplied, \code{formula} names the response column.}
 \item{q}{The number of low-frequency spatial directions (\code{NULL} selects optimal \code{q} automatically in \code{svptest} and \code{svpscale}).}
 \item{nrep}{Requested simulation draws. Defaults to 100,000 (minimum 500 when fitting multipliers in \code{svpscale}) or the width of the supplied draw matrix.}
 \item{nrep_tune}{Optional tuning draw count when seeding diagnostics in the core.}

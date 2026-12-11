@@ -42,7 +42,7 @@ class Sites:
 
 def numeric_matrix(values: Any, name: str, *, width: int | None = None) -> FloatMatrix:
     if isinstance(values, pd.DataFrame):
-        if not all(is_real_numeric_dtype(values[col]) for col in values.columns):
+        if not all(is_real_numeric_dtype(dt) for dt in values.dtypes):
             raise TypeError(f"{name} must contain real numeric values")
         matrix = values.to_numpy(dtype=float, na_value=np.nan)
     else:

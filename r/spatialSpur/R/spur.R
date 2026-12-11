@@ -130,7 +130,7 @@
   as.character(lhs)
 }
 
-.spur_fit <- function(formula, data) {
+.spur_fit <- function(formula, data, require_full_rank = TRUE) {
   .require_data_frame(data)
   formula <- stats::as.formula(formula)
   if (.has_offset(formula, data)) stop("SPUR does not support a regression offset", call. = FALSE)
@@ -139,9 +139,50 @@
   if (!is.numeric(model$y) || !is.null(dim(model$y)) || any(!is.finite(model$y))) {
     stop("SPUR requires one finite numeric response", call. = FALSE)
   }
-  .coefficient_bread(x, colnames(x))
+  if (require_full_rank) {
+    .coefficient_bread(x, colnames(x))
+  }
   list(model = model, x = x, y = as.double(model$y),
        sample = data[match(rownames(x), rownames(data)), , drop = FALSE])
+}
+
+.explicit_design <- function(formula, design, data) {
+  if (!is.character(formula) || length(formula) != 1L || is.na(formula) ||
+      !nzchar(trimws(formula)) || grepl("~", formula, fixed = TRUE)) {
+    stop("When design is supplied, pass the response column name without '~'", call. = FALSE)
+  }
+  y <- .response(data, trimws(formula))
+  if (is.character(design) && is.null(dim(design))) {
+    col_names <- unname(design)
+    if (anyNA(col_names) || any(!nzchar(col_names))) {
+      stop("design column names must be nonempty strings", call. = FALSE)
+    }
+    missing <- setdiff(col_names, names(data))
+    if (length(missing)) {
+      stop("Design column '", missing[1L], "' is missing", call. = FALSE)
+    }
+    cols <- lapply(col_names, function(name) {
+      col <- data[[name]]
+      if (!is.numeric(col) || !is.null(dim(col)) || any(!is.finite(col))) {
+        stop("Design column '", name, "' must be finite and numeric", call. = FALSE)
+      }
+      as.double(col)
+    })
+    x <- do.call(cbind, c(list(rep(1, nrow(data))), cols))
+  } else if (is.matrix(design)) {
+    x <- .real_matrix(design, "Residual design")
+  } else if (is.data.frame(design)) {
+    if (ncol(design) == 0L || any(!vapply(design, function(v) is.numeric(v) && is.null(dim(v)), logical(1)))) {
+      stop("Residual design must contain only finite numeric columns", call. = FALSE)
+    }
+    x <- .real_matrix(as.matrix(design), "Residual design")
+  } else {
+    stop("design must be column names, a numeric matrix, or a numeric data frame", call. = FALSE)
+  }
+  if (nrow(x) != nrow(data)) {
+    stop("design rows must match data rows", call. = FALSE)
+  }
+  list(x = x, y = y, sample = data)
 }
 
 .diagnostic <- function(out, type, rows, simulation, longitude, execution) {
@@ -168,21 +209,28 @@ summary.spatial_spur_test <- function(object, ...) {
 
 spurtest <- function(formula, data, test, lon = NULL, lat = NULL, coords_euclidean = NULL,
                      q = 15, nrep = NULL, nrep_tune = NULL, seed = 42, backend = NULL,
-                     nthreads = NULL, draws = NULL, tuning_draws = NULL) {
+                     nthreads = NULL, draws = NULL, tuning_draws = NULL, design = NULL) {
   test <- match.arg(test, c("i0", "i1", "i0resid", "i1resid"))
   .require_data_frame(data)
   execution <- .execution(backend, nthreads)
   residual <- endsWith(test, "resid")
   if (residual) {
-    fit <- .spur_fit(formula, data)
+    fit <- if (!is.null(design)) {
+      .explicit_design(formula, design, data)
+    } else {
+      .spur_fit(formula, data, require_full_rank = FALSE)
+    }
     sample <- fit$sample
     y <- fit$y
   } else {
+    if (!is.null(design)) {
+      stop("design is only supported for residual tests (i0resid, i1resid)", call. = FALSE)
+    }
     sample <- data
     y <- .response(sample, .levels_name(formula))
   }
   coords <- .spur_coords(sample, lon, lat, coords_euclidean)
-  q <- .integer_option(q, "q", 2, nrow(sample) - if (residual) ncol(fit$x) else 1L)
+  q <- .integer_option(q, "q", 2, nrow(sample) - 1L)
   sim <- .draw_blocks(q, nrep, nrep_tune, seed, draws, tuning_draws, TRUE, execution$rng_id)
   y_mat <- matrix(y, ncol = 1L)
   latlong <- !is.null(lon)

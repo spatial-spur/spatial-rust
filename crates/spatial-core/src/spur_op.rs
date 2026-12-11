@@ -354,9 +354,14 @@ pub(super) fn select_lbm_leading_basis(
     select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)
 }
 
-/// Validate residual design via column-equilibrated thin SVD (`1e-10 * sigma_max`).
-fn orthonormal_design_basis(x_in: &[f64], n: usize, k_x: usize) -> Result<Vec<f64>, CoreError> {
-    if k_x == 0 || k_x >= n || x_in.len() != checked_len(&[n, k_x])? {
+/// Build an orthonormal column-space basis for `X` via column-equilibrated thin SVD,
+/// dropping zero and linearly redundant columns (`sigma <= 1e-10 * sigma_max`).
+fn orthonormal_design_basis(
+    x_in: &[f64],
+    n: usize,
+    k_x: usize,
+) -> Result<(Vec<f64>, usize), CoreError> {
+    if n < 2 || k_x == 0 || x_in.len() != checked_len(&[n, k_x])? {
         return Err(CoreError::invalid_input(
             "invalid residual test design matrix dimensions",
         ));
@@ -366,21 +371,48 @@ fn orthonormal_design_basis(x_in: &[f64], n: usize, k_x: usize) -> Result<Vec<f6
             "residual test design matrix must be finite",
         ));
     }
-    let deficient = || {
-        CoreError::invalid_input(
-            "design matrix is rank-deficient; residual tests require full column rank",
-        )
-    };
-    let mut scaled = x_in.to_vec();
-    if crate::preparation::equilibrate(&mut scaled, k_x).contains(&0.0) {
-        return Err(deficient());
+    let mut col_max = vec![0.0_f64; k_x];
+    for row in x_in.chunks_exact(k_x) {
+        for (m, &v) in col_max.iter_mut().zip(row) {
+            *m = m.max(v.abs());
+        }
     }
-    let svd = crate::preparation::thin_svd(&scaled, n, k_x, false)?;
+    let active: Vec<usize> = col_max
+        .iter()
+        .enumerate()
+        .filter_map(|(j, &m)| (m > 0.0).then_some(j))
+        .collect();
+    if active.is_empty() {
+        return Err(CoreError::invalid_input(
+            "residual test design matrix has zero column rank",
+        ));
+    }
+    let width = active.len();
+    let mut scaled = crate::zeroed(&[n, width], "equilibrated SPUR design")?;
+    for (i, row) in x_in.chunks_exact(k_x).enumerate() {
+        let dst = &mut scaled[i * width..(i + 1) * width];
+        for (c, &j) in active.iter().enumerate() {
+            dst[c] = row[j] / col_max[j];
+        }
+    }
+    let svd = crate::preparation::thin_svd(&scaled, n, width, false)?;
+    let s_len = svd.s.len();
     let rank = svd.s.iter().take_while(|&&s| s > 1e-10 * svd.s[0]).count();
-    if rank < k_x {
-        return Err(deficient());
+    if rank == 0 || rank >= n {
+        return Err(CoreError::invalid_input(
+            "residual test design matrix leaves no residual degrees of freedom",
+        ));
     }
-    Ok(svd.u)
+    let qx = if rank == s_len {
+        svd.u
+    } else {
+        let mut out = Vec::with_capacity(checked_len(&[n, rank])?);
+        for row in svd.u.chunks_exact(s_len) {
+            out.extend_from_slice(&row[..rank]);
+        }
+        out
+    };
+    Ok((qx, rank))
 }
 
 /// Normalize a symmetric `q x q` covariance to unit trace (`H = Omega / tr(Omega)`).
@@ -1352,8 +1384,8 @@ fn prepare_resid_design(
     k_x: usize,
     q: usize,
 ) -> Result<Vec<f64>, CoreError> {
-    let qx = orthonormal_design_basis(x_in, n, k_x)?;
-    let residual_df = n - k_x;
+    let (qx, rank) = orthonormal_design_basis(x_in, n, k_x)?;
+    let residual_df = n - rank;
     if q > residual_df {
         return Err(
             CoreError::invalid_input("q exceeds residual dimension").with_message(format!(
@@ -1362,10 +1394,10 @@ fn prepare_resid_design(
         );
     }
     let unit_constant = vec![(n as f64).sqrt().recip(); n];
-    let unit_once = residual_project_matrix(&unit_constant, &qx, n, k_x, 1);
-    let constant_residual = residual_project_matrix(&unit_once, &qx, n, k_x, 1);
+    let unit_once = residual_project_matrix(&unit_constant, &qx, n, rank, 1);
+    let constant_residual = residual_project_matrix(&unit_once, &qx, n, rank, 1);
     let norm_sq = constant_residual.iter().map(|v| v * v).sum::<f64>();
-    let bound = 64.0 * f64::EPSILON * k_x as f64;
+    let bound = 64.0 * f64::EPSILON * (k_x.max(rank) as f64);
     if norm_sq.sqrt() > bound {
         return Err(CoreError::invalid_input(
             "SPUR residual tests require a design spanning a constant vector",

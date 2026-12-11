@@ -409,7 +409,7 @@ def _response(data, column):
     return values
 
 
-def _formula_design(formula, data, environment):
+def _formula_design(formula, data, environment, *, require_full_rank: bool = True):
     _require_dataframe(data)
     if not data.index.is_unique:
         raise ValueError("Use a unique index to identify fitted regression rows")
@@ -428,8 +428,41 @@ def _formula_design(formula, data, environment):
     if response.shape[1] != 1 or not np.isfinite(response.to_numpy()).all():
         raise ValueError("SPUR requires one finite numeric response")
     x = numeric_matrix(design, "Fitted SPUR design")
-    coefficient_bread(x, tuple(design.columns))
+    if require_full_rank:
+        coefficient_bread(x, tuple(design.columns))
     return response.iloc[:, 0], design, data.loc[design.index]
+
+
+def _explicit_design(
+    response_col: str,
+    design: Sequence[str] | pd.DataFrame | ArrayLike,
+    data: pd.DataFrame,
+) -> tuple[FloatMatrix, FloatMatrix]:
+    if not isinstance(response_col, str) or not response_col.strip() or "~" in response_col:
+        raise ValueError("When design is supplied, pass the response column name without '~'")
+    y = _response(data, response_col.strip())
+    if isinstance(design, (str, bytes, bytearray)):
+        raise TypeError("design must be a sequence of column names, a DataFrame, or a 2D array")
+    if isinstance(design, (Sequence, pd.Index)) and all(isinstance(col, str) for col in design):
+        columns = tuple(design)
+        missing = next((col for col in columns if col not in data), None)
+        if missing is not None:
+            raise ValueError(f"Design column {missing!r} is missing")
+        cols = [np.ones(len(data), dtype=float)]
+        for col in columns:
+            series = data[col]
+            if not is_real_numeric_dtype(series):
+                raise ValueError(f"Design column {col!r} must be numeric")
+            values = series.to_numpy(dtype=float, na_value=np.nan)
+            if not np.isfinite(values).all():
+                raise ValueError(f"Design column {col!r} contains missing or non-finite values")
+            cols.append(values)
+        x = np.column_stack(cols)
+    else:
+        x = numeric_matrix(design, "Residual design")
+    if len(x) != len(data):
+        raise ValueError("design rows must match data rows")
+    return y, x
 
 
 def spurtest(
@@ -440,6 +473,7 @@ def spurtest(
     lon: str | None = None,
     lat: str | None = None,
     coords_euclidean: Sequence[str] | None = None,
+    design: Sequence[str] | pd.DataFrame | ArrayLike | None = None,
     q: int = 15,
     nrep: int | None = None,
     nrep_tune: int | None = None,
@@ -456,19 +490,25 @@ def spurtest(
     execution = native_info(backend, nthreads)
     q = integer(q, "q", 2)
     if test.endswith("resid"):
-        environment = _environment or EvalEnvironment.capture(1)
-        response, design, sample = _formula_design(formula, data, environment)
-        model_inputs = (response.to_numpy(), design.to_numpy())
-        max_q = len(sample) - design.shape[1]
+        if design is not None:
+            sample = data
+            model_inputs = _explicit_design(formula, design, data)
+        else:
+            environment = _environment or EvalEnvironment.capture(1)
+            response, design_frame, sample = _formula_design(
+                formula, data, environment, require_full_rank=False
+            )
+            model_inputs = (response.to_numpy(), design_frame.to_numpy())
     else:
+        if design is not None:
+            raise ValueError("design is only supported for residual tests (i0resid, i1resid)")
         sample = data
         column, _, rhs = formula.partition("~")
         if rhs.strip() not in ("", "1"):
             raise ValueError("Levels diagnostics take one response column")
         model_inputs = (_response(data, column.strip()),)
-        max_q = len(sample) - 1
     coords, geographic = _coordinates(sample, lon, lat, coords_euclidean)
-    if q > max_q:
+    if q >= len(sample):
         raise ValueError("q exceeds the available spatial or residual degrees of freedom")
     sim, draw_options = _simulation_options(
         q, nrep, nrep_tune, seed, draws, tuning_draws, tune=True, rng_id=execution.get("rng_id")

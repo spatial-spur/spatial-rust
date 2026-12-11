@@ -39,6 +39,26 @@ assert `"`c(rngstate)'"' == `"`state'"'
 spurtest i0 y, q(4) nrep(80) nrep_tune(25) seed(3000000000) backend(rust)
 assert r(tuning_draws) == 25
 assert `"`c(rngstate)'"' == `"`state'"'
+
+// Rank-tolerant residual SPUR with collinear and zero regressors
+preserve
+gen double x_alias = 2.5 * x
+gen double x_zero = 0
+spurtest i0resid y x, q(4) nrep(80) nrep_tune(25) seed(7) backend(rust) nthreads(1)
+scalar _lr_ref = r(teststat)
+scalar _p_ref = r(p)
+spurtest i0resid y x x_alias x_zero, q(4) nrep(80) nrep_tune(25) seed(7) backend(rust) nthreads(1)
+assert abs(r(teststat) - scalar(_lr_ref)) < 1e-11
+assert abs(r(p) - scalar(_p_ref)) < 1e-12
+// Collinear design with k_x > N - q (true rank = 2 << N - q) still succeeds
+forvalues j = 1/10 {
+    gen double x_dup`j' = `j' * x
+}
+spurtest i0resid y x x_dup1-x_dup10 if _n <= 12, q(4) nrep(80) nrep_tune(25) seed(7) backend(rust) nthreads(1)
+scalar _lr_w12 = r(teststat)
+spurtest i0resid y x if _n <= 12, q(4) nrep(80) nrep_tune(25) seed(7) backend(rust) nthreads(1)
+assert abs(r(teststat) - scalar(_lr_w12)) < 1e-11
+restore
 tempfile draw_inf draw_tune
 mata:
     _fh = fopen(st_local("draw_inf"), "w")

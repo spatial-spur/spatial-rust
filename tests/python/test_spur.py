@@ -517,3 +517,115 @@ def test_spurhalflife_point_emits_advisory_warnings():
     )
     with pytest.warns(UserWarning, match="few spatial contrasts"):
         spurhalflife_point("y", d, 0.25, lon="lon", lat="lat", q=4, nrep=120, seed=42, nthreads=1)
+
+
+def test_rank_tolerant_and_non_formula_residual_spur():
+    rng = np.random.default_rng(2026)
+    n = 60
+    df = pd.DataFrame(
+        {
+            "a": rng.uniform(size=n),
+            "b": rng.uniform(size=n),
+            "x": rng.normal(size=n),
+            "y": rng.normal(size=n),
+            "fe1": np.repeat(np.arange(6), 10),
+            "fe2": np.tile(np.arange(10), 6),
+        }
+    )
+    # Create an exact collinearity between fe1 and a duplicate indicator + alias regressor.
+    df["fe1_dup"] = df["fe1"]
+    df["x_alias"] = 2.5 * df["x"]
+    opts = {
+        "coords_euclidean": ["a", "b"],
+        "q": 4,
+        "nrep": 200,
+        "nrep_tune": 40,
+        "seed": 7,
+        "nthreads": 1,
+    }
+
+    base_i0 = spurtest_i0resid("y ~ x + C(fe1) + C(fe2)", df, **opts)
+    col_i0 = spurtest_i0resid("y ~ x + x_alias + C(fe1) + C(fe1_dup) + C(fe2)", df, **opts)
+    assert np.isclose(base_i0.lr, col_i0.lr, atol=1e-11)
+    assert base_i0.pvalue == col_i0.pvalue
+
+    base_i1 = spurtest_i1resid("y ~ x + C(fe1) + C(fe2)", df, **opts)
+    col_i1 = spurtest_i1resid("y ~ x + x_alias + C(fe1) + C(fe1_dup) + C(fe2)", df, **opts)
+    assert np.isclose(base_i1.lr, col_i1.lr, atol=1e-11)
+    assert base_i1.pvalue == col_i1.pvalue
+
+    # Combined spur() still enforces identifiable full-rank regressors for SCPC.
+    with pytest.raises(ValueError, match="not separately identified"):
+        spur("y ~ x + x_alias", df, **opts)
+
+    # Non-formula design= as column names, Index, duplicate-column FE DataFrame, empty [], and 2D ndarray.
+    ref_x = spurtest_i0resid("y ~ x", df, **opts)
+    by_cols = spurtest_i0resid("y", df, design=["x"], **opts)
+    by_idx = spurtest_i0resid("y", df, design=pd.Index(["x"]), **opts)
+    by_cols_dup = spurtest_i0resid("y", df, design=["x", "x_alias"], **opts)
+    x_mat = np.column_stack([np.ones(n), df["x"].to_numpy()])
+    by_arr = spurtest_i0resid("y", df, design=x_mat, **opts)
+    by_df = spurtest_i0resid("y", df, design=pd.DataFrame(x_mat, columns=["c", "x"]), **opts)
+    for res in (by_cols, by_idx, by_cols_dup, by_arr, by_df):
+        assert np.isclose(res.lr, ref_x.lr, atol=1e-11)
+        assert res.pvalue == ref_x.pvalue
+
+    # Multi-way FE concat with overlapping column names (0, 1, ...) must succeed.
+    fe_dup_df = pd.concat(
+        [
+            df[["x"]],
+            pd.get_dummies(df["fe1"], dtype=float),
+            pd.get_dummies(df["fe2"], dtype=float),
+        ],
+        axis=1,
+    )
+    assert fe_dup_df.columns.has_duplicates
+    by_fe_dup = spurtest_i0resid("y", df, design=fe_dup_df, **opts)
+    assert np.isclose(by_fe_dup.lr, base_i0.lr, atol=1e-11)
+    assert by_fe_dup.pvalue == base_i0.pvalue
+
+    # Empty column list matches intercept-only y ~ 1; wide redundant design allows q > n - k_x.
+    ref_int = spurtest_i0resid("y ~ 1", df, **opts)
+    by_empty = spurtest_i0resid("y", df, design=[], **opts)
+    assert np.isclose(by_empty.lr, ref_int.lr, atol=1e-11)
+    wide_x = np.column_stack([np.ones(n), np.tile(df[["x"]].to_numpy(), (1, n))])
+    by_wide = spurtest_i0resid("y", df, design=wide_x, **opts)
+    assert np.isclose(by_wide.lr, ref_x.lr, atol=1e-11)
+
+    # High-dimensional FE matrix (1,100 dummy columns) bypasses Patsy recursion cleanly.
+    n_hd = 1200
+    fe_id = np.arange(n_hd) % 1100
+    dummies = np.zeros((n_hd, 1100), dtype=float)
+    dummies[np.arange(n_hd), fe_id] = 1.0
+    x_hd = np.column_stack([rng.normal(size=n_hd), dummies])
+    df_hd = pd.DataFrame(
+        {"a": rng.uniform(size=n_hd), "b": rng.uniform(size=n_hd), "y": rng.normal(size=n_hd)}
+    )
+    res_hd = spurtest_i0resid(
+        "y",
+        df_hd,
+        design=x_hd,
+        coords_euclidean=["a", "b"],
+        q=4,
+        nrep=40,
+        nrep_tune=25,
+        seed=7,
+        nthreads=1,
+    )
+    assert np.isfinite(res_hd.lr) and 0.0 < res_hd.pvalue <= 1.0
+
+    # Validation errors on invalid design= usage.
+    with pytest.raises(ValueError, match="residual tests"):
+        spurtest_i0("y", df, design=["x"], **opts)
+    with pytest.raises(ValueError, match="without '~'"):
+        spurtest_i0resid("y ~ x", df, design=["x"], **opts)
+    with pytest.raises(ValueError, match="without '~'"):
+        spurtest_i0resid("   ", df, design=["x"], **opts)
+    with pytest.raises(TypeError, match="sequence of column names"):
+        spurtest_i0resid("y", df, design="x", **opts)
+    with pytest.raises(ValueError, match="design rows"):
+        spurtest_i0resid("y", df, design=x_mat[:-1], **opts)
+    with pytest.raises(ValueError, match="nonempty matrix"):
+        spurtest_i0resid("y", df, design=df["x"].to_numpy(), **opts)
+    with pytest.raises(ValueError, match="constant"):
+        spurtest_i0resid("y", df, design=df[["x"]].to_numpy(), **opts)

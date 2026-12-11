@@ -869,19 +869,108 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
     assert!((r_orig.ha_param - r_tiny.ha_param).abs() < 1e-12);
     assert!((r_orig.pvalue[0] - r_tiny.pvalue[0]).abs() < 1e-12);
 
-    // Collinear column still rejected despite scaling.
-    let mut x_dep = Vec::with_capacity(n200 * 3);
+    // Collinear and zero columns are projected out to the same column-space rank and test result.
+    let mut x_dep = Vec::with_capacity(n200 * 4);
     for i in 0..n200 {
         let v = x_orig[i * 2 + 1];
-        x_dep.extend_from_slice(&[1.0, v * 1e-12, v * 3e-12]);
+        x_dep.extend_from_slice(&[1.0, v * 1e-12, v * 3e-12, 0.0]);
     }
-    let err_dep = orthonormal_design_basis(&x_dep, n200, 3).unwrap_err();
-    assert_eq!(err_dep.kind(), ErrorKind::InvalidInput);
+    let (qx_dep, rank_dep) = orthonormal_design_basis(&x_dep, n200, 4).unwrap();
+    assert_eq!(rank_dep, 2);
+    assert_eq!(qx_dep.len(), n200 * 2);
+    let r_dep = run_spur_i0_resid(&SpurRequest {
+        coords: coords_sub,
+        n: n200,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y_sub,
+        n_y: 1,
+        x_in: Some(&x_dep),
+        k_x: 4,
+        draws: SpurDraws::SuppliedCombined {
+            emat: &emat_s,
+            nrep: 200,
+        },
+        q: 8,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert!((r_orig.lr[0] - r_dep.lr[0]).abs() < 1e-11);
+    assert!((r_orig.ha_param - r_dep.ha_param).abs() < 1e-12);
+    assert!((r_orig.pvalue[0] - r_dep.pvalue[0]).abs() < 1e-12);
+
+    // Wide redundant designs (k_x >= n with low rank) still succeed with accurate Q_X;
+    // zero-rank, n = 0, saturated, and q > n - rank designs fail cleanly.
+    let n_small = 12;
+    let wide_cols = n_small + 4;
+    let mut x_wide = Vec::with_capacity(n_small * wide_cols);
+    for i in 0..n_small {
+        let v = x_orig[i * 2 + 1];
+        x_wide.push(1.0);
+        x_wide.push(v);
+        for c in 2..wide_cols {
+            x_wide.push(if c % 2 == 0 { 1.0 } else { v } * (c as f64));
+        }
+    }
+    let (qx_wide, wide_rank) = orthonormal_design_basis(&x_wide, n_small, wide_cols).unwrap();
+    assert_eq!(wide_rank, 2);
+    assert_eq!(qx_wide.len(), n_small * 2);
+    let mut gram = vec![0.0_f64; 4];
+    linalg::multiply(&qx_wide, &qx_wide, &mut gram, 2, n_small, 2, true);
+    assert!((gram[0] - 1.0).abs() < 1e-12 && (gram[3] - 1.0).abs() < 1e-12);
+    assert!(gram[1].abs() < 1e-12 && gram[2].abs() < 1e-12);
+    let resid_wide = residual_project_matrix(&x_wide, &qx_wide, n_small, 2, wide_cols);
+    let max_wide = x_wide.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    assert!(resid_wide.iter().all(|v| v.abs() <= 1e-11 * max_wide));
+    let emat_small = make_deterministic_emat(2 * 4, 80);
+    let run_small = |xm: &[f64], kx: usize, q_req: usize| {
+        run_spur_i0_resid(&SpurRequest {
+            coords: &coords_sub[..n_small * 2],
+            n: n_small,
+            d: 2,
+            metric: Metric::Euclidean,
+            y: &y_sub[..n_small],
+            n_y: 1,
+            x_in: Some(xm),
+            k_x: kx,
+            draws: SpurDraws::SuppliedCombined {
+                emat: &emat_small,
+                nrep: 80,
+            },
+            q: q_req,
+            nthreads: Some(1),
+        })
+    };
+    let r_small_2 = run_small(&x_orig[..n_small * 2], 2, 4).unwrap();
+    let r_small_wide = run_small(&x_wide, wide_cols, 4).unwrap();
+    assert!((r_small_2.lr[0] - r_small_wide.lr[0]).abs() < 1e-11);
+    assert!((r_small_2.pvalue[0] - r_small_wide.pvalue[0]).abs() < 1e-12);
+    assert_eq!(
+        prepare_resid_design(&x_wide, n_small, wide_cols, n_small - 1)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        orthonormal_design_basis(&[], 0, 5).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        orthonormal_design_basis(&vec![0.0; n_small * 2], n_small, 2)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let eye3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    assert_eq!(
+        orthonormal_design_basis(&eye3, 3, 3).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
 
     // Division by the column maximum remains valid even when its reciprocal
     // would overflow, and response location does not determine degeneracy.
     let tiny = [1e-320, 0.0, 0.0, 1e-320, -1e-320, -1e-320];
-    assert!(orthonormal_design_basis(&tiny, 3, 2).is_ok());
+    assert_eq!(orthonormal_design_basis(&tiny, 3, 2).unwrap().1, 2);
     let basis = [1.0 / 2.0_f64.sqrt(), -1.0 / 2.0_f64.sqrt(), 0.0];
     let p = prepare_y_projections(&[1e13, 1e13 + 1.0, 1e13 - 1.0], 3, 1, &basis, 1, None).unwrap();
     assert!(p[0].is_finite() && p[0] != 0.0);
@@ -2216,7 +2305,7 @@ fn tiled_residual_and_levels_lbm_match_dense() {
         .flat_map(|c| [1.0, c[0], c[1]])
         .collect();
     let geom = UnitDiameterGeometry::for_spur(&coords, n, 2, Metric::Euclidean).unwrap();
-    let qx = orthonormal_design_basis(&x_in, n, 3).unwrap();
+    let (qx, _) = orthonormal_design_basis(&x_in, n, 3).unwrap();
 
     // Dense residual basis
     let sig_res = geom.residual_sigma_bm(&qx, 3).unwrap();
@@ -2316,7 +2405,7 @@ fn tiled_residual_and_levels_lbm_match_dense() {
             };
         }
     }
-    let qx_res = orthonormal_design_basis(&x_res, n_res, k_x).unwrap();
+    let (qx_res, _) = orthonormal_design_basis(&x_res, n_res, k_x).unwrap();
     let mut scratch = (Vec::new(), Vec::new());
     let eigen_res = basis::projected_kernel_eigenpairs(
         &geom_res,
