@@ -778,6 +778,31 @@ def test_clustered_spur_and_halflife():
     bad_na.loc[0, "site"] = None
     with pytest.raises(ValueError, match="missing labels"):
         spurtest_i0("y", bad_na, cluster="site", **opts)
+    for bad_comp in (
+        pd.MultiIndex.from_tuples(
+            [(np.nan, np.nan) if i == 0 else (s, 1) for i, s in enumerate(dup["site"])]
+        ),
+        pd.MultiIndex.from_tuples(
+            [(s, np.nan) if i == 0 else (s, 1) for i, s in enumerate(dup["site"])]
+        ),
+        pd.Series([(np.nan, np.nan) if i == 0 else (s, 1) for i, s in enumerate(dup["site"])]),
+        pd.Series([(s, None) if i == 0 else (s, 1) for i, s in enumerate(dup["site"])]),
+        pd.Categorical([(np.nan, np.nan) if i == 0 else (s, 1) for i, s in enumerate(dup["site"])]),
+        pd.Series(
+            pd.Categorical(
+                [(np.nan, np.nan) if i == 0 else (s, 1) for i, s in enumerate(dup["site"])]
+            )
+        ),
+        pd.CategoricalIndex([(s, np.nan) if i == 0 else (s, 1) for i, s in enumerate(dup["site"])]),
+    ):
+        with pytest.raises(ValueError, match="missing labels"):
+            spurtest_i0("y", dup, cluster=bad_comp, **opts)
+    dup_tuple_col = dup.copy()
+    dup_tuple_col["comp"] = [
+        (np.nan, np.nan) if i == 0 else (s, 1) for i, s in enumerate(dup["site"])
+    ]
+    with pytest.raises(ValueError, match="missing labels"):
+        spurtest_i0("y", dup_tuple_col, cluster="comp", **opts)
     with pytest.raises(ValueError, match="Spatial cluster column"):
         spurtest_i0("y", dup, cluster="missing_col", **opts)
     with pytest.raises(TypeError, match="cluster"):

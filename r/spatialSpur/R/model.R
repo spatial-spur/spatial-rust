@@ -98,6 +98,9 @@
   x <- .real_matrix(if (is.null(model[["x"]])) stats::model.matrix(model) else model[["x"]],
                     "Fitted lm design")
   weights <- NULL
+  residuals_out <- NULL
+  bread <- NULL
+  scores <- NULL
   if (!is.null(model$weights)) {
     if (!is.numeric(model$weights) || is.logical(model$weights) || !is.null(dim(model$weights))) {
       stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
@@ -106,14 +109,12 @@
     if (length(w) != nrow(x) || any(!is.finite(w)) || any(w <= 0)) {
       stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
     }
-    sw <- sqrt(w) / sqrt(max(w))
-    xw <- x * sw
-    bread <- .coefficient_bread(xw, names(coefficients))
-    scores <- xw * (sw * model$residuals)
-    if (any(!is.finite(scores))) {
-      stop("SCPC weighted regression scores exceed floating-point range", call. = FALSE)
+    res <- as.double(model$residuals)
+    if (length(res) != nrow(x) || any(!is.finite(res))) {
+      stop("Fitted lm residuals must be finite", call. = FALSE)
     }
     weights <- w
+    residuals_out <- res
   } else {
     bread <- .coefficient_bread(x, names(coefficients))
     scores <- x * model$residuals
@@ -126,7 +127,7 @@
   # Use stored residuals. residuals() can reinstate omitted rows with na.exclude.
   list(x = x, z = NULL, direction = x, estimates = coefficients, scores = scores,
        bread = bread, rows = rownames(x), source = model$model, host = "lm",
-       weights = weights)
+       weights = weights, residuals = residuals_out)
 }
 
 .align_design <- function(x, columns, name) {

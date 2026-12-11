@@ -5,10 +5,10 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use spatial_core::distance::canonical_coordinates;
-use spatial_core::preparation::{regression_scores_with_directions, weighted_regression_scores};
+use spatial_core::preparation::regression_scores_with_directions;
 use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
-    WeightBenchmark,
+    WeightBenchmark, WlsInputs,
 };
 
 use crate::stata_spi::{
@@ -34,6 +34,7 @@ pub(crate) struct LoadedRegression {
     pub(crate) bread: Vec<f64>,
     pub(crate) direction_sq_sums: Vec<f64>,
     pub(crate) estimates: Vec<f64>,
+    pub(crate) residuals: Vec<f64>,
     pub(crate) weights: Option<Vec<f64>>,
 }
 
@@ -122,10 +123,11 @@ pub(crate) fn load_fitted_regression(
         "excluded instruments",
     )?;
     let design = StataDesign::from_columns(n_obs, p, has_cons, endog, excluded, &x, &z_excl)?;
-    let (scores, bread, direction_sq_sums) = if let Some(ref w) = weights {
-        let (scores, bread) =
-            weighted_regression_scores(&design.x, &residuals, w, p).map_err(format_core_error)?;
-        (scores, bread, Vec::new())
+    let estimates = read_matrix_row(estimates_name, p)?;
+    let (scores, bread, direction_sq_sums) = if weights.is_some() {
+        // WLS preparation, influence values, and weighted normal-equation verification
+        // are consolidated inside `spatial_core::run_fitted_scpc`.
+        (Vec::new(), Vec::new(), Vec::new())
     } else {
         let reg = regression_scores_with_directions(
             &design.x,
@@ -134,18 +136,16 @@ pub(crate) fn load_fitted_regression(
             design.z.as_deref().map(|z| (z, design.z_cols)),
         )
         .map_err(format_core_error)?;
+        verify_normal_equations(
+            &reg.scores,
+            &residuals,
+            &design.x,
+            &estimates,
+            endog > 0,
+            y_scale_hint,
+        )?;
         (reg.scores, reg.bread, reg.direction_sq_sums)
     };
-    let estimates = read_matrix_row(estimates_name, p)?;
-    verify_normal_equations(
-        &scores,
-        &residuals,
-        &design.x,
-        &estimates,
-        endog > 0,
-        weights.as_deref(),
-        y_scale_hint,
-    )?;
 
     Ok(LoadedRegression {
         d: d_val,
@@ -162,6 +162,7 @@ pub(crate) fn load_fitted_regression(
         bread,
         direction_sq_sums,
         estimates,
+        residuals,
         weights,
     })
 }
@@ -229,14 +230,23 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let p = loaded.p;
     let n_obs = loaded.n_obs;
     let n_sites = loaded.n_sites;
+    let wls = loaded.weights.as_deref().map(|weights| WlsInputs {
+        weights,
+        residuals: &loaded.residuals,
+        full_coefficients: &loaded.estimates,
+    });
     let output = run_fitted_scpc(
         ScpcPreparation {
             n_sites,
             n_obs,
             n_scores: p,
             coefficients: &loaded.estimates[..k],
-            bread: &loaded.bread[..k * p],
-            scores: &loaded.scores,
+            bread: if wls.is_some() {
+                &[]
+            } else {
+                &loaded.bread[..k * p]
+            },
+            scores: if wls.is_some() { &[] } else { &loaded.scores },
             design: Some(&loaded.design.x),
             design_cols: p,
             instruments: loaded.design.z.as_deref(),
@@ -244,7 +254,7 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
             direction_design: None,
             cluster_ids: loaded.membership.as_deref(),
             fixed_effects: None,
-            weights: loaded.weights.as_deref(),
+            wls,
         },
         &loaded.coords,
         d_val,
@@ -315,14 +325,13 @@ fn write_f64(path: &str, values: &[f64]) -> std::io::Result<()> {
     writer.flush()
 }
 
-/// Confirm the supplied observations still satisfy `direction' * u == 0`.
+/// Confirm the supplied unweighted observations still satisfy `direction' * u == 0`.
 pub(crate) fn verify_normal_equations(
     scores: &[f64],
     residuals: &[f64],
     design_x: &[f64],
     estimates: &[f64],
     is_iv: bool,
-    weights: Option<&[f64]>,
     y_scale_hint: f64,
 ) -> Result<(), String> {
     let p = estimates.len();
@@ -339,21 +348,9 @@ pub(crate) fn verify_normal_equations(
     let u_max = residuals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let y_scale = y_scale_hint.max(y_hat_max + u_max);
     let n_root = (residuals.len() as f64).sqrt();
-    let sqrt_max_w = weights
-        .map(|w| w.iter().copied().fold(0.0_f64, f64::max).sqrt())
-        .filter(|&m| m > 0.0)
-        .unwrap_or(1.0);
     for j in 0..p {
         let abs_x = || design_x.chunks_exact(p).map(|row| row[j].abs());
-        let d_l1 = if let Some(w) = weights {
-            abs_x()
-                .zip(w)
-                .map(|(x, &wi)| {
-                    let sw = wi.sqrt() / sqrt_max_w;
-                    (x * sw) * sw
-                })
-                .sum::<f64>()
-        } else if is_iv {
+        let d_l1 = if is_iv {
             let x_max = abs_x().fold(0.0_f64, f64::max);
             if x_max == 0.0 {
                 continue;

@@ -335,18 +335,21 @@ def scpc(
     method = resolve_geometry_method(method, len(sites.ids))
     seed = integer(large_n_seed, "large_n_seed", 0, 2**32 - 1) if method == "nystrom" else None
     conditional = procedure != "unconditional"
+    is_wls = fit.weights is not None
     k = len(fit.names) if ncoef is None else integer(ncoef, "ncoef", 1, len(fit.names))
     out = _native.run_model_scpc(
         sites.coordinates,
         fit.estimates[:k],
-        fit.bread[:k],
-        fit.scores,
+        None if is_wls else fit.bread[:k],
+        None if is_wls else fit.scores,
         avc,
         inference=procedure,
         method=method,
-        design=fit.design if conditional else None,
+        design=fit.design if (conditional or is_wls) else None,
         instruments=fit.instruments if conditional else None,
-        weights=fit.weights if conditional else None,
+        weights=fit.weights if is_wls else None,
+        residuals=fit.residuals if is_wls else None,
+        full_coef=fit.estimates if is_wls else None,
         weight_benchmark=resolved_benchmark or "both",
         cluster_id=sites.membership,
         fe_id=fit.fe_id if conditional else None,

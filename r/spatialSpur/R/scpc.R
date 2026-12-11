@@ -103,16 +103,19 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   })
   coef_names <- names(fit$estimates)[use]
   conditional <- inference != "unconditional"
+  is_wls <- !is.null(fit$weights)
   out <- .handle_native_result(.Call(wrap__rust_run_model_scpc,
     sites$coords, geographic, avc, cvs, as.double(fit$estimates[use]),
-    .real_matrix(fit$scores, "Fitted scores"), fit$bread[use, , drop = FALSE],
-    if (conditional) fit$x, if (conditional) fit$z,
+    if (!is_wls) .real_matrix(fit$scores, "Fitted scores"),
+    if (!is_wls) fit$bread[use, , drop = FALSE],
+    if (conditional || is_wls) fit$x, if (conditional) fit$z,
     if (!is.null(sites$group)) sites$group - 1L,
     if (conditional && !is.null(fit$fe)) fit$fe - 1L,
     execution$nthreads_requested, inference, method,
     seed, as.integer(landmarks_val), as.integer(samples_val), cv_tolerance,
-    if (conditional) fit$residualize, if (conditional) fit$weights,
-    if (is.null(resolved_benchmark)) "both" else resolved_benchmark))
+    if (conditional) fit$residualize, if (is_wls) fit$weights,
+    if (is.null(resolved_benchmark)) "both" else resolved_benchmark,
+    if (is_wls) fit$residuals, if (is_wls) as.double(fit$estimates)))
   if ("near_fitted_rank_cutoff" %in% out$advisories) {
     warning("The fitted SCPC design is close to the numerical rank cutoff. Check for nearly redundant regressors or instruments.",
             call. = FALSE)

@@ -2736,7 +2736,7 @@ fn clustered_spur_identities_colocation_duplication_rank_and_tiled_parity() {
         |block, cols| residual_project_twice_in_place(block, &qx_t, n_t, 3, cols, &mut scratch_t),
     )
     .unwrap();
-    let (r_tiled, _, _) = select_leading_subspace_with_dim(
+    let (r_tiled, _) = select_leading_subspace_with_dim(
         &eigen_t.values,
         &eigen_t.vectors,
         eigen_t.next_value,
@@ -2950,24 +2950,21 @@ fn clustered_spur_identities_colocation_duplication_rank_and_tiled_parity() {
 
 #[test]
 fn site_mean_responses_is_order_independent_and_preserves_cancellation_and_skewed_sums() {
-    // Non-power-of-two cancellations, extreme-scale cancellation, and subnormals.
-    let ids = [0usize, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3];
-    let counts = [4usize, 5, 3, 3];
+    // Within-site order independence, realistic cancellation, and overflow-safe sums.
+    let ids = [0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2];
+    let counts = [4, 5, 3];
     let y_a = [
-        3e16, -2e16, -1e16, 1.0, 1e16, 1e16, 1e16, -3e16, 1.0, 1e308, -1e308, 1e-20, 5e-324,
-        1e-323, 1.5e-323,
+        1e8, -1e8, 1.0, 0.0, 3e8, -2e8, -1e8, 1.0, 0.0, 1e308, -1e308, 3e306,
     ];
     let y_b = [
-        1.0, -1e16, 3e16, -2e16, -3e16, 1.0, 1e16, 1e16, 1e16, 1e-20, -1e308, 1e308, 1.5e-323,
-        5e-324, 1e-323,
+        0.0, -1e8, 1.0, 1e8, 1.0, -2e8, 3e8, 0.0, -1e8, -1e308, 3e306, 1e308,
     ];
-    let m_a = site_mean_responses(&y_a, y_a.len(), 1, 4, &ids, &counts).unwrap();
-    let m_b = site_mean_responses(&y_b, y_b.len(), 1, 4, &ids, &counts).unwrap();
+    let m_a = site_mean_responses(&y_a, y_a.len(), 1, 3, &ids, &counts).unwrap();
+    let m_b = site_mean_responses(&y_b, y_b.len(), 1, 3, &ids, &counts).unwrap();
     assert_eq!(m_a, m_b);
     assert!((m_a[0] - 0.25).abs() < 1e-12);
     assert!((m_a[1] - 0.2).abs() < 1e-12);
-    assert!((m_a[2] - 1e-20 / 3.0).abs() <= 1e-35);
-    assert!((m_a[3] - 1e-323).abs() <= 5e-324);
+    assert!((m_a[2] - 1e306).abs() <= 1e294);
 
     // Skewed positive site must not lose accuracy from artificial midpoint shifting.
     let n_skew = 1001usize;
@@ -2977,42 +2974,160 @@ fn site_mean_responses_is_order_independent_and_preserves_cancellation_and_skewe
     let expected = (1e17 + 1000.0 * 1e-5) / (n_skew as f64);
     assert!((m_skew[0] - expected).abs() <= 2.0 * f64::EPSILON * expected);
 
-    // Deep multi-stage cancellation where Neumaier drops the small remainder behind a
-    // cancelling compensation term (sum + comp == 0 while |comp| >> 1e-13).
-    let third = 1e20_f64 / 3.0;
-    let exact_cancel = 1e20_f64 - 2.0 * third - third; // exact residual from 1e20/3 rounding
-    let deep_a = [1e20, -third, -third, -third, -exact_cancel, 1e-13];
-    let deep_b = [1e-13, -third, 1e20, -exact_cancel, -third, -third];
-    let md_a = site_mean_responses(&deep_a, deep_a.len(), 1, 1, &[0; 6], &[6]).unwrap();
-    let md_b = site_mean_responses(&deep_b, deep_b.len(), 1, 1, &[0; 6], &[6]).unwrap();
-    assert_eq!(md_a, md_b);
-    assert!((md_a[0] - 1e-13 / 6.0).abs() <= 1e-26, "got {:?}", md_a);
+    // Catastrophic within-site cancellation (variation <= 1e-12 * summed_scale) errors cleanly.
+    let y_cancel = [1e16, -1e16, 1.0, 0.0, 0.0, 0.0];
+    let err_cancel = site_mean_responses(
+        &y_cancel,
+        y_cancel.len(),
+        1,
+        2,
+        &[0, 0, 0, 1, 1, 1],
+        &[3, 3],
+    )
+    .unwrap_err();
+    assert_eq!(err_cancel.kind(), ErrorKind::DegenerateVariance);
+
+    // Constant exact site mean across mixed cluster sizes must not suffer 1-ulp
+    // rounding drift that turns a constant response into a spurious rejection.
+    let c = 2.0_f64 - f64::EPSILON;
+    let step = f64::EPSILON;
+    let n_sites_c = 12usize;
+    let coords_c: Vec<f64> = (0..n_sites_c)
+        .flat_map(|g| [g as f64, (g as f64 * 0.7).sin()])
+        .collect();
+    let mut y_const = Vec::new();
+    let mut ids_const = Vec::new();
+    let mut counts_const = Vec::new();
+    for g in 0..n_sites_c {
+        if g < n_sites_c / 2 {
+            y_const.push(c);
+            ids_const.push(g);
+            counts_const.push(1);
+        } else {
+            // Exact sum is 5 * c, while round(5 * c) / 5 differs from c by 1 ulp.
+            y_const.extend_from_slice(&[c + step, c - step, c, c, c]);
+            ids_const.extend(std::iter::repeat_n(g, 5));
+            counts_const.push(5);
+        }
+    }
+    let err_means = site_mean_responses(
+        &y_const,
+        y_const.len(),
+        1,
+        n_sites_c,
+        &ids_const,
+        &counts_const,
+    )
+    .unwrap_err();
+    assert_eq!(err_means.kind(), ErrorKind::DegenerateVariance);
+    let err_const = run_spur_i0(&SpurRequest {
+        coords: &coords_c,
+        n: y_const.len(),
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y_const,
+        n_y: 1,
+        x_in: None,
+        k_x: 0,
+        cluster_id: Some(&ids_const),
+        draws: SpurDraws::Seeded {
+            seed: 19,
+            b_inf: 99,
+            b_tune: 40,
+        },
+        q: 4,
+        nthreads: Some(1),
+    })
+    .unwrap_err();
+    assert_eq!(err_const.kind(), ErrorKind::DegenerateVariance);
 }
 
 #[test]
-fn uniform_site_duplication_preserves_seeded_decision_under_tied_eigenspace() {
-    // Symmetric 4x4 grid has 2D tied interior eigenvalues; intercept-only design preserves symmetry.
-    let mut coords = Vec::with_capacity(16 * 2);
-    for r in 0..4 {
-        for c in 0..4 {
-            coords.push(r as f64);
-            coords.push(c as f64);
+fn uniform_site_duplication_preserves_seeded_decision_under_tied_and_close_gap_eigenspace() {
+    // Construct a 12-site residual design whose 3D residual Brownian subspace has
+    // an exact tied pair plus a near-tied third direction separated by 1.2e-12
+    // (just above the tie tolerance), verifying exact seeded invariance under 4x
+    // duplication for both i0resid and i1resid.
+    let m = 12usize;
+    let q = 3usize;
+    let coords: Vec<f64> = (0..m)
+        .flat_map(|i| {
+            let t = (i as f64) * 0.73 + 0.2;
+            [t.sin() + 0.3 * (2.0 * t).cos(), (1.3 * t).cos()]
+        })
+        .collect();
+    let geom = UnitDiameterGeometry::for_spur(&coords, m, 2, Metric::Euclidean).unwrap();
+    let mut b_site = geom.sigma_lbm_dm().unwrap();
+    let eig = basis::dense_eigen(&mut b_site, m, m).unwrap();
+    let target = 0.5 * (eig.values[4] + eig.values[5]);
+    // Build 3 orthonormal-to-X residual directions spanning two tied eigenvalues at
+    // `target` and one near-tied eigenvalue at `target + 1.2e-12`.
+    let mut dirs = vec![0.0_f64; q * m];
+    for (row, &(a, b, gap)) in [(0usize, 8usize, 0.0), (1, 9, 0.0), (2, 10, 1.2e-12)]
+        .iter()
+        .enumerate()
+    {
+        let w = ((target + gap) - eig.values[b]) / (eig.values[a] - eig.values[b]);
+        let ca = w.sqrt();
+        let cb = (1.0 - w).sqrt();
+        let va = &eig.vectors[a * m..(a + 1) * m];
+        let vb = &eig.vectors[b * m..(b + 1) * m];
+        for i in 0..m {
+            dirs[row * m + i] = ca * va[i] + cb * vb[i];
         }
     }
-    let m = 16usize;
-    let q = 3usize; // includes the 2D tied leading pair + radial mode
+    // Design X spans the 9D orthogonal complement of `dirs` (including the constant
+    // because every positive eigenvector of sigma_lbm_dm is orthogonal to 1_m).
+    let svd = crate::preparation::thin_svd(&dirs, q, m, true).unwrap();
+    // Complete basis of R^m orthogonal to rows of `dirs`: project I_m onto (I - V_d V_d^T).
+    let mut proj_i = vec![0.0_f64; m * m];
+    for i in 0..m {
+        proj_i[i * m + i] = 1.0;
+    }
+    let k_x = m - q;
+    let mut x = vec![0.0_f64; m * k_x];
+    let mut col = 0usize;
+    for candidate in 0..m {
+        if col == k_x {
+            break;
+        }
+        let mut v: Vec<f64> = (0..m).map(|r| proj_i[r * m + candidate]).collect();
+        for d_row in 0..q {
+            let u = &svd.vt[d_row * m..(d_row + 1) * m];
+            let dot: f64 = v.iter().zip(u).map(|(a, b)| a * b).sum();
+            for (vi, &ui) in v.iter_mut().zip(u) {
+                *vi -= dot * ui;
+            }
+        }
+        for prev in 0..col {
+            let dot: f64 = (0..m).map(|r| v[r] * x[r * k_x + prev]).sum();
+            for r in 0..m {
+                v[r] -= dot * x[r * k_x + prev];
+            }
+        }
+        let norm = v.iter().map(|z| z * z).sum::<f64>().sqrt();
+        if norm > 1e-8 {
+            for r in 0..m {
+                x[r * k_x + col] = v[r] / norm;
+            }
+            col += 1;
+        }
+    }
+    assert_eq!(col, k_x);
     let y: Vec<f64> = (0..m).map(|i| ((i * 5 + 3) as f64 * 0.43).sin()).collect();
-    let x = vec![1.0_f64; m];
     let mult = 4usize;
     let dup_ids: Vec<usize> = (0..m * mult).map(|i| i % m).collect();
     let dup_y: Vec<f64> = dup_ids.iter().map(|&g| y[g]).collect();
-    let dup_x = vec![1.0_f64; m * mult];
+    let mut dup_x = Vec::with_capacity(m * mult * k_x);
+    for &g in &dup_ids {
+        dup_x.extend_from_slice(&x[g * k_x..(g + 1) * k_x]);
+    }
     let draws = SpurDraws::Seeded {
         seed: 19,
         b_inf: 199,
         b_tune: 60,
     };
-    let u0 = run_spur_i0_resid(&SpurRequest {
+    let req_u = SpurRequest {
         coords: &coords,
         n: m,
         d: 2,
@@ -3020,15 +3135,13 @@ fn uniform_site_duplication_preserves_seeded_decision_under_tied_eigenspace() {
         y: &y,
         n_y: 1,
         x_in: Some(&x),
-        k_x: 1,
+        k_x,
         cluster_id: None,
         draws,
         q,
         nthreads: Some(1),
-    })
-    .unwrap();
-    assert!(u0.tied, "expected tied eigenspace on symmetric 4x4 grid");
-    let d0 = run_spur_i0_resid(&SpurRequest {
+    };
+    let req_d = SpurRequest {
         coords: &coords,
         n: m * mult,
         d: 2,
@@ -3036,16 +3149,25 @@ fn uniform_site_duplication_preserves_seeded_decision_under_tied_eigenspace() {
         y: &dup_y,
         n_y: 1,
         x_in: Some(&dup_x),
-        k_x: 1,
+        k_x,
         cluster_id: Some(&dup_ids),
         draws,
         q,
         nthreads: Some(1),
-    })
-    .unwrap();
+    };
+    let u0 = run_spur_i0_resid(&req_u).unwrap();
+    let d0 = run_spur_i0_resid(&req_d).unwrap();
+    assert!(u0.tied && d0.tied);
     assert!((u0.lr[0] - d0.lr[0]).abs() < 1e-11);
     assert_eq!(u0.pvalue, d0.pvalue);
     assert_eq!(u0.reject_05, d0.reject_05);
+
+    let u1 = run_spur_i1_resid(&req_u).unwrap();
+    let d1 = run_spur_i1_resid(&req_d).unwrap();
+    assert!(u1.tied && d1.tied);
+    assert!((u1.lr[0] - d1.lr[0]).abs() < 1e-11);
+    assert_eq!(u1.pvalue, d1.pvalue);
+    assert_eq!(u1.reject_05, d1.reject_05);
 }
 
 #[test]

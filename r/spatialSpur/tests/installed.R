@@ -242,6 +242,17 @@ stopifnot(all(is.finite(res_ext_r$scpcstats)),
 d_w_units <- transform(d_w, x_big = x * 1e100)
 res_ext_units_r <- scpc(lm(y ~ x_big, d_w_units, weights = w_ext_r), d_w_units, lon = "lon", lat = "lat", nthreads = 1L)
 stopifnot(max(abs(res_ext_units_r$scpcstats[, c("t", "p")] - res_ext_r$scpcstats[, c("t", "p")])) < 1e-10)
+for (u_scale in c(1e-170, 1e170)) {
+  d_ws <- transform(d_w, x_s = x * u_scale)
+  fit_ws <- lm(y ~ x_s, d_ws, weights = wt)
+  res_ws_c <- scpc(fit_ws, d_ws, lon = "lon", lat = "lat", nthreads = 1L)
+  res_ws_u <- scpc(fit_ws, d_ws, lon = "lon", lat = "lat", uncond = TRUE, nthreads = 1L)
+  stopifnot(max(abs(res_ws_c$scpcstats[, c("t", "p")] - wls_both$scpcstats[, c("t", "p")])) < 1e-10,
+            max(abs(res_ws_u$scpcstats[, c("t", "p")] - wls_uncond$scpcstats[, c("t", "p")])) < 1e-10)
+}
+wls_bad_ne <- wls_fit
+wls_bad_ne$residuals <- rev(wls_bad_ne$residuals)
+assert_error(scpc(wls_bad_ne, d_w, lon = "lon", lat = "lat", nthreads = 1L), "normal equations")
 w_extreme_r <- ifelse(seq_len(nrow(d_w)) <= 5L, 1e308, 1e-320)
 wls_extreme_r <- lm(y ~ x, d_w, weights = w_extreme_r)
 stopifnot(all(is.finite(scpc(wls_extreme_r, d_w, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats)),

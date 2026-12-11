@@ -25,6 +25,7 @@ pub use contract::{
 pub use distance::Metric;
 pub use preparation::{
     run_fitted_scpc, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation, WeightBenchmark,
+    WlsInputs,
 };
 pub use rng::{RngStream, RNG_ID};
 pub use scpc_op::{Residualize, ScpcOutput};

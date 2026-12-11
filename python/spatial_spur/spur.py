@@ -312,7 +312,7 @@ def _spur_sites(data, sample, lon, lat, coords_euclidean, cluster):
     elif isinstance(cluster, (bytes, bytearray)):
         raise TypeError("cluster must be a column name or a sequence of site labels")
     elif cluster is not None:
-        if not isinstance(cluster, (Sequence, pd.Index, pd.Series, np.ndarray)):
+        if not isinstance(cluster, (Sequence, pd.Index, pd.Series, pd.Categorical, np.ndarray)):
             raise TypeError("cluster must be a column name or a sequence of site labels")
         if np.ndim(cluster) != 1:
             raise ValueError("Spatial cluster must be a one-dimensional vector of site labels")

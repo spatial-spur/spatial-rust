@@ -9,7 +9,7 @@ use spatial_core::{
     Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcOutput, ScpcPreparation,
     SpurHalfLifeOutput, SpurHalfLifePointOutput, SpurI0Output, SpurI1Output, SpurPipelineRequest,
     SpurRequest, SpurTransformKind, SpurTransformRequest, SvpGeometry, SvpScaleRequest,
-    SvpTestRequest, WeightBenchmark,
+    SvpTestRequest, WeightBenchmark, WlsInputs,
 };
 
 use crate::r_ffi::{
@@ -1085,6 +1085,8 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
     residualizer: SEXP,
     weights: SEXP,
     weight_benchmark: SEXP,
+    residuals: SEXP,
+    full_coef: SEXP,
 ) -> SEXP {
     wrap_call(|| {
         let coords = as_f64_matrix(coords, "coords")?;
@@ -1092,8 +1094,8 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         let avc = as_f64(avc, "avc")?;
         let cvs = as_bool(cvs, "cvs")?;
         let coefficients = as_f64_slice(coef, "coef")?.to_vec();
-        let scores = as_f64_matrix(scores, "scores")?;
-        let bread = as_f64_matrix(bread, "bread")?;
+        let scores = as_opt_f64_matrix(scores, "scores")?;
+        let bread = as_opt_f64_matrix(bread, "bread")?;
         let design = as_opt_f64_matrix(design, "design")?;
         let instruments = as_opt_f64_matrix(instruments, "instruments")?;
         let cluster_slice = as_opt_i32_slice(cluster_id, "cluster_id")?;
@@ -1108,19 +1110,14 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         let residualizer_fn = as_opt_function(residualizer, "residualizer")?;
         let weights_slice = as_opt_f64_slice(weights, "weights")?;
         let weight_benchmark = as_str(weight_benchmark, "weight_benchmark")?;
+        let residuals_slice = as_opt_f64_slice(residuals, "residuals")?;
+        let full_coef_slice = as_opt_f64_slice(full_coef, "full_coef")?;
 
         let n = coords.nrows;
         let d = coords.ncols;
-        let p = scores.ncols;
         let k = coefficients.len();
-        if bread.nrows != k || bread.ncols != p {
-            return Err("score or bread dimensions do not match the model".into());
-        }
         let cluster = parse_r_index_slice(cluster_slice, n, "cluster_id", "clusters")?;
         let n_obs = cluster.as_ref().map_or(n, Vec::len);
-        if scores.nrows != n_obs {
-            return Err("scores must have one row per observation".into());
-        }
         let fe = parse_r_index_slice(fe_slice, n_obs, "fe_id", "observations")?;
         let read_design =
             |matrix: Option<crate::r_ffi::RealMatrixView<'_>>| -> Result<(Option<Vec<f64>>, usize), String> {
@@ -1138,6 +1135,42 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             };
         let (x, design_cols) = read_design(design)?;
         let (z, instrument_cols) = read_design(instruments)?;
+        let (p, obs_scores, bread_rows, wls) = if let Some(w) = weights_slice {
+            if scores.is_some() || bread.is_some() {
+                return Err(
+                    "WLS SCPC takes design, weights, and residuals without host scores or bread"
+                        .into(),
+                );
+            }
+            if x.is_none() || design_cols == 0 || k == 0 || design_cols < k {
+                return Err("design and coefficient dimensions do not match the WLS model".into());
+            }
+            let (Some(res), Some(fc)) = (residuals_slice, full_coef_slice) else {
+                return Err("WLS SCPC requires residuals and full_coef".into());
+            };
+            (
+                design_cols,
+                Vec::new(),
+                Vec::new(),
+                Some(WlsInputs {
+                    weights: w,
+                    residuals: res,
+                    full_coefficients: fc,
+                }),
+            )
+        } else {
+            if residuals_slice.is_some() || full_coef_slice.is_some() {
+                return Err("residuals and full_coef are only used with weighted SCPC".into());
+            }
+            let (Some(scores), Some(bread)) = (scores, bread) else {
+                return Err("unweighted SCPC requires scores and bread matrices".into());
+            };
+            let p = scores.ncols;
+            if bread.nrows != k || bread.ncols != p || scores.nrows != n_obs {
+                return Err("score or bread dimensions do not match the model".into());
+            }
+            (p, scores.row_major()?, bread.row_major()?, None)
+        };
         if !cv_tolerance.is_finite() || cv_tolerance <= 0.0 {
             return Err("cv_tolerance must be finite and strictly positive".into());
         }
@@ -1160,8 +1193,6 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             _ => return Err("invalid SCPC method or approximation settings".into()),
         };
         let coord_data = coords.row_major()?;
-        let obs_scores = scores.row_major()?;
-        let bread_rows = bread.row_major()?;
         let model = ScpcPreparation {
             n_sites: n,
             n_obs,
@@ -1176,7 +1207,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             direction_design: None,
             cluster_ids: cluster.as_deref(),
             fixed_effects: fe.as_deref(),
-            weights: weights_slice,
+            wls,
         };
         let project = |values: &mut [f64], width| {
             let func = residualizer_fn.expect("validated callback");

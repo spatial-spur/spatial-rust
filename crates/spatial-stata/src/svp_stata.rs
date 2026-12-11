@@ -249,6 +249,7 @@ mod tests {
             bread: vec![0.0; 9],
             direction_sq_sums: vec![1.0; 3],
             estimates: vec![0.0; 3],
+            residuals: vec![0.0; 3],
             weights: None,
         };
         assert_eq!(

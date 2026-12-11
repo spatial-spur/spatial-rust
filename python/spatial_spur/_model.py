@@ -20,8 +20,8 @@ class Fit:
     estimates: FloatMatrix
     design: FloatMatrix
     instruments: FloatMatrix | None
-    scores: FloatMatrix
-    bread: FloatMatrix
+    scores: FloatMatrix | None
+    bread: FloatMatrix | None
     labels: pd.Index | None
     frame: pd.DataFrame | None
     host: str
@@ -29,6 +29,7 @@ class Fit:
     residualize: Callable[[FloatMatrix], FloatMatrix] | None = None
     direction: FloatMatrix | None = None
     weights: FloatMatrix | None = None
+    residuals: FloatMatrix | None = None
 
 
 @dataclass(frozen=True)
@@ -80,13 +81,31 @@ def is_real_numeric_dtype(values: Any) -> bool:
     )
 
 
+def _is_missing_label(value: Any) -> bool:
+    if isinstance(value, tuple):
+        return any(_is_missing_label(item) for item in value)
+    missing = pd.isna(value)
+    return bool(missing) if np.ndim(missing) == 0 else bool(np.any(missing))
+
+
 def factor_codes(values: Sequence, name: str) -> tuple[NDArray[np.int64], pd.Index]:
     if np.ndim(values) != 1:
         raise ValueError(f"{name} must be a one-dimensional vector of site labels")
-    codes, levels = pd.factorize(values if isinstance(values, pd.Series) else pd.Index(values))
-    if (codes < 0).any():
+    target = values if isinstance(values, pd.Series) else pd.Index(values)
+    if isinstance(target, pd.MultiIndex) and _has_missing_labels(target):
         raise ValueError(f"{name} contains missing labels")
-    return codes.astype(np.int64, copy=False), pd.Index(levels)
+    codes, levels = pd.factorize(target)
+    levels_idx = pd.Index(levels)
+    check_items = levels_idx.dtype == object or (
+        isinstance(levels_idx, pd.CategoricalIndex) and levels_idx.categories.dtype == object
+    )
+    if (
+        (codes < 0).any()
+        or _has_missing_labels(levels_idx)
+        or (check_items and any(_is_missing_label(v) for v in levels_idx))
+    ):
+        raise ValueError(f"{name} contains missing labels")
+    return codes.astype(np.int64, copy=False), levels_idx
 
 
 def scaled_svd(x: FloatMatrix):
@@ -137,8 +156,16 @@ def _extract_statsmodels(model) -> Fit:
     if not names:
         raise ValueError("SCPC requires at least one fitted regressor")
     x = numeric_matrix(base.exog, "Fitted design", width=len(names))
+    params = np.asarray(model.params, dtype=float)
+    if params.ndim != 1 or len(params) != len(names) or not np.isfinite(params).all():
+        raise ValueError("Fitted coefficients must be finite")
     residuals = np.asarray(model.resid, dtype=float)
+    if residuals.ndim != 1 or len(residuals) != len(x) or not np.isfinite(residuals).all():
+        raise ValueError("Fitted residuals must be finite")
+    bread: FloatMatrix | None = None
+    scores: FloatMatrix | None = None
     weights_out: FloatMatrix | None = None
+    residuals_out: FloatMatrix | None = None
     if is_wls:
         raw_weights = getattr(base, "weights", None)
         if raw_weights is None:
@@ -151,13 +178,8 @@ def _extract_statsmodels(model) -> Fit:
             w = np.full(len(x), float(w), dtype=float)
         if w.ndim != 1 or len(w) != len(x) or not np.isfinite(w).all() or not np.all(w > 0.0):
             raise ValueError("SCPC regression weights must be finite and strictly positive")
-        sw = np.sqrt(w) / np.sqrt(float(np.max(w)))
-        xw = x * sw[:, None]
-        bread = coefficient_bread(xw, names)
-        scores = xw * (sw * residuals)[:, None]
-        if not np.isfinite(scores).all():
-            raise ValueError("SCPC weighted regression scores exceed floating-point range")
         weights_out = w
+        residuals_out = residuals
     else:
         weights = getattr(base, "weights", None)
         if weights is not None and not np.all(np.asarray(weights) == 1.0):
@@ -175,7 +197,7 @@ def _extract_statsmodels(model) -> Fit:
         frame = None
     return Fit(
         names,
-        np.asarray(model.params, dtype=float),
+        params,
         x,
         None,
         scores,
@@ -185,6 +207,7 @@ def _extract_statsmodels(model) -> Fit:
         "statsmodels",
         direction=x,
         weights=weights_out,
+        residuals=residuals_out,
     )
 
 

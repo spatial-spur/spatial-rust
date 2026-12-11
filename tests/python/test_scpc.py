@@ -503,12 +503,46 @@ def test_wls_scpc_benchmarks_identities_and_validation():
     res_ext_uncond = scpc(wls_ext, d, uncond=True, **opts)
     assert np.all(np.isfinite(res_ext_cond.scpcstats))
     assert np.all(np.isfinite(res_ext_uncond.scpcstats))
-    # Rescaling regressor units (incl. huge-unit nuisance controls with ncoef=1) preserves WLS.
+    # Rescaling fitted slope units across extreme scales preserves both conditional and
+    # unconditional WLS inference, and fits failing weighted normal equations are rejected.
     x_huge_units = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * 1e100])
     res_ext_units = scpc(sm.WLS(d["y"], x_huge_units, weights=w_ext).fit(method="qr"), d, **opts)
     np.testing.assert_allclose(
         res_ext_units.scpcstats[:, 2:4], res_ext_cond.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
     )
+    # Default pinv drops the intercept at 1e100 and fails the weighted normal equations.
+    with pytest.raises(ValueError, match="normal equations"):
+        scpc(sm.WLS(d["y"], x_huge_units, weights=w_ext).fit(), d, **opts)
+    for unit_scale in (1e-140, 1e140):
+        x_scaled_slope = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * unit_scale])
+        fit_scaled = sm.WLS(d["y"], x_scaled_slope, weights=w).fit(method="qr")
+        res_scaled_cond = scpc(fit_scaled, d, **opts)
+        res_scaled_uncond = scpc(fit_scaled, d, uncond=True, **opts)
+        np.testing.assert_allclose(
+            res_scaled_cond.scpcstats[:, 2:4], res_both.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
+        )
+        np.testing.assert_allclose(
+            res_scaled_uncond.scpcstats[:, 2:4],
+            scpc(wls_fit, d, uncond=True, **opts).scpcstats[:, 2:4],
+            rtol=1e-10,
+            atol=1e-10,
+        )
+    # Beyond statsmodels' own R'R inversion range (~1e154), scpc still stays unit-invariant at 1e±170.
+    for unit_scale in (1e-170, 1e170):
+        fit_ext_unit = smf.wls("y ~ x", d, weights=w).fit()
+        fit_ext_unit.model.exog = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * unit_scale])
+        fit_ext_unit._results.params = np.array(
+            [wls_fit.params.iloc[0], wls_fit.params.iloc[1] / unit_scale]
+        )
+        res_eu = scpc(fit_ext_unit, d, **opts)
+        np.testing.assert_allclose(
+            res_eu.scpcstats[:, 2:4], res_both.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
+        )
+    # Mutated WLS weights violate weighted normal equations and are rejected.
+    bad_wls = smf.wls("y ~ x", d, weights=w).fit()
+    bad_wls.model.weights = w[::-1].copy()
+    with pytest.raises(ValueError, match="normal equations"):
+        scpc(bad_wls, d, **opts)
     x_nuis_huge = np.column_stack([d["x"].to_numpy(), np.ones(len(d)), d["z"].to_numpy() * 1e170])
     res_nuis_wls = scpc(
         sm.WLS(d["y"], x_nuis_huge, weights=np.ones(len(d))).fit(method="qr"), d, ncoef=1, **opts

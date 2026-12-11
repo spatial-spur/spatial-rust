@@ -498,6 +498,15 @@ quietly scpc, uncond nthreads(1)
 assert "`e(inference)'" == "unconditional" & "`e(weight_benchmark)'" == ""
 capture quietly scpc, uncond wbenchmark(raw) nthreads(1)
 assert _rc == 198
+// Rescaling fitted slope units preserves WLS inference; stale mutated weights fail normal equations.
+gen double x_scaled = x * 1e12
+quietly regress y x_scaled [aw=w_var]
+quietly scpc, cvs nthreads(1)
+matrix wls_scaled = e(scpcstats)
+assert abs(wls_scaled[1, 3] - wls_both[1, 3]) < 1e-10 & abs(wls_scaled[1, 4] - wls_both[1, 4]) < 1e-10
+replace w_var = w_var * (1 + (_n == 1) * 50)
+capture quietly scpc, nthreads(1)
+assert _rc != 0
 gen int fw = 1 + mod(_n, 3)
 quietly regress y x [fw=fw]
 capture quietly scpc, nthreads(1)

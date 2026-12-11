@@ -164,7 +164,7 @@ fn scpc_ols(
             direction_design: None,
             cluster_ids: None,
             fixed_effects: fe,
-            weights: None,
+            wls: None,
         },
         coords,
         d,
@@ -851,7 +851,7 @@ fn v02_colocation_rejects_an_unresolved_perturbed_score_direction() {
         direction_design: None,
         cluster_ids: None,
         fixed_effects: None,
-        weights: None,
+        wls: None,
     };
     let options = ScpcOptions {
         inference: ScpcInference::ConditionalOls,
@@ -914,7 +914,7 @@ fn fitted_scpc_checks_fixed_effect_ids_with_stored_within_designs() {
                 direction_design: None,
                 cluster_ids: Some(&membership),
                 fixed_effects: Some(&ids),
-                weights: None,
+                wls: None,
             },
             &design[..n - 2],
             1,
