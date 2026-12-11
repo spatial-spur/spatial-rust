@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 0.6.0  24nov2026}{...}
+{* *! version 0.8.0  11dec2026}{...}
 {viewerjumpto "Syntax" "scpc##syntax"}{...}
 {viewerjumpto "Description" "scpc##description"}{...}
 {viewerjumpto "Options" "scpc##options"}{...}
@@ -150,8 +150,8 @@ It takes the immediately preceding {cmd:regress} (unweighted or weighted with {c
 {synopt:{cmd:e(weight_benchmark)}}{cmd:both}, {cmd:raw}, or {cmd:precision} for {cmd:conditional_wls}; empty otherwise{p_end}
 {synopt:{cmd:e(method)}}{cmd:exact} or {cmd:nystrom}{p_end}
 {synopt:{cmd:e(backend)}}{cmd:rust}{p_end}
-{synopt:{cmd:e(specification)}}native specification version ({cmd:0.6.0}){p_end}
-{synopt:{cmd:e(profile_id)}, {cmd:e(rng_id)}}0.6.0 numerical profile and RNG identifier{p_end}
+{synopt:{cmd:e(specification)}}native specification version ({cmd:0.8.0}){p_end}
+{synopt:{cmd:e(profile_id)}, {cmd:e(rng_id)}}0.8.0 numerical profile and RNG identifier{p_end}
 {synopt:{cmd:e(provider)}}linear algebra provider reported by the Rust core{p_end}
 {synopt:{cmd:e(calibration_status)}}decay calibration status label{p_end}
 {synopt:{cmd:e(calibration_criterion)}}stopping criterion of the decay solver{p_end}

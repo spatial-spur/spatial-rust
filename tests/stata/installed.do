@@ -260,8 +260,8 @@ assert h_y == 0
 restore
 
 scpc, capabilities
-assert "`r(specification)'" == "0.7.0"
-assert "`r(profile)'" == "spatial-spur-finite-mesh-0.7.0"
+assert "`r(specification)'" == "0.8.0"
+assert "`r(profile)'" == "spatial-spur-finite-mesh-0.8.0"
 assert "`r(rng_id)'" != ""
 assert "`r(backend)'" == "rust"
 

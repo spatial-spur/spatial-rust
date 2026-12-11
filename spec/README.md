@@ -1,14 +1,15 @@
 # SCPC, SPUR, and SVP methods specification
 
-[Version 0.7.0](0.7.0/README.md) is the active implemented specification
+[Version 0.8.0](0.8.0/README.md) is the active implemented specification
 identified by `spec/VERSION`, core `SPEC_VERSION`, and host compatibility
 guards. Its chapter map defines all normative material without implicit
 inheritance from historical editions. Earlier editions (including
-[Version 0.6.0](0.6.0/README.md), the prior baseline) preserve historical
-algorithms and verification references.
+[Version 0.7.0](0.7.0/README.md) and [Version 0.6.0](0.6.0/README.md))
+preserve historical algorithms and verification references.
 
 | Document | Contents |
 | --- | --- |
+| [Version 0.8.0](0.8.0/README.md) | Incorporates 0.6.0 and 0.7.0 unchanged and adds native WLS SCPC (`conditional_wls`), rank-tolerant and non-formula residual SPUR (`design=`), and site-clustered SPUR diagnostics and half-life (`cluster`). |
 | [Version 0.7.0](0.7.0/README.md) | Incorporates all 0.6.0 chapters unchanged and adds [SVP (`svptest` and `svpscale`)](0.7.0/svp.md) for Müller and Watson (2025) spatial coefficient variability testing and Müller–Wang (2019) scale estimation. |
 | [Version 0.6.0](0.6.0/README.md) | Complete normative scope and formulas; paper/replication/package provenance; analytic decay bracket, unified spatial rank rule, single no-cmax SCPC/I(0) decay grid, inverse-meter geographic decay, shared core RNG, symmetric square-root draw coloring with exact joint rotation invariance, and single uniform log-h half-life search. |
 | [Version 0.5.0](0.5.0/README.md) | Finer SCPC/I(0) grids, 10-point GL & adaptive half-life search, full-site Nyström decay, aligned formulas, no adjusted intercept, R C-API & Stata normal-equation guards. |

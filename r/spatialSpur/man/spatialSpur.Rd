@@ -118,7 +118,7 @@ analysis variables.}
 \item{coords}{A numeric coordinate matrix in fitted observation order.}
 \item{geographic}{Whether \code{coords} contains longitude and latitude.}
 \item{row_id}{A shared unique fitted row identifier column.}
-\item{cluster}{A site label column or a fitted-order site label vector.}
+\item{cluster}{A site label column or a fitted-order site label vector. For clustered \code{spurtest} and \code{spurhalflife}, the average-correlation bound is calibrated over distinct site pairs and assumes a pure site-level spatial disturbance (no observation-level nugget).}
 \item{units}{A descriptive label for the supplied coordinate units.}
 \item{ncoef}{The number of coefficients to report.}
 \item{avc}{The upper bound on average pairwise correlation.}
@@ -138,7 +138,7 @@ names, depending on the procedure.}
 \item{test}{One of \code{"i0"}, \code{"i1"}, \code{"i0resid"}, or \code{"i1resid"}.}
 \item{design}{Optional non-formula residual design for \code{i0resid} and \code{i1resid}:
 a character vector of column names in \code{data} (an intercept is prepended automatically),
-a numeric matrix, or a numeric data frame. When supplied, \code{formula} names the response column.}
+an unlabeled numeric matrix, or a numeric data frame / labeled matrix matched by row names to \code{data}. When supplied, \code{formula} names the response column.}
 \item{q}{The number of low-frequency spatial directions (\code{NULL} selects optimal \code{q} automatically in \code{svptest} and \code{svpscale}).}
 \item{nrep}{Requested simulation draws. Defaults to 100,000 (minimum 500 when fitting multipliers in \code{svpscale}) or the width of the supplied draw matrix.}
 \item{nrep_tune}{Optional tuning draw count when seeding diagnostics in the core.}
@@ -171,7 +171,7 @@ SPUR diagnostics and returns both the levels SCPC fit and the no-intercept
 LBM-GLS transformed SCPC fit; \code{spurtransform} evaluates formula terms or
 variable names on complete cases and returns the augmented data frame;
 \code{spurhalflife} returns half-life confidence intervals and matrices of confidence
-components with units and normalization using spec 0.7.0;
+components with units and normalization using spec 0.8.0;
 \code{spurhalflife_point} returns point-null test exceedance counts, p-values, and
 acceptance indicators; \code{svptest} returns the \enc{Müller}{Muller}--Watson (2025)
 coefficient stability test statistics, p-values, critical values, selected

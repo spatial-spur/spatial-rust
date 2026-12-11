@@ -1695,7 +1695,7 @@ fn v11_release_benchmarks_scpc_i0_transforms() {
 
 #[test]
 fn regression_fixes_version_short_halflife_point_null_cache_and_unconditional_fe() {
-    assert_eq!(SPEC_VERSION, "0.7.0");
+    assert_eq!(SPEC_VERSION, "0.8.0");
     let coords: Vec<f64> = (0..16).map(|i| (i as f64) / 15.0).collect();
     let y: Vec<f64> = coords.iter().map(|&s| s + 0.3 * (6.0 * s).cos()).collect();
     let draws = HalfLifeDraws::Seeded { seed: 77, b: 99 };
