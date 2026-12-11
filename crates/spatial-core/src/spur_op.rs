@@ -769,7 +769,7 @@ pub(super) fn validate_cluster_sites(
 }
 
 /// Compute overflow-safe, within-site order-independent per-site means of `y`
-/// (`n_obs x n_y`) -> `n_sites x n_y`.
+/// (`n_obs x n_y`) -> `n_sites x n_y` via exact floating-point expansion summation.
 pub(super) fn site_mean_responses(
     y: &[f64],
     n_obs: usize,
@@ -795,6 +795,7 @@ pub(super) fn site_mean_responses(
         cursor[g] += 1;
     }
     let mut buf = Vec::with_capacity(counts.iter().copied().max().unwrap_or(0));
+    let mut exp = Vec::with_capacity(16);
     let mut means = crate::zeroed(&[n_sites, n_y], "SPUR site mean responses")?;
     for g in 0..n_sites {
         let rows = &site_rows[offsets[g]..offsets[g + 1]];
@@ -811,7 +812,7 @@ pub(super) fn site_mean_responses(
                 continue;
             }
             // Scale only by an exact power of two when accumulation could overflow,
-            // preserving exact binary mantissas for cancellation and skewed sums.
+            // preserving exact binary mantissas for arbitrary cancellation.
             let max_abs = lo.abs().max(hi.abs());
             let scale = if max_abs > f64::MAX / (2.0 * cnt) {
                 2.0_f64.powi(usize::BITS as i32 - rows.len().leading_zeros() as i32 + 1)
@@ -823,43 +824,168 @@ pub(super) fn site_mean_responses(
             for &i in rows {
                 buf.push(y[i * n_y + j] * inv_scale);
             }
-            buf.sort_unstable_by(|a, b| b.abs().total_cmp(&a.abs()).then_with(|| a.total_cmp(b)));
-            let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
+            buf.sort_unstable_by(f64::total_cmp);
+            // Exact Shewchuk grow_expansion + compress: preserves arbitrarily small
+            // remainders behind cancelling large terms independent of input order.
+            exp.clear();
             for &z in &buf {
-                let t = sum + z;
-                comp += if sum.abs() >= z.abs() {
-                    (sum - t) + z
-                } else {
-                    (z - t) + sum
-                };
-                sum = t;
+                let mut q = z;
+                let mut out = 0usize;
+                for k in 0..exp.len() {
+                    let a = exp[k];
+                    let s = q + a;
+                    let v = s - q;
+                    let e = (q - (s - v)) + (a - v);
+                    if e != 0.0 {
+                        exp[out] = e;
+                        out += 1;
+                    }
+                    q = s;
+                }
+                exp.truncate(out);
+                if q != 0.0 {
+                    exp.push(q);
+                }
             }
-            means[g * n_y + j] = scale * ((sum + comp) / cnt);
+            if exp.len() > 1 {
+                let mut q = exp[exp.len() - 1];
+                let mut bottom = exp.len() - 1;
+                for k in (0..exp.len() - 1).rev() {
+                    let a = exp[k];
+                    let s = q + a;
+                    let v = s - q;
+                    let e = (q - (s - v)) + (a - v);
+                    if e != 0.0 {
+                        exp[bottom] = s;
+                        bottom -= 1;
+                        q = e;
+                    } else {
+                        q = s;
+                    }
+                }
+                exp[bottom] = q;
+                let mut top = 0usize;
+                let mut q = exp[bottom];
+                for k in (bottom + 1)..exp.len() {
+                    let a = exp[k];
+                    let s = q + a;
+                    let v = s - q;
+                    let e = (q - (s - v)) + (a - v);
+                    if e != 0.0 {
+                        exp[top] = e;
+                        top += 1;
+                    }
+                    q = s;
+                }
+                exp[top] = q;
+                exp.truncate(top + 1);
+            }
+            let total: f64 = exp.iter().sum();
+            means[g * n_y + j] = scale * (total / cnt);
         }
     }
     Ok(means)
 }
 
-/// Fix each simple (non-tied) direction's sign from the earliest near-maximum site
-/// entry in `mr` so uniform site duplication and dense/Krylov paths agree on column signs.
-fn orient_basis_columns(mr: &mut [f64], basis_r: &mut [f64], m: usize, n_obs: usize, q: usize) {
-    for j in 0..q {
-        let mut max_abs = 0.0_f64;
-        for g in 0..m {
-            max_abs = max_abs.max(mr[g * q + j].abs());
+/// Canonicalize each retained eigenvalue block (`block_ends`) using pivoted site-row
+/// Gram–Schmidt on `mr[:, start..end]`, fixing both simple-direction signs and tied
+/// eigenspace rotations so uniform site duplication and dense/Krylov paths agree.
+fn orient_basis_blocks(
+    mr: &mut [f64],
+    basis_r: &mut [f64],
+    m: usize,
+    q: usize,
+    block_ends: &[usize],
+) {
+    let mut start = 0usize;
+    for &end in block_ends {
+        let d = end - start;
+        if d == 1 {
+            let j = start;
+            let max_abs = (0..m).map(|g| mr[g * q + j].abs()).fold(0.0_f64, f64::max);
+            let cutoff = (1.0 - 1e-9) * max_abs;
+            if (0..m)
+                .find(|&g| mr[g * q + j].abs() >= cutoff)
+                .is_some_and(|g| mr[g * q + j] < 0.0)
+            {
+                for row in mr.chunks_exact_mut(q) {
+                    row[j] = -row[j];
+                }
+                for row in basis_r.chunks_exact_mut(q) {
+                    row[j] = -row[j];
+                }
+            }
+            start = end;
+            continue;
         }
-        let cutoff = (1.0 - 1e-9) * max_abs;
-        let flip = (0..m)
-            .find(|&g| mr[g * q + j].abs() >= cutoff)
-            .is_some_and(|g| mr[g * q + j] < 0.0);
-        if flip {
+        let mut q_rows = vec![0.0_f64; d * d];
+        let mut proj = vec![0.0_f64; d];
+        let mut built = 0usize;
+        let mut block_scale = 0.0_f64;
+        let orth_in_place = |out: &mut [f64], q_rows: &[f64], built: usize| {
+            for prev in 0..built {
+                let u = &q_rows[prev * d..(prev + 1) * d];
+                let dot: f64 = out.iter().zip(u).map(|(a, b)| a * b).sum();
+                for (p, &uv) in out.iter_mut().zip(u) {
+                    *p -= dot * uv;
+                }
+            }
+            out.iter().map(|v| v * v).sum::<f64>().sqrt()
+        };
+        for t in 0..d {
+            let mut max_norm = 0.0_f64;
             for g in 0..m {
-                mr[g * q + j] = -mr[g * q + j];
+                proj.copy_from_slice(&mr[g * q + start..g * q + end]);
+                max_norm = max_norm.max(orth_in_place(&mut proj, &q_rows, built));
             }
-            for i in 0..n_obs {
-                basis_r[i * q + j] = -basis_r[i * q + j];
+            if t == 0 {
+                block_scale = max_norm;
+            }
+            if max_norm <= 1e-12 * block_scale || max_norm == 0.0 {
+                for axis in 0..d {
+                    proj.fill(0.0);
+                    proj[axis] = 1.0;
+                    orth_in_place(&mut proj, &q_rows, built);
+                    let norm = orth_in_place(&mut proj, &q_rows, built);
+                    if norm > 0.5 {
+                        for (dst, &v) in q_rows[t * d..(t + 1) * d].iter_mut().zip(&proj) {
+                            *dst = v / norm;
+                        }
+                        built += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            let cutoff = (1.0 - 1e-9) * max_norm;
+            let chosen = (0..m)
+                .find(|&g| {
+                    proj.copy_from_slice(&mr[g * q + start..g * q + end]);
+                    orth_in_place(&mut proj, &q_rows, built) >= cutoff
+                })
+                .unwrap_or(0);
+            // Two-pass orthogonalization for machine-precision orthonormal Q.
+            proj.copy_from_slice(&mr[chosen * q + start..chosen * q + end]);
+            orth_in_place(&mut proj, &q_rows, built);
+            let norm = orth_in_place(&mut proj, &q_rows, built);
+            for (dst, &v) in q_rows[t * d..(t + 1) * d].iter_mut().zip(&proj) {
+                *dst = v / norm;
+            }
+            built += 1;
+        }
+        if built == d {
+            let mut tmp = vec![0.0_f64; d];
+            for mat in [&mut *mr, &mut *basis_r] {
+                for row in mat.chunks_exact_mut(q) {
+                    let block = &mut row[start..end];
+                    for (dst, u) in tmp.iter_mut().zip(q_rows.chunks_exact(d)) {
+                        *dst = block.iter().zip(u).map(|(a, b)| a * b).sum();
+                    }
+                    block.copy_from_slice(&tmp);
+                }
             }
         }
+        start = end;
     }
 }
 
@@ -870,7 +996,9 @@ fn select_leading_subspace(
     geom: &UnitDiameterGeometry<'_>,
     q: usize,
 ) -> Result<(Vec<f64>, BasisMetadata), CoreError> {
-    select_leading_subspace_with_dim(values, vectors, next, geom, geom.n(), geom.n(), q)
+    let (r, meta, _) =
+        select_leading_subspace_with_dim(values, vectors, next, geom, geom.n(), geom.n(), q)?;
+    Ok((r, meta))
 }
 
 fn select_leading_subspace_with_dim(
@@ -881,7 +1009,7 @@ fn select_leading_subspace_with_dim(
     vec_dim: usize,
     m_op: usize,
     q: usize,
-) -> Result<(Vec<f64>, BasisMetadata), CoreError> {
+) -> Result<(Vec<f64>, BasisMetadata, Vec<usize>), CoreError> {
     let lead = values[0];
     let pos_thresh = positive_eigen_threshold(lead, m_op);
     let observed_rank = values.partition_point(|&v| v > pos_thresh);
@@ -918,7 +1046,7 @@ fn select_leading_subspace_with_dim(
         more_positive,
         &blocks.ends,
     );
-    Ok((r, meta))
+    Ok((r, meta, blocks.ends))
 }
 
 fn project_scaled_y_cols(
@@ -1564,9 +1692,18 @@ fn prepare_resid_basis(
     let k_x = qx.len() / n;
     let (basis_r, meta, mr, om_bm) = if n <= basis::DENSE_EIGEN_LIMIT {
         let sigdm_bm = geom.residual_sigma_bm(qx, k_x)?;
-        let (mut basis_r, meta) = select_leading_basis(&sigdm_bm, geom, q)?;
+        let eigen = basis::symmetric_eigenpairs_with_op_size(&sigdm_bm, n, q, n)?;
+        let (mut basis_r, meta, block_ends) = select_leading_subspace_with_dim(
+            &eigen.values,
+            &eigen.vectors,
+            eigen.next_value,
+            geom,
+            n,
+            n,
+            q,
+        )?;
         let mut mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
-        orient_basis_columns(&mut mr, &mut basis_r, n, n, q);
+        orient_basis_blocks(&mut mr, &mut basis_r, n, q, &block_ends);
         let mut sig_r = crate::zeroed(&[n, q], "SPUR residual covariance product")?;
         linalg::multiply(&sigdm_bm, &basis_r, &mut sig_r, n, n, q, false);
         let mut om_bm = crate::zeroed(&[q, q], "SPUR residual Omega_BM")?;
@@ -1579,10 +1716,17 @@ fn prepare_resid_basis(
             basis::projected_kernel_eigenpairs(geom, Kernel::Brownian, q, n, |block, cols| {
                 residual_project_twice_in_place(block, qx, n, k_x, cols, &mut proj_scratch)
             })?;
-        let (mut basis_r, meta) =
-            select_leading_subspace(&eigen.values, &eigen.vectors, eigen.next_value, geom, q)?;
+        let (mut basis_r, meta, block_ends) = select_leading_subspace_with_dim(
+            &eigen.values,
+            &eigen.vectors,
+            eigen.next_value,
+            geom,
+            n,
+            n,
+            q,
+        )?;
         let mut mr = residual_project_matrix(&basis_r, qx, n, k_x, q);
-        orient_basis_columns(&mut mr, &mut basis_r, n, n, q);
+        orient_basis_blocks(&mut mr, &mut basis_r, n, q, &block_ends);
         let om_bm = geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
         (basis_r, meta, mr, om_bm)
     };
@@ -1682,7 +1826,7 @@ fn prepare_clustered_resid_basis(
         linalg::symmetrize(&mut h_g, rank_g, |a, b| 0.5 * (a + b));
 
         let eigen = basis::dense_eigen(&mut h_g, rank_g, rank_g)?;
-        let (u_q, meta) = select_leading_subspace_with_dim(
+        let (u_q, meta, block_ends) = select_leading_subspace_with_dim(
             &eigen.values,
             &eigen.vectors,
             None,
@@ -1695,7 +1839,7 @@ fn prepare_clustered_resid_basis(
         linalg::multiply(&q_g, &u_q, &mut basis_r, n_obs, rank_g, q, false);
         let mut mr = crate::zeroed(&[m, q], "clustered SPUR site projections")?;
         linalg::multiply(&t_mat_t, &u_q, &mut mr, m, rank_g, q, false);
-        orient_basis_columns(&mut mr, &mut basis_r, m, n_obs, q);
+        orient_basis_blocks(&mut mr, &mut basis_r, m, q, &block_ends);
         let om_bm = site_geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
         return Ok(SpurBasis {
             basis_r,
@@ -1747,7 +1891,7 @@ fn prepare_clustered_resid_basis(
             residual_project_twice_in_place(block, qx, n_obs, rank_x, cols, &mut proj_scratch)
         },
     )?;
-    let (mut basis_r, meta) = select_leading_subspace_with_dim(
+    let (mut basis_r, meta, block_ends) = select_leading_subspace_with_dim(
         &eigen.values,
         &eigen.vectors,
         eigen.next_value,
@@ -1759,7 +1903,7 @@ fn prepare_clustered_resid_basis(
     let mr_obs = residual_project_matrix(&basis_r, qx, n_obs, rank_x, q);
     let mut mr = crate::zeroed(&[m, q], "clustered SPUR site projections")?;
     linalg::add_grouped_rows(&mr_obs, cluster_id, q, &mut mr);
-    orient_basis_columns(&mut mr, &mut basis_r, m, n_obs, q);
+    orient_basis_blocks(&mut mr, &mut basis_r, m, q, &block_ends);
     let om_bm = site_geom.projected_kernels(&[Kernel::Brownian], &mr, q)?;
     Ok(SpurBasis {
         basis_r,

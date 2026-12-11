@@ -75,9 +75,9 @@ except as extended or amended below.
   $G \mathbf 1_m = 0$ holds even for unbalanced $n_g$. Kernel projections
   evaluate $K_{\text{site}}(c)$ on the $m$ sites with $m_{\text{op}} = n_{\text{obs}}$
   and $c_{\text{ref}} = n_{\text{obs}} / (2 \operatorname{tr}(\Omega_B))$,
-  orienting simple directions by their earliest near-maximum site entry in
-  $A^\top M_X R_q$ to preserve exact uniform site-duplication invariance, and
-  failing cleanly when the residual site rank is below $q$. Consistent with
+  orienting each retained eigenvalue block by its earliest near-maximum site
+  rows in $A^\top M_X R_q$ to preserve exact uniform site-duplication
+  invariance (including tied interior eigenspaces), and failing cleanly when the residual site rank is below $q$. Consistent with
   MW2024 and [0.6.0 `spur.md`](../0.6.0/spur.md), calibration is exact under the
   pure site-level disturbance model $e = A u_{\text{site}}$ (no observation-level
   nugget); under unbalanced cluster sizes $n_g$, an additional observation-level

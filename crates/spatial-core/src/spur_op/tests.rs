@@ -2736,7 +2736,7 @@ fn clustered_spur_identities_colocation_duplication_rank_and_tiled_parity() {
         |block, cols| residual_project_twice_in_place(block, &qx_t, n_t, 3, cols, &mut scratch_t),
     )
     .unwrap();
-    let (r_tiled, _) = select_leading_subspace_with_dim(
+    let (r_tiled, _, _) = select_leading_subspace_with_dim(
         &eigen_t.values,
         &eigen_t.vectors,
         eigen_t.next_value,
@@ -2976,6 +2976,76 @@ fn site_mean_responses_is_order_independent_and_preserves_cancellation_and_skewe
     let m_skew = site_mean_responses(&y_skew, n_skew, 1, 1, &vec![0; n_skew], &[n_skew]).unwrap();
     let expected = (1e17 + 1000.0 * 1e-5) / (n_skew as f64);
     assert!((m_skew[0] - expected).abs() <= 2.0 * f64::EPSILON * expected);
+
+    // Deep multi-stage cancellation where Neumaier drops the small remainder behind a
+    // cancelling compensation term (sum + comp == 0 while |comp| >> 1e-13).
+    let third = 1e20_f64 / 3.0;
+    let exact_cancel = 1e20_f64 - 2.0 * third - third; // exact residual from 1e20/3 rounding
+    let deep_a = [1e20, -third, -third, -third, -exact_cancel, 1e-13];
+    let deep_b = [1e-13, -third, 1e20, -exact_cancel, -third, -third];
+    let md_a = site_mean_responses(&deep_a, deep_a.len(), 1, 1, &[0; 6], &[6]).unwrap();
+    let md_b = site_mean_responses(&deep_b, deep_b.len(), 1, 1, &[0; 6], &[6]).unwrap();
+    assert_eq!(md_a, md_b);
+    assert!((md_a[0] - 1e-13 / 6.0).abs() <= 1e-26, "got {:?}", md_a);
+}
+
+#[test]
+fn uniform_site_duplication_preserves_seeded_decision_under_tied_eigenspace() {
+    // Symmetric 4x4 grid has 2D tied interior eigenvalues; intercept-only design preserves symmetry.
+    let mut coords = Vec::with_capacity(16 * 2);
+    for r in 0..4 {
+        for c in 0..4 {
+            coords.push(r as f64);
+            coords.push(c as f64);
+        }
+    }
+    let m = 16usize;
+    let q = 3usize; // includes the 2D tied leading pair + radial mode
+    let y: Vec<f64> = (0..m).map(|i| ((i * 5 + 3) as f64 * 0.43).sin()).collect();
+    let x = vec![1.0_f64; m];
+    let mult = 4usize;
+    let dup_ids: Vec<usize> = (0..m * mult).map(|i| i % m).collect();
+    let dup_y: Vec<f64> = dup_ids.iter().map(|&g| y[g]).collect();
+    let dup_x = vec![1.0_f64; m * mult];
+    let draws = SpurDraws::Seeded {
+        seed: 19,
+        b_inf: 199,
+        b_tune: 60,
+    };
+    let u0 = run_spur_i0_resid(&SpurRequest {
+        coords: &coords,
+        n: m,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &y,
+        n_y: 1,
+        x_in: Some(&x),
+        k_x: 1,
+        cluster_id: None,
+        draws,
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert!(u0.tied, "expected tied eigenspace on symmetric 4x4 grid");
+    let d0 = run_spur_i0_resid(&SpurRequest {
+        coords: &coords,
+        n: m * mult,
+        d: 2,
+        metric: Metric::Euclidean,
+        y: &dup_y,
+        n_y: 1,
+        x_in: Some(&dup_x),
+        k_x: 1,
+        cluster_id: Some(&dup_ids),
+        draws,
+        q,
+        nthreads: Some(1),
+    })
+    .unwrap();
+    assert!((u0.lr[0] - d0.lr[0]).abs() < 1e-11);
+    assert_eq!(u0.pvalue, d0.pvalue);
+    assert_eq!(u0.reject_05, d0.reject_05);
 }
 
 #[test]
