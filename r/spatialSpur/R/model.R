@@ -106,26 +106,14 @@
     if (length(w) != nrow(x) || any(!is.finite(w)) || any(w <= 0)) {
       stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
     }
-    min_w <- min(w)
-    max_w <- max(w)
-    scale <- if (min_w == max_w) max_w else exp(0.5 * (log(min_w) + log(max_w)))
-    if (!(min_w / scale > 0 && is.finite(max_w / scale))) {
-      stop("SCPC regression weights exceed the representable dynamic range", call. = FALSE)
-    }
-    w_norm <- w / scale
-    xw <- x * sqrt(w_norm)
-    if (any(!is.finite(xw))) {
-      stop("SCPC weighted regression design exceeds the floating-point range", call. = FALSE)
-    }
+    sw <- sqrt(w) / sqrt(max(w))
+    xw <- x * sw
     bread <- .coefficient_bread(xw, names(coefficients))
-    if (any(diag(bread) <= 0)) {
-      stop("Fitted coefficient covariance exceeds the floating-point range", call. = FALSE)
-    }
-    scores <- (x * w_norm) * model$residuals
+    scores <- xw * (sw * model$residuals)
     if (any(!is.finite(scores))) {
       stop("SCPC weighted regression scores exceed floating-point range", call. = FALSE)
     }
-    weights <- w_norm
+    weights <- w
   } else {
     bread <- .coefficient_bread(x, names(coefficients))
     scores <- x * model$residuals

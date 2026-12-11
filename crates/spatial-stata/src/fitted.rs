@@ -5,9 +5,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use spatial_core::distance::canonical_coordinates;
-use spatial_core::preparation::{
-    normalize_weights, regression_scores_with_directions, weighted_regression_scores,
-};
+use spatial_core::preparation::{regression_scores_with_directions, weighted_regression_scores};
 use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
     WeightBenchmark,
@@ -102,9 +100,12 @@ pub(crate) fn load_fitted_regression(
         (n_obs, None, coords)
     };
     let weights = if has_weights {
-        let mut w = read_var_matrix(&rows, d_val + 2 + cluster_cols, 1, "regression weights")?;
-        normalize_weights(&mut w).map_err(format_core_error)?;
-        Some(w)
+        Some(read_var_matrix(
+            &rows,
+            d_val + 2 + cluster_cols,
+            1,
+            "regression weights",
+        )?)
     } else {
         None
     };
@@ -338,8 +339,8 @@ pub(crate) fn verify_normal_equations(
     let u_max = residuals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let y_scale = y_scale_hint.max(y_hat_max + u_max);
     let n_root = (residuals.len() as f64).sqrt();
-    let w_scale = weights
-        .map(|w| w.iter().copied().fold(0.0_f64, f64::max))
+    let sqrt_max_w = weights
+        .map(|w| w.iter().copied().fold(0.0_f64, f64::max).sqrt())
         .filter(|&m| m > 0.0)
         .unwrap_or(1.0);
     for j in 0..p {
@@ -347,7 +348,10 @@ pub(crate) fn verify_normal_equations(
         let d_l1 = if let Some(w) = weights {
             abs_x()
                 .zip(w)
-                .map(|(x, &wi)| (wi / w_scale) * x)
+                .map(|(x, &wi)| {
+                    let sw = wi.sqrt() / sqrt_max_w;
+                    (x * sw) * sw
+                })
                 .sum::<f64>()
         } else if is_iv {
             let x_max = abs_x().fold(0.0_f64, f64::max);
@@ -362,8 +366,7 @@ pub(crate) fn verify_normal_equations(
             continue;
         }
         let (sum, l1) = scores.chunks_exact(p).fold((0.0, 0.0), |(sum, l1), row| {
-            let v = row[j] / w_scale;
-            (sum + v, l1 + v.abs())
+            (sum + row[j], l1 + row[j].abs())
         });
         let mean_score = (sum / d_l1).abs();
         let mean_abs_score = l1 / d_l1;

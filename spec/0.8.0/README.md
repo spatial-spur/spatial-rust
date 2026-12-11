@@ -15,13 +15,14 @@ except as extended or amended below.
   `regress [aw=/pw=]`), supporting both conditional (`conditional_wls`) and
   unconditional (`uncond`) SCPC. Frequency weights, weighted absorbed-FE models,
   and weighted SVP remain unsupported.
-- **Scores and projection**: Positive weights are normalized by their geometric
-  midpoint $\bar w = \sqrt{w_{\min} w_{\max}}$ ($\tilde w_i = w_i / \bar w$,
-  rejecting unrepresentable dynamic ranges) before forming
-  $\tilde s_i = \tilde w_i x_i \hat e_i$ and
-  $\tilde B = (X^\top \tilde W X)^{-1}$; the resulting influence product
-  $\tilde B \tilde s_i$ is invariant to positive weight rescaling and coincides
-  with `conditional_ols` when $w_i \equiv c > 0$.
+- **Scores and projection**: Square-root weights are normalized in $(0, 1]$ via
+  $\tilde w_i^{1/2} = \sqrt{w_i} / \sqrt{\max_j w_j}$ (preserving strictly
+  positive weights and full regressor-unit range without host-side underflow)
+  before forming $\tilde X = \tilde W^{1/2} X$,
+  $\tilde B = (\tilde X^\top \tilde X)^{-1}$, and
+  $\tilde s_i = \tilde x_i (\tilde w_i^{1/2} \hat e_i)$; the resulting
+  influence product $\tilde B \tilde s_i$ is invariant to positive weight
+  rescaling and coincides with `conditional_ols` when $w_i \equiv c > 0$.
 - **Conditional error benchmarks (`weight_benchmark` / `wbenchmark`)**:
   Let $W^{1/2} X S^{-1} = U \Sigma V^\top$ be the column-equilibrated thin SVD
   of the weighted design (with diagonal column scale $S$). Only allowed for

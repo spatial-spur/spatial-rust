@@ -151,22 +151,13 @@ def _extract_statsmodels(model) -> Fit:
             w = np.full(len(x), float(w), dtype=float)
         if w.ndim != 1 or len(w) != len(x) or not np.isfinite(w).all() or not np.all(w > 0.0):
             raise ValueError("SCPC regression weights must be finite and strictly positive")
-        min_w = float(np.min(w))
-        max_w = float(np.max(w))
-        scale = max_w if min_w == max_w else float(np.exp(0.5 * (np.log(min_w) + np.log(max_w))))
-        if not (min_w / scale > 0.0 and np.isfinite(max_w / scale)):
-            raise ValueError("SCPC regression weights exceed the representable dynamic range")
-        w_norm = w / scale
-        xw = x * np.sqrt(w_norm)[:, None]
-        if not np.isfinite(xw).all():
-            raise ValueError("SCPC weighted regression design exceeds the floating-point range")
+        sw = np.sqrt(w) / np.sqrt(float(np.max(w)))
+        xw = x * sw[:, None]
         bread = coefficient_bread(xw, names)
-        if not np.all(np.diag(bread) > 0.0):
-            raise ValueError("Fitted coefficient covariance exceeds the floating-point range")
-        scores = (x * w_norm[:, None]) * residuals[:, None]
+        scores = xw * (sw * residuals)[:, None]
         if not np.isfinite(scores).all():
             raise ValueError("SCPC weighted regression scores exceed floating-point range")
-        weights_out = w_norm
+        weights_out = w
     else:
         weights = getattr(base, "weights", None)
         if weights is not None and not np.all(np.asarray(weights) == 1.0):

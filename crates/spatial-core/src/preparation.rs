@@ -161,36 +161,16 @@ fn check_weights(weights: &[f64], n_obs: usize) -> Result<f64, CoreError> {
             "regression weights length does not match observation count",
         ));
     }
-    let (mut min_w, mut max_w) = (f64::INFINITY, 0.0_f64);
+    let mut max_w = 0.0_f64;
     for &w in weights {
         if !w.is_finite() || w <= 0.0 {
             return Err(CoreError::invalid_input(
                 "regression weights must be finite and strictly positive",
             ));
         }
-        min_w = min_w.min(w);
         max_w = max_w.max(w);
     }
-    let scale = if min_w == max_w {
-        max_w
-    } else {
-        (0.5 * (min_w.ln() + max_w.ln())).exp()
-    };
-    if !(min_w / scale > 0.0 && (max_w / scale).is_finite()) {
-        return Err(CoreError::invalid_input(
-            "regression weights exceed the representable dynamic range",
-        ));
-    }
-    Ok(scale)
-}
-
-/// Validate strictly positive weights and rescale in place by their geometric midpoint.
-pub fn normalize_weights(weights: &mut [f64]) -> Result<(), CoreError> {
-    let scale = check_weights(weights, weights.len())?;
-    for w in weights {
-        *w /= scale;
-    }
-    Ok(())
+    Ok(max_w.sqrt())
 }
 
 /// Forward spacing within a binary64 binade, including the finite endpoint.
@@ -595,23 +575,17 @@ fn regression_scores_inner(
         let mut x_scaled = x.to_vec();
         let mut scores_out = x.to_vec();
         if let Some(w) = weights {
-            let w_scale = weight_scale.expect("validated weight scale");
+            let sqrt_max_w = weight_scale.expect("validated sqrt weight scale");
             for ((s_row, d_row), &wi) in x_scaled
                 .chunks_exact_mut(columns)
                 .zip(scores_out.chunks_exact_mut(columns))
                 .zip(w)
             {
-                let wn = wi / w_scale;
-                let sw = wn.sqrt();
+                let sw = wi.sqrt() / sqrt_max_w;
                 for (sv, dv) in s_row.iter_mut().zip(d_row.iter_mut()) {
                     *sv *= sw;
-                    *dv *= wn;
+                    *dv = (*dv * sw) * sw;
                 }
-            }
-            if x_scaled.iter().any(|v| !v.is_finite()) {
-                return Err(CoreError::invalid_input(
-                    "weighted regression design exceeds the floating-point range",
-                ));
             }
         }
         let scales = equilibrate(&mut x_scaled, columns);
@@ -654,10 +628,7 @@ fn regression_scores_inner(
             *value *= u;
         }
     }
-    if scores.iter().any(|v| !v.is_finite())
-        || bread.iter().any(|v| !v.is_finite())
-        || (weights.is_some() && (0..columns).any(|j| bread[j * columns + j] <= 0.0))
-    {
+    if scores.iter().any(|v| !v.is_finite()) || bread.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::invalid_input(
             "regression scores or bread exceed the floating-point range",
         ));
@@ -772,20 +743,14 @@ fn prepare_scpc_inputs_with_rank_warning(
                 "weighted SCPC supports non-absorbed WLS fits only",
             ));
         }
-        let w_scale = check_weights(weights, rows)?;
-        let w_norm: Vec<f64> = weights.iter().map(|&w| w / w_scale).collect();
-        let sqrt_w: Vec<f64> = w_norm.iter().map(|&w| w.sqrt()).collect();
+        let sqrt_max_w = check_weights(weights, rows)?;
+        let sqrt_w: Vec<f64> = weights.iter().map(|&w| w.sqrt() / sqrt_max_w).collect();
 
         let mut x_tilde = raw.to_vec();
         for (row, &sw) in x_tilde.chunks_exact_mut(p).zip(&sqrt_w) {
             for value in row {
                 *value *= sw;
             }
-        }
-        if x_tilde.iter().any(|v| !v.is_finite()) {
-            return Err(CoreError::invalid_input(
-                "weighted regression design exceeds the floating-point range",
-            ));
         }
         let scales = equilibrate(&mut x_tilde, p);
         let deficient = CoreError::invalid_input("WLS residualizer is rank deficient");
@@ -808,7 +773,7 @@ fn prepare_scpc_inputs_with_rank_warning(
         let near_rank_cutoff = svd.s[p - 1] <= RANK_WARNING_MULTIPLIER * cutoff;
 
         // Base observation-level WLS direction X B_{:,1:k}; equilibrate per column
-        // before row-scaling by w' (raw) or sqrt(w') (precision) so extreme bread/weight scales cannot overflow.
+        // before row-scaling by (sw)^2 (raw) or sw (precision) with sw in (0, 1].
         let mut x_bread = product(raw, &bread_t, rows, p, k, false)?;
         if x_bread.iter().any(|v| !v.is_finite()) {
             return Err(CoreError::invalid_input(
@@ -816,11 +781,11 @@ fn prepare_scpc_inputs_with_rank_warning(
             ));
         }
         equilibrate(&mut x_bread, k);
-        let build_scaled_xj = |row_scale: &[f64]| -> Result<(Vec<f64>, Vec<f64>), CoreError> {
+        let build_scaled_xj = |square: bool| -> Result<(Vec<f64>, Vec<f64>), CoreError> {
             let mut xj = x_bread.clone();
-            for (row, &s) in xj.chunks_exact_mut(k).zip(row_scale) {
+            for (row, &sw) in xj.chunks_exact_mut(k).zip(&sqrt_w) {
                 for v in row {
-                    *v *= s;
+                    *v = if square { (*v * sw) * sw } else { *v * sw };
                 }
             }
             if xj.iter().any(|v| !v.is_finite()) {
@@ -833,7 +798,7 @@ fn prepare_scpc_inputs_with_rank_warning(
         };
 
         let raw_family = if want_raw {
-            let (xj_raw, xjs_raw) = build_scaled_xj(&w_norm)?;
+            let (xj_raw, xjs_raw) = build_scaled_xj(true)?;
             // Oblique M_WLS' = I - (W'^{1/2} U)(X_eq V Sigma^{-1})': zero division by small weights.
             let mut proj_u_raw = svd.u.clone();
             for (row, &sw) in proj_u_raw.chunks_exact_mut(p).zip(&sqrt_w) {
@@ -872,7 +837,7 @@ fn prepare_scpc_inputs_with_rank_warning(
         };
 
         let prec_family = if want_prec {
-            let (xj_prec, xjs_prec) = build_scaled_xj(&sqrt_w)?;
+            let (xj_prec, xjs_prec) = build_scaled_xj(false)?;
             Some(ConditionalInputs {
                 xj: xj_prec,
                 xjs: xjs_prec,
@@ -1824,7 +1789,8 @@ mod tests {
             .fold(0.0_f64, f64::max);
         assert!(max_err <= 1e-12 * max_wx, "oblique resid err={max_err}");
 
-        // 5. Reject non-positive weights, extreme unrepresentable ratios, direction_design, and absorbed FE on WLS.
+        // 5. Reject non-positive weights, direction_design, and absorbed FE on WLS;
+        //    extreme positive ratios up to [f64::MAX, 1e-320] stay strictly positive in sqrt(w)/sqrt(max_w).
         let mut bad_w = w;
         for bad in [0.0, -1.0, f64::NAN] {
             bad_w[0] = bad;
@@ -1834,12 +1800,12 @@ mod tests {
         for v in &mut ext_w[..5] {
             *v = 1e165;
         }
-        assert!(check_weights(&ext_w, n).is_ok());
+        assert!(weighted_regression_scores(&x, &rw, &ext_w, 2).is_ok());
         assert!(weighted_regression_scores(&x, &rw, &vec![1e308; n], 2).is_ok());
         assert!(weighted_regression_scores(&x, &rw, &vec![1e-320; n], 2).is_ok());
         ext_w[0] = 1e308;
         ext_w[n - 1] = 1e-320;
-        assert!(check_weights(&ext_w, n).is_err());
+        assert!(weighted_regression_scores(&x, &rw, &ext_w, 2).is_ok());
         let fe = vec![0; n];
         for bad_prep in [
             ScpcPreparation {
