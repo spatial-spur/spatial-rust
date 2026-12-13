@@ -258,6 +258,11 @@ wls_extreme_r <- lm(y ~ x, d_w, weights = w_extreme_r)
 stopifnot(all(is.finite(scpc(wls_extreme_r, d_w, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats)),
           all(is.finite(scpc(wls_extreme_r, d_w, lon = "lon", lat = "lat", uncond = TRUE, nthreads = 1L)$scpcstats)))
 assert_error(svptest(wls_fit, d_w, lon = "lon", lat = "lat", q = 4L, nthreads = 1L), "unweighted")
+# Clustered OLS and WLS both reject zero per-site residual sums cleanly.
+g_zero <- rep(0:19, each = 2L)
+y_zero <- rep(c(0, 2), 20L)
+assert_error(scpc(lm(y_zero ~ 1), coords = matrix(g_zero), cluster = g_zero, nthreads = 1L), "degenerate")
+assert_error(scpc(lm(y_zero ~ 1, weights = rep(1, 40L)), coords = matrix(g_zero), cluster = g_zero, nthreads = 1L), "degenerate")
 
 d_sep <- transform(d, my_const = 2.5, g_fac = factor(g))
 sep_pipe <- do.call(spur, c(list(y ~ 0 + my_const + x, d_sep), opts))

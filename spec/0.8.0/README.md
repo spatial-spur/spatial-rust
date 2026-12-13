@@ -29,30 +29,33 @@ except as extended or amended below.
   The core verifies the weighted normal equations
   $\|U^\top (\tilde w^{1/2} \circ \hat e)\|_2 \le \min\!\big(10^{-2}\|\tilde w^{1/2}\circ\hat e\|_2,\; 10^{-6}\|\tilde w^{1/2}\circ\hat e\|_2 + 64\sqrt{n}\,\varepsilon_{\text{mach}}(\|\tilde w^{1/2}\circ X\hat\beta\|_2 + \|\tilde w^{1/2}\circ\hat e\|_2)\big)$,
   rejects subnormal or overflowing influence scales cleanly, and forms site
-  influence values directly from $A = U \Sigma^{-1} V^\top$ without squaring
-  column scales into $(X^\top W X)^{-1}$, preserving positive weight-scale and
-  slope-unit invariance and coinciding with `conditional_ols` when
-  $w_i \equiv c > 0$.
+  influence values directly from $H = U \Sigma^{-1} V^\top$ (grouping weighted
+  scores $\tilde X^\top \tilde u$ by site before multiplying by
+  $V \Sigma^{-2} V^\top$ under clustering) without squaring column scales into
+  $(X^\top W X)^{-1}$, preserving positive weight-scale and slope-unit
+  invariance and coinciding with `conditional_ols` when $w_i \equiv c > 0$.
 - **Conditional error benchmarks (`weight_benchmark` / `wbenchmark`)**:
   Using the same equilibrated thin SVD $\tilde X = U \Sigma V^\top$ with
-  diagonal column scale $S = S_x S_t$ (snapping SVD cancellation noise in $A$
-  to $0$ before sign selection), each benchmark follows the inherited
-  Müller–Watson conditional site-direction model of
+  diagonal column scale $S = S_x S_t$ (snapping cancellation noise in $H$ via
+  a row-wise Cauchy–Schwarz roundoff bound before sign selection, matching
+  OLS), each benchmark follows the inherited Müller–Watson conditional
+  site-direction model of
   [0.6.0 `scpc.md` §4.2](../0.6.0/scpc.md#42-coefficient-specific-conditional-family)
   with $\eta \sim N(0, \sigma^2 K(c))$ and coefficient-specific direction
   matrices $S_j \in \mathbb R^{N \times m}$ formed by normalizing each site's
-  column of $\operatorname{diag}(a_j) A$ to unit length (using the singleton
-  convention $\operatorname{sgn}_+(0) = +1$ and zero vectors for multi-row
-  zero-direction sites). Calibration covers these signed-direction families
-  (plus the location family) rather than unsigned $\varepsilon \sim N(0, K(c))$,
-  only for `conditional_wls` (rejected on unweighted or `uncond` calls):
+  column of $\operatorname{diag}(a_j) A$ (where $A \in \{0, 1\}^{N \times m}$
+  is the site incidence matrix) to unit length (using the singleton convention
+  $\operatorname{sgn}_+(0) = +1$ and zero vectors for multi-row zero-direction
+  sites). Calibration covers these signed-direction families (plus the location
+  family) rather than unsigned $\varepsilon \sim N(0, K(c))$, only for
+  `conditional_wls` (rejected on unweighted or `uncond` calls):
   - `raw`: worst case over `{location, raw}` with signed raw errors
-    $\varepsilon = S_j^{\text{raw}} \eta$ ($a_j^{\text{raw}} = \tilde W^{1/2} A_{:,j}$)
+    $\varepsilon = S_j^{\text{raw}} \eta$ ($a_j^{\text{raw}} = \tilde W^{1/2} H_{:,j}$)
     under the oblique WLS residualizer
     $M_{\text{WLS}}^\top = I - (\tilde W^{1/2} U)(X S^{-1} V \Sigma^{-1})^\top$.
   - `precision`: worst case over `{location, precision}` with signed
     precision-weighted errors $W^{1/2}\varepsilon = S_j^{\text{prec}} \eta$
-    ($a_j^{\text{prec}} = A_{:,j}$) under the symmetric projector
+    ($a_j^{\text{prec}} = H_{:,j}$) under the symmetric projector
     $I - U U^\top$.
   - `both` *(default)*: conservative envelope taking the maximum over
     `{location, raw, precision}` across the calibration mesh in a single pass.

@@ -523,7 +523,14 @@ gen int fw = 1 + mod(_n, 3)
 quietly regress y x [fw=fw]
 capture quietly scpc, nthreads(1)
 assert _rc == 198
-// H2: Non-variable weight expressions (order-dependent or random) are rejected without mutating c(rngstate).
+// H2: Non-variable weight expressions (including wildcard-like multiplication) are rejected without mutating c(rngstate).
+gen double w_var2 = cond(_n <= 4, 100, 1)
+quietly regress y x [aw=w_var*2]
+capture quietly scpc, nthreads(1)
+assert _rc == 198
+quietly regress y x [pw=w_var*2]
+capture quietly scpc, nthreads(1)
+assert _rc == 198
 quietly regress y x [aw=cond(_n<=4,100,1)]
 capture quietly scpc, nthreads(1)
 assert _rc == 198
@@ -531,6 +538,16 @@ quietly regress y x [aw=1+runiform()]
 local rng_before `"`c(rngstate)'"'
 capture quietly scpc, nthreads(1)
 assert _rc == 198 & `"`c(rngstate)'"' == `"`rng_before'"'
+// Clustered WLS with zero per-site residual sums rejects degenerate variance cleanly.
+clear
+set obs 40
+gen int site = ceil(_n / 2)
+gen double s_1 = site - 1
+gen double y = cond(mod(_n, 2) == 1, 0, 2)
+gen double w1 = 1
+quietly regress y [aw=w1]
+capture quietly scpc, cluster(site) nthreads(1)
+assert _rc != 0
 restore
 
 // Site-clustered SPUR diagnostics and half-life (uniform 4x duplication & colocation relief).

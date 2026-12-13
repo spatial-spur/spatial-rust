@@ -276,7 +276,7 @@ fn residual_brownian_basis_preserves_orientation_at_paired_maxima() {
     coords[59] = 1.0;
     let design: Vec<f64> = coords.iter().flat_map(|&s| [1.0, s - 0.5]).collect();
     let q = 15;
-    let design = prepare_resid_design(&design, coords.len(), 2, q).unwrap();
+    let (design, _) = prepare_resid_design(&design, coords.len(), 2, q).unwrap();
     let geom = UnitDiameterGeometry::for_spur(&coords, coords.len(), 1, Metric::Euclidean).unwrap();
     let basis = prepare_resid_basis(&geom, &design, q).unwrap();
 
@@ -297,7 +297,7 @@ fn resolved_eigenvalue_gap_survives_projection_to_a_small_scale() {
         .flat_map(|i| if i < 6 { [1.0, 0.0] } else { [0.0, 1.0] })
         .collect();
     let geom = UnitDiameterGeometry::for_spur(&coords, 12, 1, Metric::Euclidean).unwrap();
-    let design = prepare_resid_design(&design, 12, 2, 2).unwrap();
+    let (design, _) = prepare_resid_design(&design, 12, 2, 2).unwrap();
     let basis = prepare_resid_basis(&geom, &design, 2).unwrap();
     assert_eq!(basis.meta.retained_tie_count, 0);
 }
@@ -891,7 +891,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
         let v = x_orig[i * 2 + 1];
         x_dep.extend_from_slice(&[1.0, v * 1e-12, v * 3e-12, 0.0]);
     }
-    let (qx_dep, rank_dep) = orthonormal_design_basis(&x_dep, n200, 4).unwrap();
+    let (qx_dep, rank_dep, _) = orthonormal_design_basis(&x_dep, n200, 4).unwrap();
     assert_eq!(rank_dep, 2);
     assert_eq!(qx_dep.len(), n200 * 2);
     let r_dep = run_spur_i0_resid(&SpurRequest {
@@ -929,7 +929,7 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
             x_wide.push(if c % 2 == 0 { 1.0 } else { v } * (c as f64));
         }
     }
-    let (qx_wide, wide_rank) = orthonormal_design_basis(&x_wide, n_small, wide_cols).unwrap();
+    let (qx_wide, wide_rank, _) = orthonormal_design_basis(&x_wide, n_small, wide_cols).unwrap();
     assert_eq!(wide_rank, 2);
     assert_eq!(qx_wide.len(), n_small * 2);
     let mut gram = vec![0.0_f64; 4];
@@ -997,8 +997,9 @@ fn spur_validates_residual_and_halflife_dimensions_and_scales_invariantly() {
     // Residual degeneracy is invariant to an additive offset when the design
     // spans constants, even with the constant represented by the column sum.
     let x: Vec<f64> = (0..3).flat_map(|i| [i as f64, (1 - i) as f64]).collect();
-    let design = prepare_resid_design(&x, 3, 2, 1).unwrap();
-    let residual_projection = |y| prepare_y_projections(y, 3, 1, &basis, 1, Some(&design), None);
+    let (design, cond) = prepare_resid_design(&x, 3, 2, 1).unwrap();
+    let residual_projection =
+        |y| prepare_y_projections(y, 3, 1, &basis, 1, Some((&design, cond)), None);
     let unshifted = residual_projection(&[-1.0, 1.0, 0.0]).unwrap();
     assert_eq!(
         residual_projection(&[1e13 - 1.0, 1e13 + 1.0, 1e13]).unwrap(),
@@ -2369,7 +2370,7 @@ fn tiled_residual_and_levels_lbm_match_dense() {
         .flat_map(|c| [1.0, c[0], c[1]])
         .collect();
     let geom = UnitDiameterGeometry::for_spur(&coords, n, 2, Metric::Euclidean).unwrap();
-    let (qx, _) = orthonormal_design_basis(&x_in, n, 3).unwrap();
+    let (qx, _, _) = orthonormal_design_basis(&x_in, n, 3).unwrap();
 
     // Dense residual basis
     let sig_res = geom.residual_sigma_bm(&qx, 3).unwrap();
@@ -2469,7 +2470,7 @@ fn tiled_residual_and_levels_lbm_match_dense() {
             };
         }
     }
-    let (qx_res, _) = orthonormal_design_basis(&x_res, n_res, k_x).unwrap();
+    let (qx_res, _, _) = orthonormal_design_basis(&x_res, n_res, k_x).unwrap();
     let mut scratch = (Vec::new(), Vec::new());
     let eigen_res = basis::projected_kernel_eigenpairs(
         &geom_res,
@@ -2720,7 +2721,7 @@ fn clustered_spur_identities_colocation_duplication_rank_and_tiled_parity() {
         .iter()
         .flat_map(|&g| coords_t[g * 2..(g + 1) * 2].iter().copied())
         .collect();
-    let qx_t = prepare_resid_design(&x_t, n_t, 3, q).unwrap();
+    let (qx_t, _) = prepare_resid_design(&x_t, n_t, 3, q).unwrap();
     let geom_t = UnitDiameterGeometry::for_spur(&coords_t, m_t, 2, Metric::Euclidean).unwrap();
     let obs_geom_t =
         UnitDiameterGeometry::for_spur(&obs_coords_t, n_t, 2, Metric::Euclidean).unwrap();
@@ -2838,7 +2839,7 @@ fn clustered_spur_identities_colocation_duplication_rank_and_tiled_parity() {
     for (i, &g) in ids_t.iter().enumerate() {
         x_site_fe[i * m_t + g] = 1.0;
     }
-    let qx_fe = prepare_resid_design(&x_site_fe, n_t, m_t, q).unwrap();
+    let (qx_fe, _) = prepare_resid_design(&x_site_fe, n_t, m_t, q).unwrap();
     let err_fe_dense = prepare_clustered_resid_basis(&geom_t, &qx_fe, n_t, &ids_t, &counts_t, q)
         .err()
         .expect("site FE design should fail dense path");
@@ -3154,6 +3155,69 @@ fn site_mean_responses_preserves_duplicates_shifts_and_rejects_averaging_noise()
     })
     .unwrap_err();
     assert_eq!(err_const.kind(), ErrorKind::DegenerateVariance);
+
+    // Exact linear fit inside an ill-conditioned rank-deficient design must report
+    // DegenerateVariance rather than testing SVD reconstruction noise.
+    let m_ef = 12usize;
+    let c_ef: Vec<f64> = (0..m_ef).map(|g| g as f64).collect();
+    let y_ef = [
+        -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0,
+    ];
+    let step = 2.0_f64.powi(-18);
+    let x_ef: Vec<f64> = (0..m_ef)
+        .flat_map(|g| {
+            let gf = g as f64;
+            [1.0, gf, gf + step * y_ef[g], gf]
+        })
+        .collect();
+    let draws_ef = SpurDraws::Seeded {
+        seed: 7,
+        b_inf: 99,
+        b_tune: 40,
+    };
+    let req_ef = SpurRequest {
+        coords: &c_ef,
+        n: m_ef,
+        d: 1,
+        metric: Metric::Euclidean,
+        y: &y_ef,
+        n_y: 1,
+        x_in: Some(&x_ef),
+        k_x: 4,
+        cluster_id: None,
+        draws: draws_ef,
+        q: 3,
+        nthreads: Some(1),
+    };
+    assert_eq!(
+        run_spur_i0_resid(&req_ef).unwrap_err().kind(),
+        ErrorKind::DegenerateVariance
+    );
+    assert_eq!(
+        run_spur_i1_resid(&req_ef).unwrap_err().kind(),
+        ErrorKind::DegenerateVariance
+    );
+    let ids_ef: Vec<usize> = (0..m_ef).flat_map(|g| [g, g]).collect();
+    let y_ef_cl: Vec<f64> = ids_ef.iter().map(|&g| y_ef[g]).collect();
+    let x_ef_cl: Vec<f64> = ids_ef
+        .iter()
+        .flat_map(|&g| x_ef[g * 4..(g + 1) * 4].iter().copied())
+        .collect();
+    let req_ef_cl = SpurRequest {
+        n: 2 * m_ef,
+        y: &y_ef_cl,
+        x_in: Some(&x_ef_cl),
+        cluster_id: Some(&ids_ef),
+        ..req_ef
+    };
+    assert_eq!(
+        run_spur_i0_resid(&req_ef_cl).unwrap_err().kind(),
+        ErrorKind::DegenerateVariance
+    );
+    assert_eq!(
+        run_spur_i1_resid(&req_ef_cl).unwrap_err().kind(),
+        ErrorKind::DegenerateVariance
+    );
 }
 
 #[test]

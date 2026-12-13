@@ -186,30 +186,16 @@ def _extract_statsmodels(model) -> Fit:
             raise ValueError("SCPC requires unweighted regression")
         bread = coefficient_bread(x, names)
         scores = x * residuals[:, None]
-    host_rank = getattr(base, "rank", None)
-    if host_rank is not None and host_rank < len(names):
-        cov = getattr(model, "normalized_cov_params", None)
-        cov_arr = None if cov is None else np.asarray(cov, dtype=float)
+    if not hasattr(base, "effects"):
+        pw = getattr(base, "pinv_wexog", None)
+        wx = getattr(base, "wexog", None)
         if (
-            cov_arr is not None
-            and cov_arr.shape == (len(names), len(names))
-            and np.isfinite(cov_arr).all()
+            pw is None
+            or wx is None
+            or not np.isfinite(pw).all()
+            or not np.isfinite(wx).all()
+            or not np.allclose(pw @ wx, np.eye(len(names)), atol=1e-2, rtol=0.0)
         ):
-            diag = np.diag(cov_arr)
-            if np.any(diag <= 0.0):
-                raise ValueError(
-                    "Fitted coefficients are not separately identified (rank-deficient host fit)"
-                )
-            sd = np.sqrt(diag)
-            corr = (cov_arr / sd[:, None]) / sd[None, :]
-            s_cov = np.linalg.svd(corr, compute_uv=False)
-            if not np.isfinite(s_cov).all() or np.count_nonzero(
-                s_cov > s_cov[0] * RANK_TOLERANCE
-            ) < len(names):
-                raise ValueError(
-                    "Fitted coefficients are not separately identified (rank-deficient host fit)"
-                )
-        elif not hasattr(base, "effects"):
             raise ValueError(
                 "Fitted coefficients are not separately identified (rank-deficient host fit)"
             )
@@ -343,6 +329,36 @@ def _has_missing_labels(labels: pd.Index) -> bool:
     return labels.hasnans
 
 
+def _lossless_index_equal(left: pd.Index, right: pd.Index) -> bool:
+    if not left.equals(right):
+        return False
+    pairs = (
+        zip(
+            (left.get_level_values(i) for i in range(left.nlevels)),
+            (right.get_level_values(i) for i in range(right.nlevels)),
+            strict=True,
+        )
+        if isinstance(left, pd.MultiIndex)
+        else [(left, right)]
+    )
+    for a, b in pairs:
+        a_int, b_int = (
+            pd.api.types.is_integer_dtype(a.dtype),
+            pd.api.types.is_integer_dtype(b.dtype),
+        )
+        a_flt, b_flt = pd.api.types.is_float_dtype(a.dtype), pd.api.types.is_float_dtype(b.dtype)
+        if (a_int and b_flt) or (b_int and a_flt):
+            iv = (a if a_int else b).to_numpy()
+            fv = (b if a_int else a).to_numpy(dtype=np.float64)
+            if not np.isfinite(fv).all() or not np.array_equal(fv, np.trunc(fv)):
+                return False
+            if np.any(np.abs(fv) >= 9007199254740992.0) and not all(
+                int(x) == float(y) for x, y in zip(iv.tolist(), fv.tolist(), strict=True)
+            ):
+                return False
+    return True
+
+
 def _match_keys(fitted: pd.Index, supplied: pd.Index, name: str) -> NDArray[np.intp]:
     if (
         not fitted.is_unique
@@ -361,7 +377,7 @@ def _match_keys(fitted: pd.Index, supplied: pd.Index, name: str) -> NDArray[np.i
     if (
         (positions < 0).any()
         or len(np.unique(positions)) != len(fitted)
-        or not supplied.take(positions).equals(fitted)
+        or not _lossless_index_equal(supplied.take(positions), fitted)
     ):
         raise ValueError(f"{name} does not identify every fitted row in the supplied data")
     return positions

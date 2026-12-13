@@ -365,7 +365,7 @@ fn orthonormal_design_basis(
     x_in: &[f64],
     n: usize,
     k_x: usize,
-) -> Result<(Vec<f64>, usize), CoreError> {
+) -> Result<(Vec<f64>, usize, f64), CoreError> {
     if n < 2 || k_x == 0 || x_in.len() != checked_len(&[n, k_x])? {
         return Err(CoreError::invalid_input(
             "invalid residual test design matrix dimensions",
@@ -417,7 +417,8 @@ fn orthonormal_design_basis(
         }
         out
     };
-    Ok((qx, rank))
+    let cond = svd.s[0] / svd.s[rank - 1];
+    Ok((qx, rank, cond))
 }
 
 /// Normalize a symmetric `q x q` covariance to unit trace (`H = Omega / tr(Omega)`).
@@ -1045,7 +1046,7 @@ fn prepare_y_projections(
     n_y: usize,
     basis_r: &[f64],
     q: usize,
-    design: Option<&[f64]>,
+    design: Option<(&[f64], f64)>,
     averaging_scales: Option<&[f64]>,
 ) -> Result<Vec<f64>, CoreError> {
     if n_y == 0 || y.len() != checked_len(&[n, n_y])? {
@@ -1059,7 +1060,8 @@ fn prepare_y_projections(
     for (j, norm) in norms.iter_mut().enumerate() {
         let (col, col_norm, col_scale) = center_scaled_y_column(y, n, n_y, j)?;
         let output = scaled.chunks_exact_mut(n_y);
-        if let Some(qx) = design {
+        if let Some((qx, design_cond)) = design {
+            let rel_tol = 1e-12_f64.max(64.0 * f64::EPSILON * design_cond);
             let k_x = qx.len() / n;
             let once = residual_project_matrix(&col, qx, n, k_x, 1);
             let residual = residual_project_matrix(&once, qx, n, k_x, 1);
@@ -1076,7 +1078,7 @@ fn prepare_y_projections(
             }
             let residual_norm = max * linalg::norm_in_scaled_units(residual.iter().copied(), max);
             let ref_norm = col_norm.max(averaging_scales.map_or(0.0, |u| u[j] / col_scale));
-            if !residual_norm.is_finite() || residual_norm <= 1e-12 * ref_norm {
+            if !residual_norm.is_finite() || residual_norm <= rel_tol * ref_norm {
                 return Err(zero_residual());
             }
             for (row, value) in output.zip(residual) {
@@ -1578,8 +1580,8 @@ fn prepare_resid_design(
     n: usize,
     k_x: usize,
     q: usize,
-) -> Result<Vec<f64>, CoreError> {
-    let (qx, rank) = orthonormal_design_basis(x_in, n, k_x)?;
+) -> Result<(Vec<f64>, f64), CoreError> {
+    let (qx, rank, cond) = orthonormal_design_basis(x_in, n, k_x)?;
     let residual_df = n - rank;
     if q > residual_df {
         return Err(
@@ -1598,7 +1600,7 @@ fn prepare_resid_design(
             "SPUR residual tests require a design spanning a constant vector",
         ));
     }
-    Ok(qx)
+    Ok((qx, cond))
 }
 
 fn prepare_resid_basis(
@@ -1874,7 +1876,7 @@ fn run_spur<T: Send>(
                 if let Some(x_site) =
                     site_constant_uniform_design(x_raw, req.n, req.k_x, n_sites, ids, counts)
                 {
-                    let qx = prepare_resid_design(&x_site, n_sites, req.k_x, req.q)?;
+                    let (qx, cond) = prepare_resid_design(&x_site, n_sites, req.k_x, req.q)?;
                     let (y_sites, avg_scales) =
                         site_mean_responses(req.y, req.n, req.n_y, n_sites, ids, counts)?;
                     let basis = prepare_resid_basis(&geom, &qx, req.q)?;
@@ -1884,12 +1886,12 @@ fn run_spur<T: Send>(
                         req.n_y,
                         &basis.basis_r,
                         req.q,
-                        Some(&qx),
+                        Some((&qx, cond)),
                         Some(&avg_scales),
                     )?;
                     (basis, p)
                 } else {
-                    let qx = prepare_resid_design(x_raw, req.n, req.k_x, req.q)?;
+                    let (qx, cond) = prepare_resid_design(x_raw, req.n, req.k_x, req.q)?;
                     let basis =
                         prepare_clustered_resid_basis(&geom, &qx, req.n, ids, counts, req.q)?;
                     let p = prepare_y_projections(
@@ -1898,14 +1900,14 @@ fn run_spur<T: Send>(
                         req.n_y,
                         &basis.basis_r,
                         req.q,
-                        Some(&qx),
+                        Some((&qx, cond)),
                         None,
                     )?;
                     (basis, p)
                 }
             }
             (Some(x_raw), None) => {
-                let qx = prepare_resid_design(x_raw, req.n, req.k_x, req.q)?;
+                let (qx, cond) = prepare_resid_design(x_raw, req.n, req.k_x, req.q)?;
                 let basis = prepare_resid_basis(&geom, &qx, req.q)?;
                 let p = prepare_y_projections(
                     req.y,
@@ -1913,7 +1915,7 @@ fn run_spur<T: Send>(
                     req.n_y,
                     &basis.basis_r,
                     req.q,
-                    Some(&qx),
+                    Some((&qx, cond)),
                     None,
                 )?;
                 (basis, p)
@@ -1989,7 +1991,7 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
     }
 
     run_with_threads(req.nthreads, || {
-        let design = prepare_resid_design(req.x_in, req.n, req.k_x, req.q)?;
+        let (design, design_cond) = prepare_resid_design(req.x_in, req.n, req.k_x, req.q)?;
         if design.len() / req.n < req.k_x {
             return Err(CoreError::invalid_input(
                 "residual test design matrix is rank deficient",
@@ -2032,7 +2034,7 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
 
         let i0_cal = prepare_i0_cal(&geom)?;
         let diagnostics =
-            |basis: &SpurBasis, design: Option<&[f64]>, i0_cal| -> Result<_, CoreError> {
+            |basis: &SpurBasis, design: Option<(&[f64], f64)>, i0_cal| -> Result<_, CoreError> {
                 let p =
                     prepare_y_projections(req.y, req.n, 1, &basis.basis_r, req.q, design, None)?;
                 Ok((
@@ -2042,7 +2044,7 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
             };
         let (i0, i1) = diagnostics(&lbm, None, i0_cal.clone())?;
         let resid = prepare_resid_basis(&geom, &design, req.q)?;
-        let (i0resid, i1resid) = diagnostics(&resid, Some(&design), i0_cal)?;
+        let (i0resid, i1resid) = diagnostics(&resid, Some((&design, design_cond)), i0_cal)?;
 
         Ok(SpurPipelineOutput {
             i0,

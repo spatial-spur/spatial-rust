@@ -585,12 +585,21 @@ def test_rank_tolerant_and_non_formula_residual_spur():
             design=pd.DataFrame(x_mat, index=np.arange(n) + 1000, columns=["c", "x"]),
             **opts,
         )
-    # Duplicate labels must be rejected even when design.index.equals(data.index).
+    # Duplicate labels and lossy int64/float64 indexes above 2^53 must be rejected.
     dup_idx = pd.Index([i // 2 for i in range(n)])
     df_dup_idx = df.set_axis(dup_idx, axis=0)
     with pytest.raises(ValueError, match="uniquely"):
         spurtest_i0resid(
             "y", df_dup_idx, design=pd.DataFrame(x_mat, index=dup_idx, columns=["c", "x"]), **opts
+        )
+    hi_int = pd.Index([2**53 + 4 * i + 1 for i in range(n)], dtype="int64")
+    hi_flt = pd.Index([float(2**53 + 4 * i) for i in range(n)], dtype="float64")
+    with pytest.raises(ValueError, match="does not identify every fitted row"):
+        spurtest_i0resid(
+            "y",
+            df.set_axis(hi_int, axis=0),
+            design=pd.DataFrame(x_mat, index=hi_flt, columns=["c", "x"]),
+            **opts,
         )
 
     # Multi-way FE concat with overlapping column names (0, 1, ...) must succeed.

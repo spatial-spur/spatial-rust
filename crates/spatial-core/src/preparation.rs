@@ -694,6 +694,76 @@ pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInput
         .map(|(inputs, _)| inputs)
 }
 
+/// Sum observation rows (optionally scaled per observation) by site, snapping
+/// roundoff-only cancellation noise (`<= 64 * eps * sum(|term|)`) to exact `0.0`.
+fn group_scores_snapped(
+    rows: &[f64],
+    row_scale: Option<&[f64]>,
+    ids: &[usize],
+    n_sites: usize,
+    width: usize,
+) -> Result<Vec<f64>, CoreError> {
+    let mut sums = crate::zeroed(&[n_sites, width], "grouped regression scores")?;
+    let mut abs_sums = vec![0.0_f64; sums.len()];
+    for (i, (row, &g)) in rows.chunks_exact(width).zip(ids).enumerate() {
+        let s = row_scale.map_or(1.0, |v| v[i]);
+        let grow = &mut sums[g * width..(g + 1) * width];
+        let arow = &mut abs_sums[g * width..(g + 1) * width];
+        for l in 0..width {
+            let term = row[l] * s;
+            grow[l] += term;
+            arow[l] += term.abs();
+        }
+    }
+    for (val, &abs_sum) in sums.iter_mut().zip(&abs_sums) {
+        if val.abs() <= 64.0 * f64::EPSILON * abs_sum {
+            *val = 0.0;
+        }
+    }
+    Ok(sums)
+}
+
+/// Snap SVD/inner-product cancellation noise in `mat = left * right` (`rows x k`,
+/// with `left: rows x p`, `right: p x k`) to exact `0.0` using the Cauchy–Schwarz
+/// roundoff bound `8 * sqrt(p) * eps * ||left[i, :]||_2 * ||right[:, j]||_2`.
+fn snap_zero_directions(
+    mat: &mut [f64],
+    left: &[f64],
+    right: &[f64],
+    rows: usize,
+    p: usize,
+    k: usize,
+) {
+    let factor = 8.0 * (p as f64).sqrt() * f64::EPSILON;
+    let col_norms: Vec<f64> = (0..k)
+        .map(|j| {
+            let max = (0..p)
+                .map(|l| right[l * k + j].abs())
+                .fold(0.0_f64, f64::max);
+            if max > 0.0 && max.is_finite() {
+                max * linalg::norm_in_scaled_units((0..p).map(|l| right[l * k + j]), max)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    for i in 0..rows {
+        let lrow = &left[i * p..(i + 1) * p];
+        let rmax = lrow.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let row_norm = if rmax > 0.0 && rmax.is_finite() {
+            rmax * linalg::norm_in_scaled_units(lrow.iter().copied(), rmax)
+        } else {
+            0.0
+        };
+        let mrow = &mut mat[i * k..(i + 1) * k];
+        for j in 0..k {
+            if mrow[j].abs() <= (factor * row_norm) * col_norms[j] {
+                mrow[j] = 0.0;
+            }
+        }
+    }
+}
+
 fn prepare_wls_inputs(
     req: ScpcPreparation<'_>,
     wls: WlsInputs<'_>,
@@ -801,30 +871,43 @@ fn prepare_wls_inputs(
         }
     }
 
-    // Equilibrated factor A = U Sigma^{-1} V_{:,0..k}' (rows x k) is O(1) and unit-invariant:
-    //   influence:           wj[:, j] = (n_sites * grouped(A[:, j] * u_tilde)) / col_scale[j]
-    //   precision direction: xj_prec ~ A
-    //   raw direction:       xj_raw  ~ diag(sw) * A
+    // Equilibrated factor H = U Sigma^{-1} V_{:,0..k}' (rows x k) is O(1) and unit-invariant:
+    //   influence:           wj[:, j] = (n_sites * grouped(H[:, j] * u_tilde)) / col_scale[j]
+    //   precision direction: xj_prec ~ H
+    //   raw direction:       xj_raw  ~ diag(sw) * H
     let mut v_inv_s_k = vec![0.0_f64; p * k];
+    let mut v_inv_s_full = vec![0.0_f64; p * p];
     for (r, &s_val) in svd.s.iter().enumerate() {
         let vt_row = &svd.vt[r * p..(r + 1) * p];
+        for l in 0..p {
+            v_inv_s_full[r * p + l] = vt_row[l] / s_val;
+        }
         for j in 0..k {
             v_inv_s_k[r * k + j] = vt_row[j] / s_val;
         }
     }
-    let mut a_mat = product(&svd.u, &v_inv_s_k, rows, p, k, false)?;
+    let m_mat = product(&v_inv_s_full, &v_inv_s_k, p, p, k, true)?;
+    let mut a_mat = if req.cluster_ids.is_none() || conditional {
+        product(&svd.u, &v_inv_s_k, rows, p, k, false)?
+    } else {
+        Vec::new()
+    };
     let wj = if u_max > 0.0 {
-        let mut obs_infl = a_mat.clone();
-        for (row, &ut) in obs_infl.chunks_exact_mut(k).zip(&u_tilde) {
-            for v in row {
-                *v *= ut;
-            }
-        }
         let mut wj = if let Some(ids) = req.cluster_ids {
-            let mut sums = crate::zeroed(&[req.n_sites, k], "grouped WLS influence")?;
-            linalg::add_grouped_rows(&obs_infl, ids, k, &mut sums);
-            sums
+            let s_grouped = group_scores_snapped(&x_tilde, Some(&u_tilde), ids, req.n_sites, p)?;
+            let mut v_inv_s_t = vec![0.0_f64; p * p];
+            transpose::transpose(&v_inv_s_full, &mut v_inv_s_t, p, p);
+            let z = product(&s_grouped, &v_inv_s_t, req.n_sites, p, p, false)?;
+            let mut grouped = product(&z, &v_inv_s_k, req.n_sites, p, k, false)?;
+            snap_zero_directions(&mut grouped, &s_grouped, &m_mat, req.n_sites, p, k);
+            grouped
         } else {
+            let mut obs_infl = a_mat.clone();
+            for (row, &ut) in obs_infl.chunks_exact_mut(k).zip(&u_tilde) {
+                for v in row {
+                    *v *= ut;
+                }
+            }
             obs_infl
         };
         let n_sites = req.n_sites as f64;
@@ -872,20 +955,9 @@ fn prepare_wls_inputs(
         return Ok((out, near_rank_cutoff));
     }
 
-    // Zero out SVD cancellation noise in `a_mat` before choosing ±1 / cluster signs
-    // so exact-zero directions never flip sign across row orders or LAPACK providers.
-    let zero_rel = (64.0 * (p as f64) * f64::EPSILON * (svd.s[0] / svd.s[p - 1])).min(1e-10);
-    for j in 0..k {
-        let col_max = (0..rows)
-            .map(|i| a_mat[i * k + j].abs())
-            .fold(0.0_f64, f64::max);
-        let thresh = zero_rel * col_max;
-        for i in 0..rows {
-            if a_mat[i * k + j].abs() <= thresh {
-                a_mat[i * k + j] = 0.0;
-            }
-        }
-    }
+    // Snap SVD cancellation noise in `H` using the row-wise Cauchy–Schwarz bound before
+    // choosing ±1 / cluster signs, preserving genuine small directions.
+    snap_zero_directions(&mut a_mat, &x_tilde, &m_mat, rows, p, k);
 
     let want_raw = matches!(
         weight_benchmark,
@@ -992,9 +1064,7 @@ fn prepare_scpc_inputs_with_rank_warning(
     transpose::transpose(req.bread, &mut bread_t, req.n_scores, k);
     let grouped;
     let scores = if let Some(ids) = req.cluster_ids {
-        let mut sums = crate::zeroed(&[req.n_sites, req.n_scores], "grouped regression scores")?;
-        linalg::add_grouped_rows(req.scores, ids, req.n_scores, &mut sums);
-        grouped = sums;
+        grouped = group_scores_snapped(req.scores, None, ids, req.n_sites, req.n_scores)?;
         grouped.as_slice()
     } else {
         req.scores
@@ -1091,6 +1161,26 @@ fn prepare_scpc_inputs_with_rank_warning(
             return Err(deficient);
         }
         near_rank_cutoff = svd.s[p - 1] <= RANK_WARNING_MULTIPLIER * cutoff;
+        if req.fixed_effects.is_none() && req.n_scores == p {
+            let mut bread_eq = bread_t.clone();
+            if let Some(fitted) = req.direction_design {
+                let mut dir_eq = fitted.to_vec();
+                let d_scales = equilibrate(&mut dir_eq, p);
+                for (row, &s) in bread_eq.chunks_exact_mut(k).zip(&d_scales) {
+                    for b in row {
+                        *b *= s;
+                    }
+                }
+                snap_zero_directions(&mut xj, &dir_eq, &bread_eq, rows, p, k);
+            } else {
+                for (row, &s) in bread_eq.chunks_exact_mut(k).zip(&scales) {
+                    for b in row {
+                        *b *= s;
+                    }
+                }
+                snap_zero_directions(&mut xj, &x, &bread_eq, rows, p, k);
+            }
+        }
         out.proj_u = Some(svd.u);
         out.proj_v = None;
     }
@@ -1632,27 +1722,29 @@ mod tests {
             (beta, resid)
         };
 
-        let run_ols = |c: &[f64],
+        let try_ols = |c: &[f64],
                        n_sites: usize,
                        beta: &[f64],
                        bread: &[f64],
                        scores: &[f64],
                        design: &[f64],
+                       cluster_ids: Option<&[usize]>,
                        geometry: ScpcGeometry| {
+            let p = beta.len();
             run_fitted_scpc(
                 ScpcPreparation {
                     n_sites,
-                    n_obs: n,
-                    n_scores: 2,
+                    n_obs: design.len() / p,
+                    n_scores: p,
                     coefficients: beta,
                     bread,
                     scores,
                     design: Some(design),
-                    design_cols: 2,
+                    design_cols: p,
                     instruments: None,
                     instrument_cols: 0,
-                    direction_design: None,
-                    cluster_ids: None,
+                    direction_design: cluster_ids.is_none().then_some(design),
+                    cluster_ids,
                     fixed_effects: None,
                     wls: None,
                 },
@@ -1670,10 +1762,18 @@ mod tests {
                 false,
                 None,
             )
-            .unwrap()
+        };
+        let run_ols = |c: &[f64],
+                       n_sites: usize,
+                       beta: &[f64],
+                       bread: &[f64],
+                       scores: &[f64],
+                       design: &[f64],
+                       geometry: ScpcGeometry| {
+            try_ols(c, n_sites, beta, bread, scores, design, None, geometry).unwrap()
         };
 
-        let run_wls = |c: &[f64],
+        let try_wls = |c: &[f64],
                        n_sites: usize,
                        beta_sel: &[f64],
                        beta_all: &[f64],
@@ -1687,12 +1787,12 @@ mod tests {
                 ScpcPreparation {
                     n_sites,
                     n_obs: weights.len(),
-                    n_scores: 2,
+                    n_scores: beta_all.len(),
                     coefficients: beta_sel,
                     bread: &[],
                     scores: &[],
                     design: Some(design),
-                    design_cols: 2,
+                    design_cols: beta_all.len(),
                     instruments: None,
                     instrument_cols: 0,
                     direction_design: None,
@@ -1717,6 +1817,29 @@ mod tests {
                 },
                 false,
                 None,
+            )
+        };
+        let run_wls = |c: &[f64],
+                       n_sites: usize,
+                       beta_sel: &[f64],
+                       beta_all: &[f64],
+                       resid: &[f64],
+                       design: &[f64],
+                       weights: &[f64],
+                       cluster_ids: Option<&[usize]>,
+                       inference: ScpcInference,
+                       geometry: ScpcGeometry| {
+            try_wls(
+                c,
+                n_sites,
+                beta_sel,
+                beta_all,
+                resid,
+                design,
+                weights,
+                cluster_ids,
+                inference,
+                geometry,
             )
             .unwrap()
         };
@@ -2105,43 +2228,157 @@ mod tests {
         })
         .unwrap_err();
         assert!(err_trunc.message().contains("normal equations"));
-        // S1: Exact-zero WLS directions remain invariant to row reversal and match OLS.
-        let x_z = [1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0];
+        // S1: Exact-zero directions match between OLS and constant-weight WLS across integer
+        // shifts and row reversals, while genuine small negative directions (2^-46) are preserved.
         let u_z = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0];
         let b_z = [0.0, 2.32];
         let w_z = [1.0; 6];
         let c_fwd = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
         let c_rev = [5.0, 4.0, 3.0, 2.0, 1.0, 0.0];
-        let x_z_rev: Vec<f64> = (0..6)
-            .rev()
-            .flat_map(|i| [x_z[2 * i], x_z[2 * i + 1]])
-            .collect();
         let u_z_rev: Vec<f64> = u_z.iter().rev().copied().collect();
-        let out_fwd = run_wls(
+        for shift in [-1.0_f64, 0.0, 1.0] {
+            let xs = [
+                shift,
+                2.0 + shift,
+                shift,
+                2.0 + shift,
+                1.0 + shift,
+                1.0 + shift,
+            ];
+            let x_fwd: Vec<f64> = xs.iter().flat_map(|&v| [1.0, v]).collect();
+            let x_rev: Vec<f64> = xs.iter().rev().flat_map(|&v| [1.0, v]).collect();
+            let reg_z = regression_scores_with_directions(&x_fwd, &u_z, 2, None).unwrap();
+            let ols_fwd = run_ols(
+                &c_fwd,
+                6,
+                &b_z,
+                &reg_z.bread,
+                &reg_z.scores,
+                &x_fwd,
+                ScpcGeometry::Exact,
+            );
+            let wls_fwd = run_wls(
+                &c_fwd,
+                6,
+                &b_z,
+                &b_z,
+                &u_z,
+                &x_fwd,
+                &w_z,
+                None,
+                ScpcInference::ConditionalWls(WeightBenchmark::Both),
+                ScpcGeometry::Exact,
+            );
+            let wls_rev = run_wls(
+                &c_rev,
+                6,
+                &b_z,
+                &b_z,
+                &u_z_rev,
+                &x_rev,
+                &w_z,
+                None,
+                ScpcInference::ConditionalWls(WeightBenchmark::Both),
+                ScpcGeometry::Exact,
+            );
+            assert!((wls_fwd.scpcstats[9] - wls_rev.scpcstats[9]).abs() < 1e-12);
+            assert!((wls_fwd.scpcstats[9] - ols_fwd.scpcstats[9]).abs() < 1e-12);
+        }
+        let delta = 2.0_f64.powi(-46);
+        let x_small = [
+            1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -delta, 1.0, delta,
+        ];
+        let reg_small = regression_scores_with_directions(&x_small, &u_z, 2, None).unwrap();
+        let ols_small = run_ols(
+            &c_fwd,
+            6,
+            &b_z,
+            &reg_small.bread,
+            &reg_small.scores,
+            &x_small,
+            ScpcGeometry::Exact,
+        );
+        let wls_small = run_wls(
             &c_fwd,
             6,
             &b_z,
             &b_z,
             &u_z,
-            &x_z,
+            &x_small,
             &w_z,
             None,
             ScpcInference::ConditionalWls(WeightBenchmark::Both),
             ScpcGeometry::Exact,
         );
-        let out_rev = run_wls(
-            &c_rev,
-            6,
-            &b_z,
-            &b_z,
-            &u_z_rev,
-            &x_z_rev,
-            &w_z,
-            None,
+        assert!((wls_small.scpcstats[9] - ols_small.scpcstats[9]).abs() < 1e-12);
+        // Clustered OLS and WLS reject roundoff-only site sums while preserving real site variation.
+        let m_zero = 20usize;
+        let c_zero: Vec<f64> = (0..m_zero).map(|g| g as f64).collect();
+        let ids_zero: Vec<usize> = (0..m_zero).flat_map(|g| [g, g]).collect();
+        let x_zero = vec![1.0_f64; 2 * m_zero];
+        let w_zero_cl = vec![1.0_f64; 2 * m_zero];
+        let u_zero_cl: Vec<f64> = (0..m_zero)
+            .flat_map(|g| {
+                let jitter = (g as f64 + 1.0) * 1e-16;
+                [-1.0 + jitter, 1.0 + jitter]
+            })
+            .collect();
+        assert_eq!(
+            try_ols(
+                &c_zero,
+                m_zero,
+                &[1.0],
+                &[1.0 / (2 * m_zero) as f64],
+                &u_zero_cl,
+                &x_zero,
+                Some(&ids_zero),
+                ScpcGeometry::Exact,
+            )
+            .unwrap_err()
+            .kind(),
+            crate::ErrorKind::DegenerateVariance
+        );
+        for inf in [
+            ScpcInference::ConditionalWls(WeightBenchmark::Both),
+            ScpcInference::Unconditional,
+        ] {
+            assert_eq!(
+                try_wls(
+                    &c_zero,
+                    m_zero,
+                    &[1.0],
+                    &[1.0],
+                    &u_zero_cl,
+                    &x_zero,
+                    &w_zero_cl,
+                    Some(&ids_zero),
+                    inf,
+                    ScpcGeometry::Exact,
+                )
+                .unwrap_err()
+                .kind(),
+                crate::ErrorKind::DegenerateVariance
+            );
+        }
+        let u_small_site: Vec<f64> = (0..m_zero)
+            .flat_map(|g| {
+                let dev = (g as f64 - 9.5) * 1e-6;
+                [-1.0 + dev, 1.0 + dev]
+            })
+            .collect();
+        let out_small_site = run_wls(
+            &c_zero,
+            m_zero,
+            &[1.0],
+            &[1.0],
+            &u_small_site,
+            &x_zero,
+            &w_zero_cl,
+            Some(&ids_zero),
             ScpcInference::ConditionalWls(WeightBenchmark::Both),
             ScpcGeometry::Exact,
         );
-        assert!((out_fwd.scpcstats[6 + 3] - out_rev.scpcstats[6 + 3]).abs() < 1e-12);
+        assert!(out_small_site.scpcstats[1].is_finite() && out_small_site.scpcstats[1] > 0.0);
         // Pathological subnormal/underflowing weighted residuals error cleanly instead of corrupting p.
         let w_tiny: Vec<f64> = (0..n)
             .map(|i| if i < n / 2 { 1.0 } else { 1e-300 })

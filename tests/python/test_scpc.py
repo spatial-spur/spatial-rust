@@ -513,10 +513,18 @@ def test_wls_scpc_benchmarks_identities_and_validation():
     # Default pinv drops a regressor at extreme unit disparity and is rejected up front.
     with pytest.raises(ValueError, match="rank-deficient host fit"):
         scpc(sm.WLS(d["y"], x_huge_units, weights=w_ext).fit(), d, **opts)
-    x_tiny_slope = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * 1e-16])
-    for cls in (sm.OLS, sm.WLS):
-        with pytest.raises(ValueError, match="rank-deficient host fit"):
-            scpc(cls(d["y"], x_tiny_slope).fit(), d, **opts)
+    for tiny_scale in (1e-16, 2.0**-50):
+        x_tiny_slope = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * tiny_scale])
+        for cls in (sm.OLS, sm.WLS):
+            with pytest.raises(ValueError, match="rank-deficient host fit"):
+                scpc(cls(d["y"], x_tiny_slope).fit(), d, **opts)
+            if cls is sm.WLS:
+                with pytest.raises(ValueError, match="rank-deficient host fit"):
+                    scpc(cls(d["y"], x_tiny_slope).fit(), d, uncond=True, **opts)
+        res_qr = scpc(sm.WLS(d["y"], x_tiny_slope, weights=w).fit(method="qr"), d, **opts)
+        np.testing.assert_allclose(
+            res_qr.scpcstats[:, 2:4], res_both.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
+        )
     for unit_scale in (1e-140, 1e140):
         x_scaled_slope = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * unit_scale])
         fit_scaled = sm.WLS(d["y"], x_scaled_slope, weights=w).fit(method="qr")
@@ -577,6 +585,18 @@ def test_wls_scpc_benchmarks_identities_and_validation():
     wls_cl = smf.wls("y ~ x", d_cl, weights=w).fit()
     res_cl = scpc(wls_cl, d_cl, coords_euclidean=["a", "b"], cluster="g", nthreads=1)
     assert res_cl.n_sites == d_cl["g"].nunique()
+
+    # Zero per-site residual sums under clustered WLS must report degenerate variance.
+    df_zero = pd.DataFrame(
+        {
+            "g": np.repeat(np.arange(20), 2),
+            "s": np.repeat(np.arange(20, dtype=float), 2),
+            "y": np.tile([0.0, 2.0], 20),
+        }
+    )
+    wls_zero = sm.WLS(df_zero["y"], np.ones((40, 1)), weights=np.ones(40)).fit()
+    with pytest.raises(ValueError, match="degenerate|zero"):
+        scpc(wls_zero, df_zero, coords_euclidean=["s"], cluster="g", nthreads=1)
 
     res_nys = scpc(
         wls_fit,

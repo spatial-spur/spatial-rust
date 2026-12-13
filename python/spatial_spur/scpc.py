@@ -278,6 +278,9 @@ def scpc(
     Set cluster to one actual spatial site identifier when clustering observations.
     The returned weight matrix is in result.sites order and the zero-based
     site_membership maps each fitted observation to a row of that matrix.
+    For conditional WLS, weight_benchmark ('both', 'raw', or 'precision') uses the
+    inherited Mueller-Watson signed-direction error benchmarks rather than
+    unsigned spatial errors.
     """
     execution = native_info(backend, nthreads)
     avc = real_float(avc, "avc", gt=0.0, lt=1.0)
