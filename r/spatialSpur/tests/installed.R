@@ -652,4 +652,18 @@ tryCatch({
 })
 stopifnot(gc_ok)
 
+# H3 & H4: Exact padded response column name lookup and recursive NA checks on list cluster labels.
+d_pad <- transform(d_w, check.names = FALSE)
+d_pad[[" y "]] <- sin(seq_len(nrow(d_pad)) / 7)
+d_pad$copy <- d_pad[[" y "]]
+pad_res <- spurtest_i1resid(" y ", d_pad, design = "x", coords_euclidean = c("lon", "lat"), q = 3L, nrep = 60L, nrep_tune = 31L, seed = 19L, nthreads = 1L)
+copy_res <- spurtest_i1resid("copy", d_pad, design = "x", coords_euclidean = c("lon", "lat"), q = 3L, nrep = 60L, nrep_tune = 31L, seed = 19L, nthreads = 1L)
+stopifnot(abs(pad_res$lr - copy_res$lr) < 1e-12)
+bad_list_cluster <- as.list(seq_len(nrow(d_pad)))
+bad_list_cluster[[1L]] <- c("x", NA)
+assert_error(
+  spurtest_i1resid("y", d_pad, design = "x", coords_euclidean = c("lon", "lat"), cluster = bad_list_cluster, q = 3L, nrep = 60L, nrep_tune = 31L, seed = 19L, nthreads = 1L),
+  "nonmissing cluster label"
+)
+
 cat("R installed integration checks passed\n")

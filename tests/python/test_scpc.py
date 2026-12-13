@@ -510,9 +510,13 @@ def test_wls_scpc_benchmarks_identities_and_validation():
     np.testing.assert_allclose(
         res_ext_units.scpcstats[:, 2:4], res_ext_cond.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
     )
-    # Default pinv drops the intercept at 1e100 and fails the weighted normal equations.
-    with pytest.raises(ValueError, match="normal equations"):
+    # Default pinv drops a regressor at extreme unit disparity and is rejected up front.
+    with pytest.raises(ValueError, match="rank-deficient host fit"):
         scpc(sm.WLS(d["y"], x_huge_units, weights=w_ext).fit(), d, **opts)
+    x_tiny_slope = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * 1e-16])
+    for cls in (sm.OLS, sm.WLS):
+        with pytest.raises(ValueError, match="rank-deficient host fit"):
+            scpc(cls(d["y"], x_tiny_slope).fit(), d, **opts)
     for unit_scale in (1e-140, 1e140):
         x_scaled_slope = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * unit_scale])
         fit_scaled = sm.WLS(d["y"], x_scaled_slope, weights=w).fit(method="qr")

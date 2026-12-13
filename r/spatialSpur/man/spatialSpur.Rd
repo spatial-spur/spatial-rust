@@ -126,7 +126,7 @@ analysis variables.}
 \item{large_n_seed, landmarks, landmark_samples}{Settings for the Nyström ensemble (\code{landmarks >= 3} for \code{svptest} and \code{svpscale}).}
 \item{uncond, inference}{Select conditional OLS, conditional WLS, conditional ordinary 2SLS, or
 unconditional inference.}
-\item{weight_benchmark}{Conditional error benchmark for weighted \code{lm} fits in \code{scpc}:
+\item{weight_benchmark}{Conditional signed-direction error benchmark (inheriting the Müller–Watson signed site-direction model rather than unsigned spatial errors) for weighted \code{lm} fits in \code{scpc}:
 \code{"both"} (default conservative envelope over raw and precision benchmarks),
 \code{"raw"}, or \code{"precision"}. Must be \code{NULL} for unweighted or unconditional calls.}
 \item{cvs}{Whether to return additional critical values.}

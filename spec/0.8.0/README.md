@@ -12,33 +12,48 @@ except as extended or amended below.
 
 - **Scope**: Strictly positive analytic/probability weights on non-absorbed
   linear regressions (`statsmodels` `WLS`, R `lm(weights = ...)`, Stata
-  `regress [aw=/pw=]`), supporting both conditional (`conditional_wls`) and
-  unconditional (`uncond`) SCPC. Frequency weights, weighted absorbed-FE models,
-  and weighted SVP remain unsupported.
+  `regress [aw=/pw=varname]`), supporting both conditional (`conditional_wls`)
+  and unconditional (`uncond`) SCPC. In Stata, `e(wexp)` must name a single
+  existing numeric variable (volatile or order-dependent weight expressions are
+  rejected before evaluation, and the variable's fitted values must remain
+  unchanged between `regress` and `scpc`). Frequency weights, weighted
+  absorbed-FE models, and weighted SVP remain unsupported.
 - **Consolidated equilibrated preparation and normal-equation verification**:
   All hosts (Python, R, Stata) pass the raw design $X$, weights $w$, structural
-  residuals $\hat e$, and full coefficient vector $\hat\beta$ to `spatial-core`.
-  Square-root weights are normalized in $(0, 1]$ via
+  residuals $\hat e$, and full coefficient vector $\hat\beta$ to `spatial-core`
+  (and Python rejects rank-truncated `statsmodels` pseudoinverse fits where the
+  host dropped a regressor). Square-root weights are normalized in $(0, 1]$ via
   $\tilde w_i^{1/2} = \sqrt{w_i} / \sqrt{\max_j w_j}$, and $X$ undergoes
   two-stage column equilibration ($X_{\text{unit}} = X S_x^{-1}$,
   $\tilde X = \tilde W^{1/2} X_{\text{unit}} S_t^{-1} = U \Sigma V^\top$).
   The core verifies the weighted normal equations
-  $\|U^\top (\tilde w^{1/2} \circ \hat e)\|_2 \le 10^{-6}\|\tilde w^{1/2}\circ\hat e\|_2 + 64\sqrt{n}\,\varepsilon_{\text{mach}}(\|\tilde w^{1/2}\circ X\hat\beta\|_2 + \|\tilde w^{1/2}\circ\hat e\|_2)$
-  and forms site influence values directly from $A = U \Sigma^{-1} V^\top$
-  without squaring column scales into $(X^\top W X)^{-1}$, preserving both
-  positive weight-scale invariance and slope-unit invariance across extreme
-  scales, and coinciding with `conditional_ols` when $w_i \equiv c > 0$.
+  $\|U^\top (\tilde w^{1/2} \circ \hat e)\|_2 \le \min\!\big(10^{-2}\|\tilde w^{1/2}\circ\hat e\|_2,\; 10^{-6}\|\tilde w^{1/2}\circ\hat e\|_2 + 64\sqrt{n}\,\varepsilon_{\text{mach}}(\|\tilde w^{1/2}\circ X\hat\beta\|_2 + \|\tilde w^{1/2}\circ\hat e\|_2)\big)$,
+  rejects subnormal or overflowing influence scales cleanly, and forms site
+  influence values directly from $A = U \Sigma^{-1} V^\top$ without squaring
+  column scales into $(X^\top W X)^{-1}$, preserving positive weight-scale and
+  slope-unit invariance and coinciding with `conditional_ols` when
+  $w_i \equiv c > 0$.
 - **Conditional error benchmarks (`weight_benchmark` / `wbenchmark`)**:
   Using the same equilibrated thin SVD $\tilde X = U \Sigma V^\top$ with
-  diagonal column scale $S = S_x S_t$, only allowed for `conditional_wls`
-  (rejected on unweighted or `uncond` calls):
-  - `raw`: worst case over `{location, raw}` with spatially correlated raw
-    errors $\varepsilon \sim N(0, \sigma^2 \Sigma_c)$ under the oblique WLS
-    residualizer
+  diagonal column scale $S = S_x S_t$ (snapping SVD cancellation noise in $A$
+  to $0$ before sign selection), each benchmark follows the inherited
+  Müller–Watson conditional site-direction model of
+  [0.6.0 `scpc.md` §4.2](../0.6.0/scpc.md#42-coefficient-specific-conditional-family)
+  with $\eta \sim N(0, \sigma^2 K(c))$ and coefficient-specific direction
+  matrices $S_j \in \mathbb R^{N \times m}$ formed by normalizing each site's
+  column of $\operatorname{diag}(a_j) A$ to unit length (using the singleton
+  convention $\operatorname{sgn}_+(0) = +1$ and zero vectors for multi-row
+  zero-direction sites). Calibration covers these signed-direction families
+  (plus the location family) rather than unsigned $\varepsilon \sim N(0, K(c))$,
+  only for `conditional_wls` (rejected on unweighted or `uncond` calls):
+  - `raw`: worst case over `{location, raw}` with signed raw errors
+    $\varepsilon = S_j^{\text{raw}} \eta$ ($a_j^{\text{raw}} = \tilde W^{1/2} A_{:,j}$)
+    under the oblique WLS residualizer
     $M_{\text{WLS}}^\top = I - (\tilde W^{1/2} U)(X S^{-1} V \Sigma^{-1})^\top$.
-  - `precision`: worst case over `{location, precision}` with precision-weighted
-    heteroskedastic errors $W^{1/2}\varepsilon \sim N(0, \sigma^2 \Sigma_c)$
-    under the symmetric projector $I - U U^\top$.
+  - `precision`: worst case over `{location, precision}` with signed
+    precision-weighted errors $W^{1/2}\varepsilon = S_j^{\text{prec}} \eta$
+    ($a_j^{\text{prec}} = A_{:,j}$) under the symmetric projector
+    $I - U U^\top$.
   - `both` *(default)*: conservative envelope taking the maximum over
     `{location, raw, precision}` across the calibration mesh in a single pass.
 
@@ -67,9 +82,11 @@ except as extended or amended below.
   observation pairs.
 - **Levels (`i0`, `i1`, `spurhalflife`, `spurhalflife_point`)**: Collapse $y$
   to within-site order-independent, overflow-safe per-site means $\bar y_g$
-  (rejecting site-mean variation indistinguishable from floating-point
-  averaging roundoff, $\le 10^{-12}$ of the averaged observation scale, as
-  degenerate) and evaluate the site-level SPUR procedure on the $m$ sites.
+  (preserving exact site values without recentering when $y$ is constant within
+  every site; otherwise centering before averaging and rejecting site-mean
+  variation indistinguishable from floating-point averaging roundoff,
+  $\le 10^{-12}$ of the averaged observation scale, as degenerate) and evaluate
+  the site-level SPUR procedure on the $m$ sites.
   Calibration is exact under the pure site-level spatial model
   $y = \mu \mathbf 1_n + A u_{\text{site}}$ (no observation-level nugget).
   Under unbalanced cluster sizes $n_g$, levels tests weight sites equally
@@ -78,12 +95,15 @@ except as extended or amended below.
   ($n_g \equiv k$) and $X$ is constant within every site ($X = A X_{\text{site}}$,
   including uniform site duplication), $M_X A = A M_{X_{\text{site}}}$ reduces
   identically to the site-level residual basis on $X_{\text{site}}$ with
-  per-site means $\bar y_g$, guaranteeing bit-exact uniform site-duplication
-  invariance across arbitrary spectra. Otherwise, project the site indicator
-  matrix $A$ through the observation-level design ($G = M_X A$) and take the
-  leading $q$ eigenvectors of $M_X A \Sigma_{\text{LBM,dm}} A^\top M_X$ (dense
-  thin SVD on $G$ when $m \le 4{,}096$ and $n_{\text{obs}} m \le 4{,}096^2$,
-  with a matrix-free thick-restart block-Krylov fallback otherwise). Since
+  per-site means $\bar y_g$ (propagating within-site averaging uncertainty into
+  the $10^{-12}$ zero-residual check), guaranteeing bit-exact uniform
+  site-duplication invariance across arbitrary spectra. Otherwise, project the
+  site indicator matrix $A$ through the observation-level design ($G = M_X A$)
+  and take the leading $q$ eigenvectors of $M_X A \Sigma_{\text{LBM,dm}} A^\top M_X$
+  (dense thin SVD on $G$ when $m \le 4{,}096$ and $n_{\text{obs}} m \le 4{,}096^2$,
+  with a matrix-free thick-restart block-Krylov fallback otherwise, supplying
+  the implicit $0$ successor eigenvalue at $q = \operatorname{rank}(G)$ for
+  boundary-tie checks). Since
   $A \mathbf 1_m = \mathbf 1_n \in \operatorname{col}(X)$,
   $G \mathbf 1_m = 0$ holds even for unbalanced $n_g$. Kernel projections
   evaluate $K_{\text{site}}(c)$ on the $m$ sites with $m_{\text{op}} = n_{\text{obs}}$

@@ -79,7 +79,7 @@ It takes the immediately preceding {cmd:regress} (unweighted or weighted with {c
 {opt uncond} uses unconditional rather than regressor-conditioned critical values (required after {cmd:areg}).{p_end}
 
 {phang}
-{opt wbenchmark(string)} selects the conditional error benchmark for weighted {cmd:regress} ({cmd:aweight} or {cmd:pweight}): {cmd:both} (default conservative envelope over raw and precision benchmarks), {cmd:raw}, or {cmd:precision}.{p_end}
+{opt wbenchmark(string)} selects the conditional signed-direction error benchmark (inheriting the Müller–Watson signed site-direction model rather than unsigned spatial errors) for weighted {cmd:regress} ({cmd:aweight} or {cmd:pweight} using a single materialized numeric weight variable whose values remain unchanged): {cmd:both} (default conservative envelope over raw and precision benchmarks), {cmd:raw}, or {cmd:precision}.{p_end}
 
 {phang}
 {opt latlong} interprets {cmd:s_1} as latitude and {cmd:s_2} as longitude in degrees and uses great-circle arc distances in meters.{p_end}

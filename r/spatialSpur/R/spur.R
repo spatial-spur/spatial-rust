@@ -179,7 +179,7 @@
       !nzchar(trimws(formula)) || grepl("~", formula, fixed = TRUE)) {
     stop("When design is supplied, pass the response column name without '~'", call. = FALSE)
   }
-  y <- .response(data, trimws(formula))
+  y <- .response(data, formula)
   labeled <- FALSE
   design_rows <- NULL
   if (is.character(design) && is.null(dim(design))) {

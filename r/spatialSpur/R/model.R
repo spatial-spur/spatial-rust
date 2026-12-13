@@ -310,7 +310,7 @@
     stop("Coordinates must have one row per fitted observation", call. = FALSE)
   }
   if (is.null(group)) return(list(coords = coords, ids = rows, group = NULL))
-  if (length(group) != length(rows) || !is.null(dim(group)) || anyNA(group)) {
+  if (length(group) != length(rows) || !is.null(dim(group)) || anyNA(group, recursive = TRUE)) {
     stop("Supply one nonmissing cluster label per fitted observation", call. = FALSE)
   }
   ids <- unique(group)

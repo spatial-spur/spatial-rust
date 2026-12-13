@@ -769,8 +769,11 @@ pub(super) fn validate_cluster_sites(
 }
 
 /// Compute within-site order-independent, overflow-safe per-site means of `y`
-/// (`n_obs x n_y`) -> `n_sites x n_y`, rejecting site-mean variation that is
-/// indistinguishable from floating-point averaging roundoff.
+/// (`n_obs x n_y`) -> `(means, summed_scales)`. When every site is constant
+/// within-site (`lo == hi`), original site values are returned verbatim with
+/// `summed_scales[j] = 0.0`; otherwise values are centered by the column midpoint
+/// before averaging and `summed_scales[j]` records the averaged scale for
+/// downstream zero-variation guards.
 pub(super) fn site_mean_responses(
     y: &[f64],
     n_obs: usize,
@@ -778,7 +781,7 @@ pub(super) fn site_mean_responses(
     n_sites: usize,
     cluster_id: &[usize],
     counts: &[usize],
-) -> Result<Vec<f64>, CoreError> {
+) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
     if n_y == 0 || y.len() != checked_len(&[n_obs, n_y])? {
         return Err(CoreError::invalid_input("invalid response Y dimensions"));
     }
@@ -797,14 +800,35 @@ pub(super) fn site_mean_responses(
     }
     let mut buf = Vec::with_capacity(counts.iter().copied().max().unwrap_or(0));
     let mut means = crate::zeroed(&[n_sites, n_y], "SPUR site mean responses")?;
+    let mut summed_scales = vec![0.0_f64; n_y];
     for j in 0..n_y {
+        let mut any_within_var = false;
+        let (mut col_min, mut col_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for g in 0..n_sites {
+            let rows = &site_rows[offsets[g]..offsets[g + 1]];
+            let first = y[rows[0] * n_y + j];
+            for &i in rows {
+                let v = y[i * n_y + j];
+                col_min = col_min.min(v);
+                col_max = col_max.max(v);
+                any_within_var |= v != first;
+            }
+        }
+        if !any_within_var {
+            for g in 0..n_sites {
+                let v = y[site_rows[offsets[g]] * n_y + j];
+                means[g * n_y + j] = if v == 0.0 { 0.0 } else { v };
+            }
+            continue;
+        }
+        let anchor = col_min.midpoint(col_max);
         let mut summed_scale = 0.0_f64;
         let (mut lo_mean, mut hi_mean) = (f64::INFINITY, f64::NEG_INFINITY);
         for g in 0..n_sites {
             let rows = &site_rows[offsets[g]..offsets[g + 1]];
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
             for &i in rows {
-                let v = y[i * n_y + j];
+                let v = y[i * n_y + j] - anchor;
                 lo = lo.min(v);
                 hi = hi.max(v);
             }
@@ -827,7 +851,7 @@ pub(super) fn site_mean_responses(
                 let inv_scale = scale.recip();
                 buf.clear();
                 for &i in rows {
-                    buf.push(y[i * n_y + j] * inv_scale);
+                    buf.push((y[i * n_y + j] - anchor) * inv_scale);
                 }
                 buf.sort_unstable_by(f64::total_cmp);
                 let mut sum = 0.0_f64;
@@ -847,6 +871,7 @@ pub(super) fn site_mean_responses(
             hi_mean = hi_mean.max(mean);
             means[g * n_y + j] = mean;
         }
+        summed_scales[j] = summed_scale;
         if n_sites >= 2
             && summed_scale > 0.0
             && (hi_mean / summed_scale - lo_mean / summed_scale) <= 1e-12
@@ -859,7 +884,7 @@ pub(super) fn site_mean_responses(
             )));
         }
     }
-    Ok(means)
+    Ok((means, summed_scales))
 }
 
 /// Canonicalize the sign of each clustered eigenvector column by its earliest
@@ -977,7 +1002,7 @@ fn center_scaled_y_column(
     n: usize,
     n_y: usize,
     j: usize,
-) -> Result<(Vec<f64>, f64), CoreError> {
+) -> Result<(Vec<f64>, f64, f64), CoreError> {
     let zero_variation = || {
         CoreError::degenerate(
             "response Y has zero variation; SPUR inference requires non-constant Y",
@@ -1011,7 +1036,7 @@ fn center_scaled_y_column(
     if !norm.is_finite() || norm <= 0.0 {
         return Err(zero_variation());
     }
-    Ok((col, norm))
+    Ok((col, norm, scale))
 }
 
 fn prepare_y_projections(
@@ -1021,6 +1046,7 @@ fn prepare_y_projections(
     basis_r: &[f64],
     q: usize,
     design: Option<&[f64]>,
+    averaging_scales: Option<&[f64]>,
 ) -> Result<Vec<f64>, CoreError> {
     if n_y == 0 || y.len() != checked_len(&[n, n_y])? {
         return Err(CoreError::invalid_input("invalid response Y dimensions"));
@@ -1031,7 +1057,7 @@ fn prepare_y_projections(
     let mut scaled = vec![0.0; y.len()];
     let mut norms = vec![0.0; n_y];
     for (j, norm) in norms.iter_mut().enumerate() {
-        let (col, col_norm) = center_scaled_y_column(y, n, n_y, j)?;
+        let (col, col_norm, col_scale) = center_scaled_y_column(y, n, n_y, j)?;
         let output = scaled.chunks_exact_mut(n_y);
         if let Some(qx) = design {
             let k_x = qx.len() / n;
@@ -1049,7 +1075,8 @@ fn prepare_y_projections(
                 return Err(zero_residual());
             }
             let residual_norm = max * linalg::norm_in_scaled_units(residual.iter().copied(), max);
-            if !residual_norm.is_finite() || residual_norm <= 1e-12 * col_norm {
+            let ref_norm = col_norm.max(averaging_scales.map_or(0.0, |u| u[j] / col_scale));
+            if !residual_norm.is_finite() || residual_norm <= 1e-12 * ref_norm {
                 return Err(zero_residual());
             }
             for (row, value) in output.zip(residual) {
@@ -1702,7 +1729,7 @@ fn prepare_clustered_resid_basis(
         let (u_q, meta) = select_leading_subspace_with_dim(
             &eigen.values,
             &eigen.vectors,
-            None,
+            Some(0.0),
             site_geom,
             rank_g,
             n_obs,
@@ -1848,7 +1875,8 @@ fn run_spur<T: Send>(
                     site_constant_uniform_design(x_raw, req.n, req.k_x, n_sites, ids, counts)
                 {
                     let qx = prepare_resid_design(&x_site, n_sites, req.k_x, req.q)?;
-                    let y_sites = site_mean_responses(req.y, req.n, req.n_y, n_sites, ids, counts)?;
+                    let (y_sites, avg_scales) =
+                        site_mean_responses(req.y, req.n, req.n_y, n_sites, ids, counts)?;
                     let basis = prepare_resid_basis(&geom, &qx, req.q)?;
                     let p = prepare_y_projections(
                         &y_sites,
@@ -1857,6 +1885,7 @@ fn run_spur<T: Send>(
                         &basis.basis_r,
                         req.q,
                         Some(&qx),
+                        Some(&avg_scales),
                     )?;
                     (basis, p)
                 } else {
@@ -1870,6 +1899,7 @@ fn run_spur<T: Send>(
                         &basis.basis_r,
                         req.q,
                         Some(&qx),
+                        None,
                     )?;
                     (basis, p)
                 }
@@ -1877,21 +1907,44 @@ fn run_spur<T: Send>(
             (Some(x_raw), None) => {
                 let qx = prepare_resid_design(x_raw, req.n, req.k_x, req.q)?;
                 let basis = prepare_resid_basis(&geom, &qx, req.q)?;
-                let p =
-                    prepare_y_projections(req.y, req.n, req.n_y, &basis.basis_r, req.q, Some(&qx))?;
+                let p = prepare_y_projections(
+                    req.y,
+                    req.n,
+                    req.n_y,
+                    &basis.basis_r,
+                    req.q,
+                    Some(&qx),
+                    None,
+                )?;
                 (basis, p)
             }
             (None, Some(ids)) => {
                 let counts = site_counts.as_deref().expect("validated site counts");
-                let y_sites = site_mean_responses(req.y, req.n, req.n_y, n_sites, ids, counts)?;
+                let (y_sites, _) =
+                    site_mean_responses(req.y, req.n, req.n_y, n_sites, ids, counts)?;
                 let basis = prepare_lbm_basis(&geom, select_lbm_leading_basis(&geom, req.q)?)?;
-                let p =
-                    prepare_y_projections(&y_sites, n_sites, req.n_y, &basis.basis_r, req.q, None)?;
+                let p = prepare_y_projections(
+                    &y_sites,
+                    n_sites,
+                    req.n_y,
+                    &basis.basis_r,
+                    req.q,
+                    None,
+                    None,
+                )?;
                 (basis, p)
             }
             (None, None) => {
                 let basis = prepare_lbm_basis(&geom, select_lbm_leading_basis(&geom, req.q)?)?;
-                let p = prepare_y_projections(req.y, req.n, req.n_y, &basis.basis_r, req.q, None)?;
+                let p = prepare_y_projections(
+                    req.y,
+                    req.n,
+                    req.n_y,
+                    &basis.basis_r,
+                    req.q,
+                    None,
+                    None,
+                )?;
                 (basis, p)
             }
         };
@@ -1980,7 +2033,8 @@ pub fn run_spur_pipeline(req: &SpurPipelineRequest<'_>) -> Result<SpurPipelineOu
         let i0_cal = prepare_i0_cal(&geom)?;
         let diagnostics =
             |basis: &SpurBasis, design: Option<&[f64]>, i0_cal| -> Result<_, CoreError> {
-                let p = prepare_y_projections(req.y, req.n, 1, &basis.basis_r, req.q, design)?;
+                let p =
+                    prepare_y_projections(req.y, req.n, 1, &basis.basis_r, req.q, design, None)?;
                 Ok((
                     run_spur_i0_from_basis(&geom, basis, &p, &draws, i0_cal)?,
                     run_spur_i1_from_basis(&geom, basis, &p, &draws)?,

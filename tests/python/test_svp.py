@@ -164,7 +164,9 @@ def test_svpscale_and_multiplier_reuse_and_chetty():
     )
     assert "Nystrom:" in s_ny.summary()
     with pytest.warns(UserWarning, match="did not reach full convergence"):
-        s_unconv = svpscale(fit, df, coords_euclidean=("c1", "c2"), parm="x", q=5, nrep=500, max_iter=1)
+        s_unconv = svpscale(
+            fit, df, coords_euclidean=("c1", "c2"), parm="x", q=5, nrep=500, max_iter=1
+        )
     assert not s_unconv.converged
 
     # Reuse multipliers via SVPScaleResult and raw array.

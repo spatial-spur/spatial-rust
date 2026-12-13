@@ -756,12 +756,12 @@ fn prepare_wls_inputs(
         .map(|(&u, &sw)| sw * u)
         .collect();
     let u_max = u_tilde.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    if !u_max.is_finite() || (u_raw_max > 0.0 && u_max == 0.0) {
+    if !u_max.is_finite() || (u_raw_max > 0.0 && u_max < f64::MIN_POSITIVE) {
         return Err(CoreError::invalid_input(
             "WLS residuals exceed the floating-point range",
         ));
     }
-    let u_scaled = if u_max > 0.0 {
+    if u_max > 0.0 {
         let u_scaled: Vec<f64> = u_tilde.iter().map(|&v| v / u_max).collect();
         let u_norm_scaled = linalg::norm_in_scaled_units(u_scaled.iter().copied(), 1.0);
         let tbeta: Vec<f64> = wls
@@ -789,20 +789,20 @@ fn prepare_wls_inputs(
         };
         let proj = product(&svd.u, &u_scaled, p, rows, 1, true)?;
         let proj_scaled = proj.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let tol = 1e-6 * u_norm_scaled
-            + 64.0 * (rows as f64).sqrt() * f64::EPSILON * (y_hat_norm_scaled + u_norm_scaled);
+        // Cap relative orthogonality tolerance at 1% so a large fitted offset cannot
+        // disable the normal-equation check or overflow tolerance to +Inf.
+        let tol = (1e-6 * u_norm_scaled
+            + 64.0 * (rows as f64).sqrt() * f64::EPSILON * (y_hat_norm_scaled + u_norm_scaled))
+            .min(1e-2 * u_norm_scaled);
         if !proj_scaled.is_finite() || !tol.is_finite() || proj_scaled > tol {
             return Err(CoreError::invalid_input(
                 "fitted WLS model does not satisfy the weighted normal equations",
             ));
         }
-        Some(u_scaled)
-    } else {
-        None
-    };
+    }
 
     // Equilibrated factor A = U Sigma^{-1} V_{:,0..k}' (rows x k) is O(1) and unit-invariant:
-    //   influence:           wj[:, j] = (n_sites * u_max / col_scale[j]) * grouped(A[:, j] * u_scaled)
+    //   influence:           wj[:, j] = (n_sites * grouped(A[:, j] * u_tilde)) / col_scale[j]
     //   precision direction: xj_prec ~ A
     //   raw direction:       xj_raw  ~ diag(sw) * A
     let mut v_inv_s_k = vec![0.0_f64; p * k];
@@ -812,12 +812,12 @@ fn prepare_wls_inputs(
             v_inv_s_k[r * k + j] = vt_row[j] / s_val;
         }
     }
-    let a_mat = product(&svd.u, &v_inv_s_k, rows, p, k, false)?;
-    let wj = if let Some(u_scaled) = u_scaled {
+    let mut a_mat = product(&svd.u, &v_inv_s_k, rows, p, k, false)?;
+    let wj = if u_max > 0.0 {
         let mut obs_infl = a_mat.clone();
-        for (row, &us) in obs_infl.chunks_exact_mut(k).zip(&u_scaled) {
+        for (row, &ut) in obs_infl.chunks_exact_mut(k).zip(&u_tilde) {
             for v in row {
-                *v *= us;
+                *v *= ut;
             }
         }
         let mut wj = if let Some(ids) = req.cluster_ids {
@@ -829,14 +829,24 @@ fn prepare_wls_inputs(
         };
         let n_sites = req.n_sites as f64;
         for j in 0..k {
-            let factor = (u_max / col_scale[j]) * n_sites;
-            if !factor.is_finite() || factor == 0.0 {
+            let scale = col_scale[j];
+            let mut raw_max = 0.0_f64;
+            let mut scaled_max = 0.0_f64;
+            for g in 0..req.n_sites {
+                let raw_v = wj[g * k + j];
+                raw_max = raw_max.max(raw_v.abs());
+                let scaled = if scale > 1.0 {
+                    (raw_v / scale) * n_sites
+                } else {
+                    (raw_v * n_sites) / scale
+                };
+                scaled_max = scaled_max.max(scaled.abs());
+                wj[g * k + j] = scaled;
+            }
+            if raw_max > 0.0 && (raw_max < f64::MIN_POSITIVE || scaled_max < f64::MIN_POSITIVE) {
                 return Err(CoreError::invalid_input(
                     "SCPC model influence values exceed the floating-point range",
                 ));
-            }
-            for g in 0..req.n_sites {
-                wj[g * k + j] *= factor;
             }
         }
         wj
@@ -860,6 +870,21 @@ fn prepare_wls_inputs(
     };
     if !conditional {
         return Ok((out, near_rank_cutoff));
+    }
+
+    // Zero out SVD cancellation noise in `a_mat` before choosing ±1 / cluster signs
+    // so exact-zero directions never flip sign across row orders or LAPACK providers.
+    let zero_rel = (64.0 * (p as f64) * f64::EPSILON * (svd.s[0] / svd.s[p - 1])).min(1e-10);
+    for j in 0..k {
+        let col_max = (0..rows)
+            .map(|i| a_mat[i * k + j].abs())
+            .fold(0.0_f64, f64::max);
+        let thresh = zero_rel * col_max;
+        for i in 0..rows {
+            if a_mat[i * k + j].abs() <= thresh {
+                a_mat[i * k + j] = 0.0;
+            }
+        }
     }
 
     let want_raw = matches!(
@@ -1661,7 +1686,7 @@ mod tests {
             run_fitted_scpc(
                 ScpcPreparation {
                     n_sites,
-                    n_obs: n,
+                    n_obs: weights.len(),
                     n_scores: 2,
                     coefficients: beta_sel,
                     bread: &[],
@@ -2062,7 +2087,62 @@ mod tests {
         })
         .unwrap_err();
         assert!(err_coef_mismatch.message().contains("full_coefficients"));
-        // Pathological underflow (sw * u underflowing completely to 0) errors cleanly.
+        // Large fitted offset (1e12) must not disable the weighted normal-equation check on a
+        // truncated slope (`beta_1 = 0`).
+        let x_off: Vec<f64> = (0..n).flat_map(|i| [1.0, 1e-16 * x[2 * i + 1]]).collect();
+        let u_trunc: Vec<f64> = (0..n)
+            .map(|i| 0.02 * x[2 * i + 1] + 0.002 * resid_w[i])
+            .collect();
+        let err_trunc = prepare_scpc_inputs(ScpcPreparation {
+            coefficients: &[1e12, 0.0],
+            design: Some(&x_off),
+            wls: Some(WlsInputs {
+                weights: &w,
+                residuals: &u_trunc,
+                full_coefficients: &[1e12, 0.0],
+            }),
+            ..prep_wide
+        })
+        .unwrap_err();
+        assert!(err_trunc.message().contains("normal equations"));
+        // S1: Exact-zero WLS directions remain invariant to row reversal and match OLS.
+        let x_z = [1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0];
+        let u_z = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0];
+        let b_z = [0.0, 2.32];
+        let w_z = [1.0; 6];
+        let c_fwd = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let c_rev = [5.0, 4.0, 3.0, 2.0, 1.0, 0.0];
+        let x_z_rev: Vec<f64> = (0..6)
+            .rev()
+            .flat_map(|i| [x_z[2 * i], x_z[2 * i + 1]])
+            .collect();
+        let u_z_rev: Vec<f64> = u_z.iter().rev().copied().collect();
+        let out_fwd = run_wls(
+            &c_fwd,
+            6,
+            &b_z,
+            &b_z,
+            &u_z,
+            &x_z,
+            &w_z,
+            None,
+            ScpcInference::ConditionalWls(WeightBenchmark::Both),
+            ScpcGeometry::Exact,
+        );
+        let out_rev = run_wls(
+            &c_rev,
+            6,
+            &b_z,
+            &b_z,
+            &u_z_rev,
+            &x_z_rev,
+            &w_z,
+            None,
+            ScpcInference::ConditionalWls(WeightBenchmark::Both),
+            ScpcGeometry::Exact,
+        );
+        assert!((out_fwd.scpcstats[6 + 3] - out_rev.scpcstats[6 + 3]).abs() < 1e-12);
+        // Pathological subnormal/underflowing weighted residuals error cleanly instead of corrupting p.
         let w_tiny: Vec<f64> = (0..n)
             .map(|i| if i < n / 2 { 1.0 } else { 1e-300 })
             .collect();

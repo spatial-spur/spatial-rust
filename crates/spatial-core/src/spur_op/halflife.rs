@@ -783,7 +783,7 @@ fn validate_halflife_eligibility<'a>(
     let geom = UnitDiameterGeometry::for_spur(coords, n, d, metric)?;
     half_life_quadrature_preflight(geom.d_min_norm, geom.diameter)?;
     let (basis_r, basis_metadata) = select_lbm_leading_basis(&geom, q)?;
-    let p_vec = prepare_y_projections(y, n, 1, &basis_r, q, None)?;
+    let p_vec = prepare_y_projections(y, n, 1, &basis_r, q, None, None)?;
     Ok(ValidatedHalfLife {
         geom,
         basis_r,
@@ -1442,7 +1442,7 @@ fn resolve_halflife_sites<'a>(
     let (n_sites, counts) = validate_cluster_sites(coords.len(), n, d, cluster_id)?;
     let y_use = match (cluster_id, counts) {
         (Some(ids), Some(cnts)) => {
-            std::borrow::Cow::Owned(site_mean_responses(y, n, 1, n_sites, ids, &cnts)?)
+            std::borrow::Cow::Owned(site_mean_responses(y, n, 1, n_sites, ids, &cnts)?.0)
         }
         _ => std::borrow::Cow::Borrowed(y),
     };

@@ -487,7 +487,7 @@ def _explicit_design(
 ) -> tuple[FloatMatrix, FloatMatrix]:
     if not isinstance(response_col, str) or not response_col.strip() or "~" in response_col:
         raise ValueError("When design is supplied, pass the response column name without '~'")
-    y = _response(data, response_col.strip())
+    y = _response(data, response_col)
     if isinstance(design, (str, bytes, bytearray)):
         raise TypeError("design must be a sequence of column names, a DataFrame, or a 2D array")
     if isinstance(design, (Sequence, pd.Index)) and all(isinstance(col, str) for col in design):
@@ -557,10 +557,14 @@ def spurtest(
         if design is not None:
             raise ValueError("design is only supported for residual tests (i0resid, i1resid)")
         sample = data
-        column, _, rhs = formula.partition("~")
-        if rhs.strip() not in ("", "1"):
-            raise ValueError("Levels diagnostics take one response column")
-        model_inputs = (_response(data, column.strip()),)
+        if "~" in formula:
+            column, _, rhs = formula.partition("~")
+            if rhs.strip() not in ("", "1"):
+                raise ValueError("Levels diagnostics take one response column")
+            col_name = column.strip()
+        else:
+            col_name = formula
+        model_inputs = (_response(data, col_name),)
     sites = _spur_sites(data, sample, lon, lat, coords_euclidean, cluster)
     if q >= len(sites.ids):
         raise ValueError("q exceeds the available spatial or residual degrees of freedom")

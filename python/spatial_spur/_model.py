@@ -186,6 +186,33 @@ def _extract_statsmodels(model) -> Fit:
             raise ValueError("SCPC requires unweighted regression")
         bread = coefficient_bread(x, names)
         scores = x * residuals[:, None]
+    host_rank = getattr(base, "rank", None)
+    if host_rank is not None and host_rank < len(names):
+        cov = getattr(model, "normalized_cov_params", None)
+        cov_arr = None if cov is None else np.asarray(cov, dtype=float)
+        if (
+            cov_arr is not None
+            and cov_arr.shape == (len(names), len(names))
+            and np.isfinite(cov_arr).all()
+        ):
+            diag = np.diag(cov_arr)
+            if np.any(diag <= 0.0):
+                raise ValueError(
+                    "Fitted coefficients are not separately identified (rank-deficient host fit)"
+                )
+            sd = np.sqrt(diag)
+            corr = (cov_arr / sd[:, None]) / sd[None, :]
+            s_cov = np.linalg.svd(corr, compute_uv=False)
+            if not np.isfinite(s_cov).all() or np.count_nonzero(
+                s_cov > s_cov[0] * RANK_TOLERANCE
+            ) < len(names):
+                raise ValueError(
+                    "Fitted coefficients are not separately identified (rank-deficient host fit)"
+                )
+        elif not hasattr(base, "effects"):
+            raise ValueError(
+                "Fitted coefficients are not separately identified (rank-deficient host fit)"
+            )
     data = base.data
     frame = getattr(data, "frame", None)
     labels = data.row_labels
@@ -324,8 +351,18 @@ def _match_keys(fitted: pd.Index, supplied: pd.Index, name: str) -> NDArray[np.i
         or _has_missing_labels(supplied)
     ):
         raise ValueError(f"{name} must uniquely identify fitted and supplied rows")
+    if (
+        fitted.nlevels != supplied.nlevels
+        or isinstance(fitted, pd.IntervalIndex)
+        or isinstance(supplied, pd.IntervalIndex)
+    ):
+        raise ValueError(f"{name} does not identify every fitted row in the supplied data")
     positions = supplied.get_indexer(fitted)
-    if (positions < 0).any():
+    if (
+        (positions < 0).any()
+        or len(np.unique(positions)) != len(fitted)
+        or not supplied.take(positions).equals(fitted)
+    ):
         raise ValueError(f"{name} does not identify every fitted row in the supplied data")
     return positions
 

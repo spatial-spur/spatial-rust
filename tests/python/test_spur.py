@@ -840,3 +840,50 @@ def test_clustered_spur_and_halflife():
         nthreads=1,
     )
     assert geo_res.n_obs == 36 and geo_res.n_sites == 12 and np.isfinite(geo_res.lr)
+
+    # H1 & H3: Reject mismatched MultiIndex depths on labeled designs; preserve exact padded column names.
+    i16 = np.arange(16)
+    mi_data = pd.DataFrame(
+        {"g": i16, "y": np.sin(i16**2) + i16 / 5.0, " y ": np.cos(i16 / 3.0), "x": np.sin(i16)},
+        index=pd.MultiIndex.from_tuples([(j // 2, 0, j) for j in i16]),
+    )
+    bad_design = pd.DataFrame(
+        {"intercept": 1.0, "x": np.sin(i16)},
+        index=pd.MultiIndex.from_tuples([(j, 0) for j in i16]),
+    )
+    with pytest.raises(ValueError, match="does not identify every fitted row"):
+        spurtest_i1resid(
+            "y",
+            mi_data,
+            design=bad_design,
+            coords_euclidean=["g"],
+            q=3,
+            nrep=60,
+            nrep_tune=30,
+            seed=7,
+            nthreads=1,
+        )
+    mi_data["copy"] = mi_data[" y "]
+    r_pad = spurtest_i1resid(
+        " y ",
+        mi_data,
+        design=["x"],
+        coords_euclidean=["g"],
+        q=3,
+        nrep=60,
+        nrep_tune=30,
+        seed=7,
+        nthreads=1,
+    )
+    r_copy = spurtest_i1resid(
+        "copy",
+        mi_data,
+        design=["x"],
+        coords_euclidean=["g"],
+        q=3,
+        nrep=60,
+        nrep_tune=30,
+        seed=7,
+        nthreads=1,
+    )
+    assert np.isclose(r_pad.lr, r_copy.lr, atol=1e-12)

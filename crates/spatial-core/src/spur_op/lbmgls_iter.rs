@@ -1587,7 +1587,8 @@ mod tests {
         assert_eq!(iter_rank, dense.whitening_rank);
         assert!(max_rel_vec_diff(&iter_vars, &dense.transformed_vars) < 1e-9);
         let i0_cal = super::super::prepare_i0_cal(&geom).unwrap();
-        let p_vec = super::super::prepare_y_projections(&y, n, 1, &lbm.basis_r, q, None).unwrap();
+        let p_vec =
+            super::super::prepare_y_projections(&y, n, 1, &lbm.basis_r, q, None, None).unwrap();
         let draws = super::super::resolve_draws(draws_cfg, n, q).unwrap();
         let i0 = run_spur_i0_from_basis(&geom, &lbm, &p_vec, &draws, i0_cal).unwrap();
         let i1 = run_spur_i1_from_basis(&geom, &lbm, &p_vec, &draws).unwrap();

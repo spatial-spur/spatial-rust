@@ -138,9 +138,20 @@ program scpc, eclass sortpreserve
     if "`method'" == "auto" local method = cond(`n_sites' >= 4500, "nystrom", "exact")
     local wvar_arg
     if `has_weights' {
+        local wexpr = strtrim(substr(`"`e(wexp)'"', 2, .))
+        capture unab wcheck : `wexpr'
+        if _rc | wordcount(`"`wcheck'"') != 1 {
+            di as error "scpc requires a single numeric weight variable; generate a stable weight variable before fitting regress"
+            exit 198
+        }
+        capture confirm numeric variable `wcheck', exact
+        if _rc {
+            di as error "scpc requires a single numeric weight variable; generate a stable weight variable before fitting regress"
+            exit 198
+        }
         tempvar wvar
         tempname wmean
-        quietly gen double `wvar' `e(wexp)' if `esample'
+        quietly gen double `wvar' = `wcheck' if `esample'
         quietly count if `esample' & (missing(`wvar') | `wvar' <= 0)
         if r(N) {
             di as error "SCPC regression weights must be finite and strictly positive"
