@@ -40,7 +40,7 @@
   geographic <- .scalar_logical(geographic, "geographic")
   landmarks_val <- .integer_option(landmarks, "landmarks", 3)
   samples_val <- .integer_option(landmark_samples, "landmark_samples", 1)
-  fit <- .fitted_model(model)
+  fit <- as_spatial_fit(model)
   if (!is.null(fit$weights)) {
     stop("SVP supports unweighted regressions only", call. = FALSE)
   }
@@ -61,12 +61,6 @@
     site_scores <- unname(rowsum(obs_scores, sites$group, reorder = FALSE))
     storage.mode(site_scores) <- "double"
   }
-  dir_sq_sums <- if (need_dir_sq) {
-    directions <- fit$direction[, idx, drop = FALSE]
-    as.double(colSums(directions * directions))
-  } else {
-    NULL
-  }
 
   list(
     fit = fit,
@@ -76,7 +70,7 @@
     geographic = loc$geographic,
     coef_names = coef_names,
     site_scores = site_scores,
-    dir_sq_sums = dir_sq_sums,
+    dir_sq_sums = if (need_dir_sq) fit$direction_sq_sums[idx],
     method = method,
     seed = seed,
     landmarks = landmarks_val,

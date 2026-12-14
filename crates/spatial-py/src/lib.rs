@@ -446,11 +446,54 @@ fn build_scpc_result_dict<'py>(
     )
 }
 
-/// Run SCPC on fitted-model inputs. All numerical preparation and row permutations
-/// take place inside the same native call as inference.
+/// Share the fitted OLS/2SLS preparation between SCPC and the two SVP calls.
+#[pyfunction]
+#[pyo3(signature = (design, residuals, coefficients, instruments=None, outcome_scale=0., max_fe_error=0.))]
+fn fitted_regression<'py>(
+    py: Python<'py>,
+    design: &Bound<'py, PyAny>,
+    residuals: &Bound<'py, PyAny>,
+    coefficients: &Bound<'py, PyAny>,
+    instruments: Option<Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = "extract_f64")] outcome_scale: f64,
+    #[pyo3(from_py_with = "extract_f64")] max_fe_error: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let input = NumpyInput::new(py)?;
+    let (x, n, p) = input.matrix(design, "design")?;
+    let e = input.vector(residuals, "residuals")?;
+    let b = input.vector(coefficients, "coefficients")?;
+    let z = instruments
+        .as_ref()
+        .map(|a| input.matrix(a, "instruments"))
+        .transpose()?;
+    if e.len() != n || b.len() != p || z.as_ref().is_some_and(|a| a.1 != n) {
+        return Err(PyValueError::new_err(
+            "inconsistent fitted matrix dimensions",
+        ));
+    }
+    let fit = allow_threads_checked(py, || {
+        spatial_core::preparation::fitted_regression(
+            &x,
+            &e,
+            &b,
+            z.as_ref().map(|(data, _, width)| (data.as_slice(), *width)),
+            outcome_scale,
+            max_fe_error,
+        )
+    })?
+    .map_err(map_core_err)?;
+    py_dict!(py;
+        "scores" => vec_to_pyarray2(py, fit.scores, n, p)?,
+        "bread" => vec_to_pyarray2(py, fit.bread, p, p)?,
+        "bread_scales" => vec_to_pyarray1(py, fit.bread_scales),
+        "direction_sq_sums" => vec_to_pyarray1(py, fit.direction_sq_sums),
+    )
+}
+
+/// Run SCPC on fitted-model inputs.
 #[pyfunction]
 #[pyo3(signature = (coords, coef, bread, scores, avc, *, inference, method,
-    design=None, instruments=None, direction_design=None, weights=None,
+    design=None, instruments=None, direction_design=None, bread_scales=None, weights=None,
     residuals=None, full_coef=None, weight_benchmark="both", cluster_id=None, fe_id=None,
     residualizer=None, latlong=false, cvs=false, nthreads=None, seed=None,
     landmarks=1000, samples=20, cv_tolerance=0.001))]
@@ -467,6 +510,7 @@ fn run_model_scpc<'py>(
     design: Option<Bound<'py, PyAny>>,
     instruments: Option<Bound<'py, PyAny>>,
     direction_design: Option<Bound<'py, PyAny>>,
+    bread_scales: Option<Bound<'py, PyAny>>,
     weights: Option<Bound<'py, PyAny>>,
     residuals: Option<Bound<'py, PyAny>>,
     full_coef: Option<Bound<'py, PyAny>>,
@@ -522,6 +566,11 @@ fn run_model_scpc<'py>(
     let input = NumpyInput::new(py)?;
     let (coords, n_sites, d, metric) = input.coords(coords, latlong)?;
     let coefficients = input.vector(coef, "coef")?;
+    let bread_scales = bread_scales
+        .as_ref()
+        .map(|x| input.vector(x, "bread_scales"))
+        .transpose()?
+        .unwrap_or_default();
     let k = coefficients.len();
     let cluster_ids = cluster_id
         .as_ref()
@@ -671,6 +720,7 @@ fn run_model_scpc<'py>(
                 n_scores,
                 coefficients: &coefficients,
                 bread: &bread,
+                bread_scales: &bread_scales,
                 scores: &scores,
                 design: design.as_deref(),
                 design_cols,
@@ -1584,6 +1634,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type_bound::<TiedEigenspaceError>(),
     )?;
     m.add_function(wrap_pyfunction!(build_info, m)?)?;
+    m.add_function(wrap_pyfunction!(fitted_regression, m)?)?;
     m.add_function(wrap_pyfunction!(run_model_scpc, m)?)?;
     m.add_function(wrap_pyfunction!(run_spur_i0, m)?)?;
     m.add_function(wrap_pyfunction!(run_spur_i1, m)?)?;

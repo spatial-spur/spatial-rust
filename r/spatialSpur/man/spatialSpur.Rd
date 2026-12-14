@@ -107,8 +107,10 @@ spatial_build_info()
 \method{summary}{spatial_svp_scale}(object, ...)
 }
 \arguments{
-\item{model}{An \code{lm} fit (unweighted or weighted for \code{scpc}; unweighted for
-\code{svptest} and \code{svpscale}) or an unweighted \code{fixest::feols} OLS or 2SLS fit.
+\item{model}{An \code{lm}, \code{fixest::feols}, ordinary unweighted
+\code{ivreg}, or \code{\link{spatial_fit}} object, or a class with an
+\code{\link{as_spatial_fit}} method. Only \code{scpc} accepts positive
+analytic weights on plain regressions without instruments or absorbed effects.
 For fixest, retain fitted matrices with \code{demeaned = TRUE}. Save source rows
 with \code{data.save = TRUE} to look up coordinates by name.}
 \item{data}{A data frame containing coordinates and, for formula interfaces,
@@ -176,7 +178,7 @@ SPUR diagnostics and returns both the levels SCPC fit and the no-intercept
 LBM-GLS transformed SCPC fit; \code{spurtransform} evaluates formula terms or
 variable names on complete cases and returns the augmented data frame;
 \code{spurhalflife} returns half-life confidence intervals and matrices of confidence
-components with units and normalization using spec 0.8.0;
+components with units and normalization using spec 0.9.0;
 \code{spurhalflife_point} returns point-null test exceedance counts, p-values, and
 acceptance indicators; \code{svptest} returns the \enc{Müller}{Muller}--Watson (2025)
 coefficient stability test statistics, p-values, critical values, selected

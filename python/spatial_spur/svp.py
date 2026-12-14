@@ -14,7 +14,7 @@ from ._model import (
     Fit,
     FloatMatrix,
     Sites,
-    extract_fit,
+    as_spatial_fit,
     prepare_fit_sites,
     resolve_geometry_method,
 )
@@ -51,7 +51,7 @@ def _prepare_svp_inputs(
     geographic = bool(geographic)
     integer(landmarks, "landmarks", 3)
     integer(landmark_samples, "landmark_samples", 1)
-    fit = extract_fit(model)
+    fit = as_spatial_fit(model)
     if fit.weights is not None:
         raise ValueError("SVP supports unweighted regressions only")
     idx = _resolve_parm_indices(fit.names, parm)
@@ -83,10 +83,7 @@ def _prepare_svp_inputs(
         site_scores = np.zeros((len(sites.ids), len(idx)), dtype=float)
         np.add.at(site_scores, sites.membership, obs_scores)
 
-    dir_sq = None
-    if need_dir_sq:
-        directions = (fit.direction if fit.direction is not None else fit.design)[:, idx]
-        dir_sq = np.sum(directions * directions, axis=0)
+    dir_sq = fit.direction_sq_sums[idx] if need_dir_sq else None
     return fit, sites, obs, coef_names, site_scores, dir_sq, method, seed
 
 

@@ -378,7 +378,7 @@ def test_scpc_validation_methods_and_metadata():
     np.testing.assert_allclose(aligned.scpcstats, res.scpcstats)
 
 
-def test_pyfixest_weighted_and_residualizer_exception_preservation():
+def test_residualizer_exception_preservation():
     from spatial_spur import _native
 
     d = fixture(40)
@@ -415,15 +415,315 @@ def test_pyfixest_weighted_and_residualizer_exception_preservation():
                 nthreads=1,
             )
 
+
+def test_pyfixest_weighted_uses_unscaled_design_and_structural_residuals():
     pf = pytest.importorskip("pyfixest")
-    wfit = pf.feols("y ~ x", d.assign(w=np.arange(1.0, len(d) + 1.0)), weights="w")
-    with pytest.raises(ValueError, match="unweighted"):
-        scpc(wfit, d, coords_euclidean=["a", "b"], nthreads=1)
+    d = fixture(60)
+    d.loc[d.index[::7], "y"] = np.nan
+    d["weight"] = 1 + d.g
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    fit = pf.feols("y ~ x", d, weights="weight")
+    ref = smf.wls("y ~ x", d, weights=d.weight).fit()
+    for extra in ({}, {"weight_benchmark": "precision"}, {"uncond": True}):
+        out = scpc(fit, d.iloc[::-1], row_id="id", **opts, **extra)
+        assert out.estimator == "wls"
+        np.testing.assert_allclose(
+            out.scpcstats, scpc(ref, d, **opts, **extra).scpcstats, atol=1e-11
+        )
+    for bad in (
+        pf.feols("y ~ x | g", d, weights="weight"),
+        pf.feols("y ~ x", d, weights="weight", weights_type="fweights"),
+    ):
+        with pytest.raises(ValueError, match="weight"):
+            scpc(bad, d, **opts)
+
+
+def test_pyfixest_unhashable_unused_column():
+    pf = pytest.importorskip("pyfixest")
+    d = fixture(40)
     unhash = pf.feols("y ~ x", d)
     d_list = d.copy()
     d_list["meta"] = [[i] for i in range(len(d))]
     out = scpc(unhash, d_list.iloc[::-1], coords_euclidean=["a", "b"], nthreads=1)
     assert out.n_obs == len(d)
+
+
+def test_spatial_fit_reuses_labeled_fitted_rows_and_dispatches_for_scpc_and_svp():
+    import spatial_spur as sp
+
+    d = fixture(48)
+    x = sm.add_constant(d[["x"]])
+    ref = sm.OLS(d.y, x).fit()
+    fit = sp.spatial_fit(ref.params, x, ref.resid, data=d)
+
+    class OtherOLS:
+        pass
+
+    @sp.as_spatial_fit.register(OtherOLS)
+    def convert(model):
+        return fit
+
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    expected = scpc(ref, d, **opts)
+    np.testing.assert_allclose(scpc(OtherOLS(), **opts).scpcstats, expected.scpcstats)
+    actual = sp.svptest(fit, d.iloc[::-1], q=4, **opts)
+    np.testing.assert_allclose(actual.statistic, sp.svptest(ref, d, q=4, **opts).statistic)
+    wls = sm.WLS(d.y, x, weights=d.id).fit()
+    wfit = sp.spatial_fit(wls.params, x, wls.resid, weights=d.id)
+    np.testing.assert_allclose(scpc(wfit, d, **opts).scpcstats, scpc(wls, d, **opts).scpcstats)
+    with pytest.raises(ValueError, match="unweighted"):
+        sp.svpscale(wfit, d, **opts)
+    d.sort_values("a", inplace=True, ignore_index=True)
+    np.testing.assert_array_equal(scpc(fit, **opts).scpcstats, expected.scpcstats)
+
+
+def test_spatial_fit_rejects_inconsistent_design_rows_weights_and_moments():
+    import spatial_spur as sp
+
+    d = fixture(48)
+    x = sm.add_constant(d[["x"]])
+    m = sm.OLS(d.y, x).fit()
+    with pytest.raises(ValueError, match="order|index"):
+        sp.spatial_fit(m.params, x, m.resid[::-1])
+    with pytest.raises(ValueError, match="names|columns"):
+        sp.spatial_fit(m.params[::-1], x, m.resid)
+    with pytest.raises(ValueError, match="normal equations"):
+        sp.spatial_fit(m.params, x, m.resid.to_numpy()[::-1])
+    with pytest.raises(ValueError, match="weights"):
+        sp.spatial_fit(m.params, x, m.resid, weights=-d.id)
+    with pytest.raises(ValueError, match="weighted"):
+        sp.spatial_fit(m.params, x, m.resid, weights=d.id, instruments=x)
+    with pytest.raises(ValueError, match="instrument"):
+        sp.spatial_fit(m.params, x, m.resid, instruments=x.iloc[:-1])
+    bad = d.copy()
+    bad["x"] = d.x.to_numpy()[::-1]
+    with pytest.raises(ValueError, match="disagree"):
+        sp.spatial_fit(m.params, x, m.resid, data=bad)
+    with pytest.raises(ValueError, match="disagree"):
+        sp.spatial_fit(m.params, x.to_numpy(), m.resid.to_numpy(), data=bad)
+    with pytest.raises(ValueError, match="disagree"):
+        sp.spatial_fit(m.params, x, m.resid, instruments=d[["w", "z"]], data=d.assign(z=-d.z))
+
+
+def test_spatial_fit_rejects_a_roundoff_only_first_stage():
+    from spatial_spur import spatial_fit
+
+    x = np.tile([1.0, -1.0], 20)[:, None]
+    with pytest.raises(ValueError, match="2SLS projection"):
+        spatial_fit([1.0], x, np.arange(40) - 19.5, instruments=np.ones_like(x))
+
+
+@pytest.mark.parametrize("iv", [False, True])
+def test_scpc_preserves_scaled_influences_with_extreme_slope_and_nuisance_units(iv):
+    from spatial_spur import spatial_fit
+
+    d = fixture(48)
+    x = np.column_stack([d.x + 2, d.x + d.w, np.ones(len(d))])
+    z = np.column_stack([d.x + d.z, d.w, np.ones(len(d))]) if iv else None
+    b, e, _, _ = regression(d.y.to_numpy(), x, z)
+    opts = {"coords": d[["a", "b"]].to_numpy(), "nthreads": 1}
+    base = spatial_fit(b, x, e, instruments=z)
+    for uncond in (False, True):
+        ref = scpc(base, uncond=uncond, **opts).scpcstats
+        # Lose the diagonal, or just a cross term with an unreported slope.
+        for units, k in (([1e170, 1, 1], 3), ([1e149, 1e185, 1], 1), ([1, 1e200, 1], 1)):
+            model = spatial_fit(b / units, x * units, e, instruments=z)
+            actual = scpc(model, uncond=uncond, ncoef=k, **opts).scpcstats
+            actual[:, [0, 1, 4, 5]] *= np.array(units[:k])[:, None]
+            np.testing.assert_allclose(actual, ref[:k], rtol=1e-9, atol=1e-11)
+    # A subnormal influence is unsafe only if that coefficient is requested.
+    units = [1, 1e200, 1]
+    tiny = spatial_fit(1e-122 * b / units, x * units, e * 1e-122, instruments=z)
+    scpc(tiny, ncoef=1, **opts)
+    with pytest.raises(ValueError, match="floating-point range"):
+        scpc(tiny, **opts)
+
+
+def test_linearmodels_iv_matches_independent_projection_and_rejects_other_estimators():
+    lm = pytest.importorskip("linearmodels")
+    import spatial_spur as sp
+
+    d = fixture(60).assign(const=1.0)
+    d["u"] += 1.7 * d.z
+    d.loc[d.index[3], "z"] = np.nan
+    args = d.y, d[["const", "x"]], d.u, d[["z", "w"]]
+    with pytest.warns(Warning, match="missing"):
+        m = lm.IV2SLS(*args).fit()
+    keep = d.dropna()
+    x = keep[["const", "x", "u"]]
+    z = keep[["const", "x", "z", "w"]]
+    b, e, influence, _ = regression(keep.y.to_numpy(), x.to_numpy(), z.to_numpy())
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    out = scpc(m, d.iloc[::-1], **opts)
+    assert out.estimator == "2sls" and out.observations.equals(keep.index)
+    np.testing.assert_allclose(out.scpcstats[:, 0], b, atol=1e-11)
+    se = np.linalg.norm(out.w[:, 1:].T @ (e[:, None] * influence), axis=0)
+    np.testing.assert_allclose(out.scpcstats[:, 1], se * np.sqrt(len(e) / out.q), atol=1e-11)
+    manual = sp.spatial_fit(b, x, e, instruments=z)
+    np.testing.assert_allclose(scpc(manual, d, **opts).scpcstats, out.scpcstats, atol=1e-11)
+    assert sp.svptest(m, d, q=4, **opts).estimator == "2sls"
+    args = keep.y, x[["const", "x"]], keep.u, keep.z
+    for bad in (lm.IV2SLS(*args), lm.IV2SLS(*args, weights=keep.id).fit(), lm.IVLIML(*args).fit()):
+        with pytest.raises(ValueError):
+            scpc(bad, d, **opts)
+    uniform = lm.IV2SLS(*args, weights=np.full(len(keep), 2.5)).fit()
+    np.testing.assert_allclose(
+        scpc(uniform, d, **opts).scpcstats, scpc(lm.IV2SLS(*args).fit(), d, **opts).scpcstats
+    )
+    # Empty IVData blocks carry a fresh RangeIndex even on a labelled sample.
+    plain = lm.IV2SLS(keep.y, keep.x, None, None).fit()
+    no_exog = lm.IV2SLS(keep.y, None, keep.u, keep.z).fit()
+    for result in (plain, no_exog):
+        check = scpc(result, d, **opts)
+        assert check.observations.equals(keep.index)
+        np.testing.assert_allclose(check.scpcstats[:, 0], result.params)
+
+
+def test_linearmodels_retains_explicit_panel_weights_after_normalization():
+    lm = pytest.importorskip("linearmodels")
+    import spatial_spur as sp
+
+    d = fixture(72).assign(t=np.arange(72) // 4).set_index(["g", "t"])
+    x = sm.add_constant(d[["x"]])
+    weights = np.full(len(d), 2.5)
+    opts = {"coords": d[["a", "b"]].to_numpy(), "nthreads": 1}
+    for cls in (lm.PooledOLS, lm.PanelOLS):
+        fit = cls(d.y, x, weights=weights).fit()
+        out = scpc(fit, weight_benchmark="raw", **opts)
+        assert out.estimator == "wls"
+        np.testing.assert_allclose(out.scpcstats, scpc(cls(d.y, x).fit(), **opts).scpcstats)
+        with pytest.raises(ValueError, match="unweighted"):
+            sp.svptest(fit, q=4, **opts)
+    with pytest.raises(ValueError, match="unweighted"):
+        sp.as_spatial_fit(lm.PanelOLS(d.y, x, entity_effects=True, weights=weights).fit())
+
+
+def test_linearmodels_panel_slopes_match_explicit_indicators_and_pooled_wls():
+    lm = pytest.importorskip("linearmodels")
+    import spatial_spur as sp
+
+    d = fixture(72).assign(t=np.arange(72) // 4).set_index(["g", "t"])
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    x = sm.add_constant(d[["x"]])
+    m = lm.PooledOLS(d.y, x, weights=d.id).fit()
+    ref = sm.WLS(d.y, x, weights=d.id).fit()
+    np.testing.assert_allclose(scpc(m, d, **opts).scpcstats, scpc(ref, d, **opts).scpcstats)
+    for time in (False, True):
+        panel = lm.PanelOLS(d.y, x, entity_effects=True, time_effects=time).fit()
+        fe = d.index.to_frame()[["g", "t"] if time else ["g"]]
+        indicators = pd.get_dummies(fe.astype(str), drop_first=True, dtype=float)
+        ref = sm.OLS(d.y, pd.concat([x, indicators], axis=1)).fit()
+        expected = scpc(ref, d, ncoef=2, **opts).scpcstats[1:]
+        out = scpc(panel, d.iloc[::-1], **opts)
+        assert out.coef_names == ("x",) and out.observations.equals(d.index)
+        np.testing.assert_allclose(out.scpcstats, expected, atol=1e-9)
+        manual = sp.spatial_fit(panel.params[["x"]], d[["x"]], panel.resids, fixed_effects=fe)
+        np.testing.assert_allclose(scpc(manual, d, **opts).scpcstats, expected, atol=1e-9)
+        with pytest.raises(ValueError, match="residuals.*fixed effects"):
+            sp.spatial_fit(
+                panel.params[["x"]], d[["x"]], d.y - panel.params.x * d.x, fixed_effects=fe
+            )
+    with pytest.raises(ValueError, match="weighted"):
+        scpc(lm.PanelOLS(d.y, x, entity_effects=True, weights=d.id).fit(), d, **opts)
+
+
+@pytest.mark.parametrize("time_effects", [False, True])
+def test_absorbed_outcome_roundoff_and_stale_residuals(time_effects):
+    lm = pytest.importorskip("linearmodels")
+    from spatial_spur import spatial_fit
+
+    d = fixture(72).assign(t=np.arange(72) // 4).set_index(["g", "t"])
+    x = sm.add_constant(d[["x"]])
+    effects = d.index.to_frame()[["g", "t"] if time_effects else ["g"]]
+    opts = {"coords": d[["a", "b"]].to_numpy(), "nthreads": 1}
+    level = 1e11
+    model = lm.PanelOLS(d.y + level, x, entity_effects=True, time_effects=time_effects).fit()
+    indicators = pd.get_dummies(effects.astype(str), drop_first=True, dtype=float)
+    ref = sm.OLS(d.y, pd.concat([x, indicators], axis=1)).fit()
+    expected = scpc(ref, ncoef=2, **opts).scpcstats[1]
+    np.testing.assert_allclose(scpc(model, **opts).scpcstats[0], expected, atol=2e-4)
+
+    def manual(u, scale):
+        return spatial_fit(
+            model.params[["x"]], d[["x"]], u, fixed_effects=effects, outcome_scale=scale
+        )
+
+    fit = manual(model.resids, (d.y + level).abs().max())
+    np.testing.assert_allclose(scpc(fit, **opts).scpcstats, scpc(model, **opts).scpcstats)
+    with pytest.raises(ValueError, match="residuals.*fixed effects"):
+        manual(model.resids + 0.5, 1e30)
+    with pytest.raises(ValueError, match="normal equations"):
+        manual(model.resids + fit.design[:, 0], 1e30)
+    with pytest.raises(ValueError, match="scale"):
+        manual(model.resids, -1)
+    for invalid in (np.bool_(True), np.complex128(1 + 2j)):
+        with pytest.raises(TypeError, match="outcome_scale"):
+            manual(model.resids, invalid)
+    with pytest.raises(ValueError, match="fixed_effects"):
+        spatial_fit(model.params, x, model.resids, outcome_scale=level)
+
+
+def test_panelols_sparse_solver_handles_a_large_absorbed_level():
+    lm = pytest.importorskip("linearmodels")
+    from spatial_spur import as_spatial_fit
+
+    rng = np.random.default_rng(0)
+    index = pd.MultiIndex.from_product([range(70), range(7)], names=["g", "t"])
+    x = pd.DataFrame({"const": 1.0, "x": rng.normal(size=len(index))}, index=index)
+    x = x[rng.random(len(x)) > 0.17]
+    y = 1.5 * x.x + rng.normal(size=len(x))
+    ref = lm.PanelOLS(y, x, entity_effects=True, time_effects=True).fit()
+    shifted = lm.PanelOLS(y + 1e11, x, entity_effects=True, time_effects=True).fit(use_lsmr=True)
+    fit = as_spatial_fit(shifted)
+    np.testing.assert_allclose(fit.estimates, [ref.params.x], atol=1e-4)
+
+
+def test_spatial_fit_unbalanced_effects_are_invariant_to_regressor_units():
+    pytest.importorskip("pyhdfe")
+    from spatial_spur import spatial_fit
+
+    d = fixture(88)
+    d = d[(d.g < 2) | (d.h > 6)]
+    ref = smf.ols("y ~ x + C(g) + C(h)", d).fit()
+    with pytest.raises(ValueError, match="absorbed|not separately identified"):
+        spatial_fit([ref.params.x, 0], d[["x", "h"]], ref.resid, fixed_effects=d[["g", "h"]])
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    target = scpc(ref, d, **opts).scpcstats[-1]
+    # Even if the group partition is unchanged, check every input before
+    # pandas can align a later Series to the first one's index.
+    for groups in (
+        {"g": d.g, "h": d.h.iloc[::-1]},
+        {"g": d.g.iloc[::-1], "h": d.h},
+        [d.g, d.h],
+        (row for _, row in d[["g", "h"]].iloc[::-1].iterrows()),
+    ):
+        with pytest.raises(ValueError, match="fixed_effects.*order"):
+            spatial_fit([ref.params.x], d[["x"]], ref.resid, fixed_effects=groups)
+    for groups in ({"g": d.g, "h": d.h}, d[["g", "h"]].to_numpy()):
+        fit = spatial_fit([ref.params.x], d[["x"]], ref.resid, fixed_effects=groups)
+        np.testing.assert_allclose(scpc(fit, d, **opts).scpcstats[0], target, atol=1e-9)
+    for scale in (1e-13, 1e12):
+        fit = spatial_fit(
+            [ref.params.x / scale], d[["x"]] * scale, ref.resid, fixed_effects=d[["g", "h"]]
+        )
+        result = scpc(fit, d[["a", "b"]], **opts).scpcstats[0]
+        np.testing.assert_allclose(result[1:4] * [scale, 1, 1], target[1:4], atol=1e-9)
+    # Combining these columns as floats would merge distinct group identifiers.
+    groups = d[["g", "h"]].assign(g=d.g + 2**56, h=d.h.astype(float))
+    fit = spatial_fit([ref.params.x], d[["x"]], ref.resid, fixed_effects=groups)
+    np.testing.assert_allclose(scpc(fit, d, **opts).scpcstats[0], target, atol=1e-9)
+
+    # A sparse cycle converges slowly. A fully absorbed column can have a
+    # remainder larger than 1e-8 even with a tight change tolerance.
+    i = np.arange(3 * 256)
+    g = i // 3
+    h = (g + (i % 3 == 0)) % 256
+    u = np.tile([0.0, 1, -1], 256)
+    with pytest.raises(ValueError, match="absorbed"):
+        spatial_fit([0], h[:, None], u, fixed_effects=np.c_[g, h])
+    x = u * (-1.0) ** g
+    with pytest.raises(ValueError, match="not separately identified"):
+        spatial_fit([0, 0], np.c_[x, x + h / 256], u, fixed_effects=np.c_[g, h])
 
 
 def test_native_build_info_matches_package_version():

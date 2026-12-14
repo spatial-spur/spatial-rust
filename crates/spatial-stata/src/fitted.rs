@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use spatial_core::distance::canonical_coordinates;
-use spatial_core::preparation::regression_scores_with_directions;
+use spatial_core::preparation::{fitted_regression, RegressionScores};
 use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
     WeightBenchmark, WlsInputs,
@@ -30,9 +30,7 @@ pub(crate) struct LoadedRegression {
     pub(crate) coords: Vec<f64>,
     pub(crate) membership: Option<Vec<usize>>,
     pub(crate) design: StataDesign,
-    pub(crate) scores: Vec<f64>,
-    pub(crate) bread: Vec<f64>,
-    pub(crate) direction_sq_sums: Vec<f64>,
+    pub(crate) regression: RegressionScores,
     pub(crate) estimates: Vec<f64>,
     pub(crate) residuals: Vec<f64>,
     pub(crate) weights: Option<Vec<f64>>,
@@ -124,27 +122,20 @@ pub(crate) fn load_fitted_regression(
     )?;
     let design = StataDesign::from_columns(n_obs, p, has_cons, endog, excluded, &x, &z_excl)?;
     let estimates = read_matrix_row(estimates_name, p)?;
-    let (scores, bread, direction_sq_sums) = if weights.is_some() {
+    let regression = if weights.is_some() {
         // WLS preparation, influence values, and weighted normal-equation verification
         // are consolidated inside `spatial_core::run_fitted_scpc`.
-        (Vec::new(), Vec::new(), Vec::new())
+        RegressionScores::default()
     } else {
-        let reg = regression_scores_with_directions(
+        fitted_regression(
             &design.x,
             &residuals,
-            p,
-            design.z.as_deref().map(|z| (z, design.z_cols)),
-        )
-        .map_err(format_core_error)?;
-        verify_normal_equations(
-            &reg.scores,
-            &residuals,
-            &design.x,
             &estimates,
-            endog > 0,
+            design.z.as_deref().map(|z| (z, design.z_cols)),
             y_scale_hint,
-        )?;
-        (reg.scores, reg.bread, reg.direction_sq_sums)
+            0.,
+        )
+        .map_err(format_core_error)?
     };
 
     Ok(LoadedRegression {
@@ -158,9 +149,7 @@ pub(crate) fn load_fitted_regression(
         coords,
         membership,
         design,
-        scores,
-        bread,
-        direction_sq_sums,
+        regression,
         estimates,
         residuals,
         weights,
@@ -170,20 +159,21 @@ pub(crate) fn load_fitted_regression(
 pub(crate) fn site_scores_subset(loaded: &LoadedRegression) -> Result<Vec<f64>, String> {
     let k = loaded.k;
     let p = loaded.p;
+    let scores = &loaded.regression.scores;
     let total = loaded
         .n_sites
         .checked_mul(k)
         .ok_or_else(|| "site score size overflow".to_string())?;
     let mut out = vec![0.0_f64; total];
     if let Some(ids) = &loaded.membership {
-        for (row, &g) in loaded.scores.chunks_exact(p).zip(ids) {
+        for (row, &g) in scores.chunks_exact(p).zip(ids) {
             let dst = &mut out[g * k..(g + 1) * k];
             for (d, &s) in dst.iter_mut().zip(&row[..k]) {
                 *d += s;
             }
         }
     } else {
-        for (dst, row) in out.chunks_exact_mut(k).zip(loaded.scores.chunks_exact(p)) {
+        for (dst, row) in out.chunks_exact_mut(k).zip(scores.chunks_exact(p)) {
             dst.copy_from_slice(&row[..k]);
         }
     }
@@ -244,9 +234,10 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
             bread: if wls.is_some() {
                 &[]
             } else {
-                &loaded.bread[..k * p]
+                &loaded.regression.bread[..k * p]
             },
-            scores: if wls.is_some() { &[] } else { &loaded.scores },
+            scores: &loaded.regression.scores,
+            bread_scales: &loaded.regression.bread_scales,
             design: Some(&loaded.design.x),
             design_cols: p,
             instruments: loaded.design.z.as_deref(),
@@ -323,56 +314,4 @@ fn write_f64(path: &str, values: &[f64]) -> std::io::Result<()> {
         writer.write_all(&value.to_le_bytes())?;
     }
     writer.flush()
-}
-
-/// Confirm the supplied unweighted observations still satisfy `direction' * u == 0`.
-pub(crate) fn verify_normal_equations(
-    scores: &[f64],
-    residuals: &[f64],
-    design_x: &[f64],
-    estimates: &[f64],
-    is_iv: bool,
-    y_scale_hint: f64,
-) -> Result<(), String> {
-    let p = estimates.len();
-    let y_hat_max = design_x
-        .chunks_exact(p)
-        .map(|row| {
-            row.iter()
-                .zip(estimates)
-                .map(|(x, b)| x * b)
-                .sum::<f64>()
-                .abs()
-        })
-        .fold(0.0_f64, f64::max);
-    let u_max = residuals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let y_scale = y_scale_hint.max(y_hat_max + u_max);
-    let n_root = (residuals.len() as f64).sqrt();
-    for j in 0..p {
-        let abs_x = || design_x.chunks_exact(p).map(|row| row[j].abs());
-        let d_l1 = if is_iv {
-            let x_max = abs_x().fold(0.0_f64, f64::max);
-            if x_max == 0.0 {
-                continue;
-            }
-            x_max * abs_x().map(|x| (x / x_max).powi(2)).sum::<f64>().sqrt() * n_root
-        } else {
-            abs_x().sum::<f64>()
-        };
-        if !d_l1.is_finite() || d_l1 == 0.0 {
-            continue;
-        }
-        let (sum, l1) = scores.chunks_exact(p).fold((0.0, 0.0), |(sum, l1), row| {
-            (sum + row[j], l1 + row[j].abs())
-        });
-        let mean_score = (sum / d_l1).abs();
-        let mean_abs_score = l1 / d_l1;
-        let tol = 1e-6 * mean_abs_score + 64.0 * f64::EPSILON * y_scale;
-        if mean_score > tol {
-            return Err(
-                "current observations no longer satisfy the fitted normal equations".into(),
-            );
-        }
-    }
-    Ok(())
 }

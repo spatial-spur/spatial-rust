@@ -3,8 +3,9 @@
 Spatial SPUR provides spatial correlation-robust inference (SCPC), spatial unit root
 diagnostics, half-life confidence sets, spatial coefficient variability testing and
 scale estimation (`svptest` / `svpscale`), and spatial transformations. One Rust
-engine implements methods version 0.8.0. Python, R, and Stata fit models in their
-own runtimes.
+engine implements methods version 0.9.0. Python, R, and Stata fit models in their
+own runtimes. The 0.9.0 features below are available from this checkout.
+The release links point to previously published packages.
 
 ## Installation
 
@@ -147,6 +148,62 @@ approximation seed.
 
 The [methods specification and support matrix][methods] describe the statistical
 scope, model requirements, geometry, and randomization.
+
+## Fitted regressions in 0.9.0
+
+Pass the fit directly to `scpc`, `svptest`, or `svpscale`. Weighted fits
+work with `scpc` only.
+
+| Model | Python | R | Stata |
+| --- | --- | --- | --- |
+| OLS | Statsmodels, PyFixest, linearmodels PooledOLS and PanelOLS | `lm`, `fixest::feols` | `regress` |
+| Plain WLS | Statsmodels, PyFixest analytic weights, weighted PooledOLS and PanelOLS without effects | `lm`, `fixest::feols` | `regress` with analytic or probability weights |
+| Ordinary unweighted 2SLS | PyFixest, linearmodels IV2SLS | `fixest::feols`, `ivreg` from ivreg or AER | `ivregress 2sls` |
+| Absorbed effects | PyFixest, PanelOLS entity and/or time effects | `fixest::feols` | one-way `areg` (SCPC requires `uncond`) |
+
+Python users can install the optional adapters from the checkout with
+`python -m pip install ".[pyfixest,linearmodels]"`. Both extras include
+`pyhdfe` for multiway PyFixest fits and PanelOLS effects. The generic
+`fixed_effects` option requires `pyhdfe` in Python or `fixest` in R, even for
+one effect. Keep the original fitting data intact until conversion. Use stable
+row labels or fitted-order `coords` when the saved regressors repeat.
+
+### Another regression package
+
+Supply the exact fitted rows, all estimated coefficients, raw design columns
+and structural residuals. The examples reuse the OLS fits above.
+
+```python
+from spatial_spur import as_spatial_fit, spatial_fit
+
+s = spatial_fit(fit.params, fit.model.exog, fit.resid, data=data)
+print(scpc(s, lon="lon", lat="lat"))
+```
+
+```r
+s <- spatial_fit(coef(fit), model.matrix(fit), fit$residuals, data = d)
+scpc(s, lon = "lon", lat = "lat")
+```
+
+When fixed effects absorb a large outcome level, rounding errors can remain
+in the residuals. With `fixed_effects`, you can pass `outcome_scale=max(abs(y))`
+using the original outcome on the fitted rows. PanelOLS supplies this value
+automatically. Both checks on the residuals retain a 1% relative cap.
+
+For another model class, register a Python function with
+`@as_spatial_fit.register(MyModel)` or implement the R S3 method
+`as_spatial_fit.MyModel`. Return `spatial_fit(...)` from the method.
+In Stata, save a named coefficient row vector and a double-precision residual
+variable, then run `spatial_fit if e(sample), coefficients(b) residuals(u)`.
+This replaces the active estimation results. See `help spatial_fit`.
+
+For 2SLS, give Python or R the full `instruments` matrix, including exogenous
+regressors. Stata takes `endogenous()` and the excluded `instruments()` only.
+Use strong instruments. For absorbed effects, Python and R take
+`fixed_effects` group IDs and raw slope columns without an intercept.
+For plain WLS, supply positive `weights` and unscaled regressors and errors.
+Frequency weights, weighted IV, weighted absorbed effects, offsets, robust
+losses and penalized fits are outside this interface.
 
 ## Performance and memory scaling (0.7.0)
 
@@ -295,7 +352,7 @@ The software is [MIT licensed][license]. The bundled example data carry
 [stata-unix-build]: https://github.com/spatial-spur/spatial-rust/blob/main/scripts/build_stata_bundle.sh
 [stata-windows-build]: https://github.com/spatial-spur/spatial-rust/blob/main/crates/spatial-stata/build_windows.ps1
 [build]: https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md
-[methods]: https://github.com/spatial-spur/spatial-rust/tree/main/spec/0.8.0
+[methods]: https://github.com/spatial-spur/spatial-rust/tree/main/spec/0.9.0
 [old-scpc-python]: https://github.com/spatial-spur/scpc-python/tree/83716a88de329d834b7b981d9bab7d58791b1633
 [old-spur-python]: https://github.com/spatial-spur/spur-python/tree/8c1a3b7b4f0151299f57d1283c2692cf92318ac5
 [old-scpcr]: https://github.com/spatial-spur/scpcR/tree/e6e451cafacdfc6337e3ba398efc3eaecdf9b350

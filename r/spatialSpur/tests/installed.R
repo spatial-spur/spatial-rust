@@ -36,6 +36,105 @@ assert_error(scpc(lm(y ~ x + offset(w), d), d, lon = "lon", lat = "lat"),
 assert_error(spurtest_i1resid(y ~ x + offset(w), d, lon = "lon", lat = "lat"),
              "does not support a regression offset")
 
+# All adapters must retain the fitted sample and the structural errors.
+as_spatial_fit.example_fit <- function(model) model$fit
+local({
+  sample <- d[!is.na(d$y), ]
+  x <- model.matrix(fit)
+  b <- coef(fit)
+  e <- fit$residuals
+  s <- spatial_fit(b, x, e, data = sample)
+  other <- structure(list(fit = s), class = "example_fit")
+  stopifnot(identical(scpc(s, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats,
+                      one$scpcstats),
+            identical(as_spatial_fit(other), s))
+  coords <- as.matrix(sample[c("lon", "lat")])
+  check <- function(m) scpc(m, coords = coords, geographic = TRUE, nthreads = 1L)$scpcstats
+  test <- function(m) svptest(m, coords = coords, geographic = TRUE, q = 4L, nthreads = 1L)
+  stopifnot(identical(check(other), one$scpcstats),
+            identical(test(other)$statistic, test(fit)$statistic))
+  units <- c(1, 1e170)
+  scaled <- spatial_fit(b / units, sweep(x, 2L, units, "*"), e)
+  stopifnot(max(abs(check(scaled)[, c("t", "p")] - check(s)[, c("t", "p")])) < 1e-9)
+  assert_error(spatial_fit(rev(b), x, e), "names")
+  assert_error(spatial_fit(b, x, rev(e)), "order")
+  assert_error(spatial_fit(b, x, unname(rev(e))), "normal equations")
+  assert_error(spatial_fit(b, x, e, weights = -sample$id), "positive")
+  assert_error(spatial_fit(b, x, e, weights = sample$id, instruments = x), "unweighted")
+  assert_error(spatial_fit(b, x, e, data = transform(sample, x = -x)), "disagree")
+  assert_error(spatial_fit(b, unname(x), unname(e), data = sample[nrow(sample):1L, ]), "disagree")
+  assert_error(spatial_fit(b, x, e, instruments = sample[c("w", "z")],
+                           data = transform(sample, z = -z)), "disagree")
+  assert_error(spatial_fit(1, matrix(rep(c(1, -1), 20)), 1:40 - 20.5,
+                           instruments = matrix(1, 40)), "2SLS projection")
+
+  if (requireNamespace("fixest", quietly = TRUE)) {
+    weighted <- fixest::feols(y ~ x, d, weights = ~id, demeaned = TRUE,
+                              data.save = TRUE, notes = FALSE)
+    ref <- lm(y ~ x, d, weights = id)
+    manual <- spatial_fit(coef(ref), model.matrix(ref), ref$residuals, weights = sample$id)
+    actual <- scpc(weighted, d[reorder, ], row_id = "id", lon = "lon", lat = "lat", nthreads = 1L)
+    stopifnot(identical(actual$observations, sample$id), actual$estimator == "wls",
+              max(abs(actual$scpcstats - check(ref))) < 1e-10,
+              max(abs(check(manual) - check(ref))) < 1e-10)
+    assert_error(test(weighted), "unweighted")
+    stale <- weighted
+    stale$data$x <- rev(stale$data$x)
+    assert_error(as_spatial_fit(stale), "disagree")
+    assert_error(check(fixest::feols(y ~ x | u ~ z, d, weights = ~id, demeaned = TRUE,
+                                    notes = FALSE)), "unweighted")
+    assert_error(check(fixest::feols(y ~ x | g, d, weights = ~id, demeaned = TRUE,
+                                    notes = FALSE)), "unweighted")
+    fe <- fixest::feols(y ~ x | g + h, sample, demeaned = TRUE, notes = FALSE)
+    groups <- sample[c("g", "h")]
+    absorbed <- spatial_fit(coef(fe), as.matrix(sample["x"]), fe$residuals,
+                            fixed_effects = groups)
+    stopifnot(max(abs(check(absorbed) - check(fe))) < 1e-8)
+    g <- setNames(groups$g, rownames(groups))
+    h <- setNames(groups$h, rownames(groups))
+    bad_g <- setNames(g, rev(names(g)))
+    for (bad in list(bad_g, list(g = as.matrix(bad_g)), list(g = g, h = rev(h)), list(g = rev(g), h = h))) {
+      assert_error(spatial_fit(coef(fe), sample["x"], fe$residuals, fixed_effects = bad), "order")
+    }
+    for (ok in list(list(g = g, h = h), unname(as.matrix(groups)))) {
+      s <- spatial_fit(coef(fe), sample["x"], fe$residuals, fixed_effects = ok)
+      stopifnot(max(abs(check(s) - check(fe))) < 1e-8)
+    }
+    assert_error(spatial_fit(c(coef(fe), h = 0), sample[c("x", "h")], fe$residuals,
+                             fixed_effects = groups), "absorbed|not separately identified")
+    assert_error(spatial_fit(coef(fe), as.matrix(sample["x"]), sample$y - sample$x * coef(fe),
+                             fixed_effects = groups), "residuals.*fixed effects")
+    shifted <- transform(sample, y = y + 1e11)
+    high <- fixest::feols(y ~ x | g, shifted, demeaned = TRUE)
+    manual_fe <- function(u, scale) {
+      spatial_fit(coef(high), sample["x"], u, fixed_effects = sample["g"], outcome_scale = scale)
+    }
+    actual <- manual_fe(high$residuals, max(abs(shifted$y)))
+    expected <- check(lm(y ~ x + factor(g), sample))["x", ]
+    stopifnot(max(abs(check(actual)["x", ] - expected)) < 2e-4)
+    assert_error(manual_fe(high$residuals + 0.5, 1e30), "residuals.*fixed effects")
+    assert_error(manual_fe(high$residuals + actual$x[, 1L], 1e30), "normal equations")
+    assert_error(manual_fe(high$residuals, -1), "scale")
+  }
+  if (requireNamespace("ivreg", quietly = TRUE)) {
+    iv <- ivreg::ivreg(y ~ x + u | x + z + w, data = d, na.action = na.exclude)
+    out <- scpc(iv, d[reorder, ], lon = "lon", lat = "lat", nthreads = 1L)
+    x <- model.matrix(~ x + u, sample)
+    z <- model.matrix(~ x + z + w, sample)
+    xhat <- qr.fitted(qr(z), x)
+    e <- sample$y - drop(x %*% coef(iv))
+    influence <- xhat %*% solve(crossprod(xhat))
+    se <- sqrt(out$n_sites / out$q * colSums(crossprod(out$W[, -1], influence * e)^2))
+    stopifnot(out$estimator == "2sls", identical(out$observations, rownames(sample)),
+              max(abs(out$scpcstats[, "se"] - se)) < 1e-10,
+              max(abs(check(spatial_fit(coef(iv), x, e, instruments = z)) - out$scpcstats)) < 1e-10,
+              test(iv)$estimator == "2sls")
+    assert_error(check(ivreg::ivreg(y ~ x + u | x + z, data = d, weights = id)), "unweighted")
+    robust <- ivreg::ivreg(y ~ x + u | x + z, data = d, method = "M")
+    assert_error(check(robust), "ordinary")
+  }
+})
+
 if (requireNamespace("fixest", quietly = TRUE)) {
   d$clipw <- pmax(quantile(d$w, .1), pmin(d$w, quantile(d$w, .9)))
   a <- fixest::feols(y ~ x + pmax(quantile(w, .1), pmin(w, quantile(w, .9))) | g + h,
@@ -555,8 +654,8 @@ stopifnot(
 
 # SVP stability test (svptest) and variation scale (svpscale)
 binfo <- spatial_build_info()
-stopifnot(identical(binfo$spec_version, "0.8.0"),
-          identical(binfo$scpc_api_version, 9L),
+stopifnot(identical(binfo$spec_version, "0.9.0"),
+          identical(binfo$scpc_api_version, 10L),
           identical(binfo$spur_api_version, 7L),
           identical(binfo$svp_api_version, 1L))
 

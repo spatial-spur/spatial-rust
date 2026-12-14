@@ -2,14 +2,17 @@
 
 import re
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import singledispatch
 from typing import Any
 
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 from statsmodels.regression.linear_model import OLS, WLS
+
+from . import _native
 
 FloatMatrix = NDArray[np.float64]
 RANK_TOLERANCE = 1e-10
@@ -21,14 +24,15 @@ class Fit:
     estimates: FloatMatrix
     design: FloatMatrix
     instruments: FloatMatrix | None
-    scores: FloatMatrix | None
-    bread: FloatMatrix | None
     labels: pd.Index | None
     frame: pd.DataFrame | None
     host: str
+    scores: FloatMatrix | None = None
+    bread: FloatMatrix | None = None
+    bread_scales: FloatMatrix | None = None
     fe_id: NDArray[np.int64] | None = None
     residualize: Callable[[FloatMatrix], FloatMatrix] | None = None
-    direction: FloatMatrix | None = None
+    direction_sq_sums: FloatMatrix | None = None
     weights: FloatMatrix | None = None
     residuals: FloatMatrix | None = None
     frame_covers_model: bool = False
@@ -131,12 +135,210 @@ def coefficient_bread(x: FloatMatrix, names: tuple[str, ...]) -> FloatMatrix:
     return bread
 
 
-def fitted_directions(x: FloatMatrix, z: FloatMatrix | None) -> FloatMatrix:
-    if z is None:
-        return x
-    u, _, _, _, rank = scaled_svd(z)
-    qz = u[:, :rank]
-    return qz @ (qz.T @ x)
+def _vector(values, size, name):
+    v = np.asarray(values)
+    if v.shape != (size,) or not is_real_numeric_dtype(v) or not np.isfinite(v).all():
+        raise ValueError(f"Fitted {name} must be a finite numeric vector of length {size}")
+    return v.astype(float, copy=True)
+
+
+def _linear_fit(
+    names,
+    coefficients,
+    design,
+    residuals,
+    *,
+    instruments=None,
+    weights=None,
+    fe_id=None,
+    residualize=None,
+    labels=None,
+    frame=None,
+    host="spatial_fit",
+    frame_covers_model=False,
+    outcome_scale=0.0,
+    max_fe_error=0.0,
+) -> Fit:
+    """One fitted-state check and score calculation for every host."""
+    x = numeric_matrix(design, "Fitted design", width=len(names)).copy()
+    b = _vector(coefficients, len(names), "coefficients")
+    e = _vector(residuals, len(x), "residuals")
+    if frame is not None and len(frame) != len(x):
+        raise ValueError("Stored estimation rows do not match the fitted design")
+    if labels is not None and len(labels) != len(x):
+        raise ValueError("Row labels do not match the fitted design")
+    if weights is not None:
+        if instruments is not None or fe_id is not None or residualize is not None:
+            raise ValueError("Only unweighted fits support instruments or absorbed fixed effects")
+        weights = _vector(weights, len(x), "weights")
+        if np.any(weights <= 0):
+            raise ValueError("SCPC regression weights must be finite and strictly positive")
+        # Rust prepares both WLS benchmarks from the unscaled design and errors.
+        prepared = {}
+    else:
+        if instruments is not None:
+            instruments = numeric_matrix(instruments, "Fitted instruments").copy()
+        prepared = _native.fitted_regression(x, e, b, instruments, outcome_scale, max_fe_error)
+    return Fit(
+        names,
+        b,
+        x,
+        instruments,
+        labels,
+        frame.copy() if frame is not None else None,
+        host,
+        weights=weights,
+        residuals=e,
+        fe_id=fe_id,
+        residualize=residualize,
+        frame_covers_model=frame_covers_model,
+        **prepared,
+    )
+
+
+def _within_transform(groups: pd.DataFrame, n: int):
+    """Use the same projection for generic designs and for spatial directions."""
+    try:
+        import pyhdfe
+    except ImportError as exc:
+        raise ImportError("Install pyhdfe to absorb fixed effects") from exc
+    if len(groups) != n or groups.empty:
+        raise ValueError("Fixed effects must identify a group for every fitted row")
+    fe = pyhdfe.create(
+        np.column_stack([factor_codes(col, "Fixed effect")[0] for _, col in groups.items()]),
+        drop_singletons=False,
+        compute_degrees=False,
+        options={"tol": 1e-13, "transform": "symmetric", "acceleration": "cg"}
+        if groups.shape[1] > 1
+        else None,
+    )
+
+    def residualize(values, *, design=False):
+        # pyhdfe uses an absolute tolerance, including on spatial directions.
+        scale = np.max(np.abs(values), axis=0)
+        scale[scale == 0] = 1
+        within = fe.residualize(values / scale)
+        if design:
+            # Equilibration must not amplify iterative error into an identified column.
+            size = np.max(np.abs(within), axis=0)
+            if np.any(size <= RANK_TOLERANCE) or np.any(
+                np.max(np.abs(residualize(within) - within), axis=0) > 1e-7 * size
+            ):
+                raise ValueError(
+                    "Omit absorbed or numerically unresolved design and instrument columns"
+                )
+        return within * scale
+
+    return residualize
+
+
+def spatial_fit(
+    coefficients,
+    design,
+    residuals,
+    *,
+    instruments=None,
+    weights=None,
+    fixed_effects=None,
+    data=None,
+    outcome_scale=None,
+) -> Fit:
+    """Describe a fitted OLS, WLS or ordinary 2SLS model without refitting it.
+
+    Pass the actual fitted rows, structural residuals and unweighted design, including
+    the intercept if estimated. For 2SLS supply the full instrument matrix (including
+    exogenous columns). For absorbed effects supply only slopes and one categorical
+    ID column per effect (requires pyhdfe). If a large level was absorbed,
+    outcome_scale can supply max(abs(y)) on the fitted rows for roundoff checks.
+    Analytic weights require plain WLS.
+    All pandas row labels must agree. Use data for optional fitted-row metadata,
+    e.g. coordinates.
+    """
+    if data is not None and (not isinstance(data, pd.DataFrame) or not data.columns.is_unique):
+        raise ValueError("data must be a DataFrame with unique column names")
+    # A DataFrame constructor can silently align the Series in a mapping.
+    # Check each column first, retaining positional semantics for plain arrays.
+    if isinstance(fixed_effects, Iterator):
+        fixed_effects = list(fixed_effects)
+    if isinstance(fixed_effects, Mapping):
+        fixed_effects = {
+            key: pd.Series(col) if isinstance(col, Mapping) else col
+            for key, col in fixed_effects.items()
+        }
+        groups = fixed_effects.values()
+    elif isinstance(fixed_effects, Sequence) and any(
+        isinstance(col, pd.Series) for col in fixed_effects
+    ):
+        raise ValueError("Supply fixed_effects as named columns in fitted row order")
+    else:
+        groups = (fixed_effects,)
+    labels = None
+    for name, v in (
+        ("design", design),
+        ("residuals", residuals),
+        ("instruments", instruments),
+        ("weights", weights),
+        *(("fixed_effects", col) for col in groups),
+        ("data", data),
+    ):
+        if isinstance(v, (pd.DataFrame, pd.Series)):
+            if labels is not None and not _lossless_index_equal(labels, v.index):
+                raise ValueError(f"{name} index does not match fitted row order")
+            labels = v.index
+    x = numeric_matrix(design, "Fitted design")
+    names = design.columns if isinstance(design, pd.DataFrame) else None
+    if isinstance(coefficients, pd.Series):
+        if names is not None and not names.equals(coefficients.index):
+            raise ValueError("Coefficient names must match the design columns in order")
+        names = coefficients.index
+        if not isinstance(design, pd.DataFrame):
+            design = pd.DataFrame(x, columns=names, index=labels)
+    if names is not None and any(_is_missing_label(name) for name in names):
+        raise ValueError("Fitted coefficient names must be present")
+    names = (
+        tuple(map(str, names))
+        if names is not None
+        else tuple(f"x{i + 1}" for i in range(x.shape[1]))
+    )
+    if not all(names) or len(set(names)) != len(names):
+        raise ValueError("Fitted coefficient names must be unique and nonempty")
+    frame = design if data is None and isinstance(design, pd.DataFrame) else data
+    for matrix in (design, instruments):
+        if data is not None and isinstance(matrix, pd.DataFrame):
+            common = matrix.columns.intersection(data.columns)
+            if not matrix.columns.is_unique or not _same_rows(matrix[common], data[common]):
+                raise ValueError("Fitted design and data disagree")
+    if instruments is not None:
+        instruments = numeric_matrix(instruments, "Fitted instruments")
+    residualize = None
+    max_fe_error = 0.0
+    if outcome_scale is not None:
+        if fixed_effects is None:
+            raise ValueError("outcome_scale requires fixed_effects")
+        if not np.isscalar(outcome_scale) or not is_real_numeric_dtype(np.asarray(outcome_scale)):
+            raise TypeError("outcome_scale must be a real number")
+    if fixed_effects is not None:
+        if weights is not None:
+            raise ValueError("Absorbed fixed effects require unweighted regression")
+        residualize = _within_transform(pd.DataFrame(fixed_effects), len(x))
+        u = _vector(residuals, len(x), "residuals")[:, None]
+        max_fe_error = np.max(np.abs(residualize(u) - u))
+        x = residualize(x, design=True)
+        if instruments is not None:
+            instruments = residualize(instruments, design=True)
+    return _linear_fit(
+        names,
+        coefficients,
+        x,
+        residuals,
+        instruments=instruments,
+        weights=weights,
+        residualize=residualize,
+        outcome_scale=0.0 if outcome_scale is None else outcome_scale,
+        max_fe_error=max_fe_error,
+        labels=labels,
+        frame=frame,
+    )
 
 
 def _extract_statsmodels(model) -> Fit:
@@ -157,37 +359,12 @@ def _extract_statsmodels(model) -> Fit:
     names = tuple(base.exog_names)
     if not names:
         raise ValueError("SCPC requires at least one fitted regressor")
-    x = numeric_matrix(base.exog, "Fitted design", width=len(names))
-    params = np.asarray(model.params, dtype=float)
-    if params.ndim != 1 or len(params) != len(names) or not np.isfinite(params).all():
-        raise ValueError("Fitted coefficients must be finite")
-    residuals = np.asarray(model.resid, dtype=float)
-    if residuals.ndim != 1 or len(residuals) != len(x) or not np.isfinite(residuals).all():
-        raise ValueError("Fitted residuals must be finite")
-    bread: FloatMatrix | None = None
-    scores: FloatMatrix | None = None
-    weights_out: FloatMatrix | None = None
-    residuals_out: FloatMatrix | None = None
-    if is_wls:
-        raw_weights = getattr(base, "weights", None)
-        if raw_weights is None:
-            raise ValueError("SCPC WLS regression is missing observation weights")
-        w_raw = np.asarray(raw_weights)
-        if not is_real_numeric_dtype(w_raw):
-            raise ValueError("SCPC regression weights must be real numeric values")
-        w = w_raw.astype(float, copy=False)
-        if w.ndim == 0:
-            w = np.full(len(x), float(w), dtype=float)
-        if w.ndim != 1 or len(w) != len(x) or not np.isfinite(w).all() or not np.all(w > 0.0):
-            raise ValueError("SCPC regression weights must be finite and strictly positive")
-        weights_out = w
-        residuals_out = residuals
-    else:
-        weights = getattr(base, "weights", None)
-        if weights is not None and not np.all(np.asarray(weights) == 1.0):
-            raise ValueError("SCPC requires unweighted regression")
-        bread = coefficient_bread(x, names)
-        scores = x * residuals[:, None]
+    weights = getattr(base, "weights", None)
+    if is_wls and weights is None:
+        raise ValueError("SCPC WLS regression is missing observation weights")
+    if not is_wls and weights is not None and not np.all(np.asarray(weights) == 1.0):
+        raise ValueError("SCPC requires unweighted regression")
+    x = base.exog
     # A dropped direction can be spread over many small entries. Check the full
     # identity error in column-scaled units to avoid dependence on regressor units.
     pw = getattr(base, "pinv_wexog", None)
@@ -203,10 +380,13 @@ def _extract_statsmodels(model) -> Fit:
     if not identified and wx is not None and hasattr(base, "effects"):
         try:
             r = np.linalg.qr(wx, mode="r")
-            identified = np.array_equal(params, np.linalg.solve(r, base.effects))
+            identified = np.array_equal(model.params, np.linalg.solve(r, base.effects))
         except np.linalg.LinAlgError:
             pass
     if not identified:
+        if not is_wls:
+            # Preserve the names of aliased regressors when X itself is singular.
+            coefficient_bread(x, names)
         raise ValueError(
             "Fitted coefficients are not separately identified (rank-deficient host fit)"
         )
@@ -234,19 +414,15 @@ def _extract_statsmodels(model) -> Fit:
         frame = frame.loc[labels]
     else:
         frame = None
-    return Fit(
+    return _linear_fit(
         names,
-        params,
+        model.params,
         x,
-        None,
-        scores,
-        bread,
-        labels,
-        frame,
-        "statsmodels",
-        direction=x,
-        weights=weights_out,
-        residuals=residuals_out,
+        model.resid,
+        weights=weights if is_wls else None,
+        labels=labels,
+        frame=frame,
+        host="statsmodels",
         frame_covers_model=frame_covers_model,
     )
 
@@ -255,7 +431,7 @@ def _extract_pyfixest(model) -> Fit:
     # PyFixest stores the exact within-transformed second-stage matrices. Its
     # separately exposed first-stage fit can be evaluated on a different sample.
     if getattr(model, "_method", None) != "feols" or type(model).__name__ not in {"Feols", "Feiv"}:
-        raise ValueError("SCPC accepts one unweighted PyFixest feols() or ordinary 2SLS fit")
+        raise ValueError("SCPC accepts one PyFixest feols() or ordinary 2SLS fit")
     fml = str(getattr(model, "_fml", "") or "")
     fml_parts = fml.split("|")
     if (
@@ -268,28 +444,17 @@ def _extract_pyfixest(model) -> Fit:
         len(fml_parts) >= 2 and "[" in fml_parts[1]
     ):
         raise ValueError("SCPC does not support varying-slope absorbed effects")
-    weights = getattr(model, "_weights", None)
-    if (
-        getattr(model, "_weights_name", None) is not None
-        or getattr(model, "_has_weights", False)
-        or (weights is not None and not np.all(np.asarray(weights) == 1))
-    ):
-        raise ValueError("SCPC requires unweighted regression")
     if getattr(model, "_lean", False) or not getattr(model, "_store_data", False):
         raise ValueError("Fit PyFixest with lean=False and store_data=True")
     names = tuple(map(str, model._coefnames))
-    if not names:
-        raise ValueError("SCPC requires at least one fitted regressor")
-    x = numeric_matrix(model._X, "Stored PyFixest design", width=len(names))
-    z = numeric_matrix(model._Z, "Stored PyFixest instruments") if model._is_iv else None
-    direction = fitted_directions(x, z)
-    bread = coefficient_bread(direction, names)
-    residuals = np.asarray(model._u_hat, dtype=float).ravel()
-    if len(residuals) != len(x):
-        raise ValueError("Stored PyFixest residuals do not match the fitted design")
-    frame = model._data
-    if not isinstance(frame, pd.DataFrame) or len(frame) != len(x):
-        raise ValueError("Stored PyFixest estimation rows do not match the fit")
+    weights = None
+    x = model._X
+    if model._has_weights:
+        if model._weights_type != "aweights" or model._has_fixef or model._is_iv:
+            raise ValueError("PyFixest weights require plain WLS with analytic weights")
+        # _X and _u_hat already contain sqrt(w). The core applies it exactly once.
+        weights = model._weights.ravel()
+        x = model._X_untransformed
     fe_id = None
     residualize = None
     if model._has_fixef:
@@ -297,56 +462,79 @@ def _extract_pyfixest(model) -> Fit:
         if groups.shape[1] == 1:
             fe_id, _ = factor_codes(groups.iloc[:, 0], "Fitted fixed effect")
         else:
-            fe_raw = groups.to_numpy()
-            if not np.issubdtype(fe_raw.dtype, np.integer) and (
-                not np.all(np.isfinite(fe_raw)) or not np.all(np.equal(fe_raw, np.trunc(fe_raw)))
-            ):
-                raise ValueError("PyFixest fixed-effect group codes must be finite integers")
-            if np.any(fe_raw < 0):
-                raise ValueError("PyFixest fixed-effect group codes must be non-negative")
-            fe = np.ascontiguousarray(fe_raw, dtype=np.uintp)
-            weights = np.ones(len(x))
-            demean = model._demean_func
-            tol = min(1e-10, model._fixef_tol)
-            maxiter = model._fixef_maxiter
+            residualize = _within_transform(groups, len(x))
 
-            def residualize(values):
-                output, success = demean(
-                    x=values,
-                    flist=fe,
-                    weights=weights,
-                    tol=tol,
-                    maxiter=maxiter,
-                )
-                if not success:
-                    raise ValueError(
-                        "PyFixest did not converge while projecting spatial directions"
-                    )
-                return output
-
-    return Fit(
+    return _linear_fit(
         names,
-        np.asarray(model._beta_hat).ravel(),
+        model._beta_hat.ravel(),
         x,
-        z,
-        direction * residuals[:, None],
-        bread,
-        None,
-        frame,
-        "pyfixest",
-        fe_id,
-        residualize,
-        direction,
+        model.resid(),
+        instruments=model._Z if model._is_iv else None,
+        weights=weights,
+        frame=model._data,
+        host="pyfixest",
+        fe_id=fe_id,
+        residualize=residualize,
     )
 
 
-def extract_fit(model) -> Fit:
+def _extract_linearmodels(model) -> Fit:
+    from linearmodels import IV2SLS, PanelOLS, PooledOLS
+
+    m = model.model
+    effects = z = None
+    b = model.params
+    if type(m) is IV2SLS:
+        # IVData uses positional rows, including RangeIndex placeholders for absent blocks.
+        x = pd.DataFrame(
+            np.column_stack((m.exog.ndarray, m.endog.ndarray)),
+            columns=b.index,
+            index=model.resids.index,
+        )
+        if m.endog.shape[1]:
+            z = np.column_stack((m.exog.ndarray, m.instruments.ndarray))
+        w = m.weights.ndarray.ravel()
+    elif type(m) in (PooledOLS, PanelOLS):
+        x = m.exog.dataframe
+        w = m.weights.dataframe.iloc[:, 0]
+        if type(m) is PanelOLS:
+            if m.other_effects:
+                raise ValueError("PanelOLS supports entity and time effects only")
+            levels = [i for i, on in enumerate((m.entity_effects, m.time_effects)) if on]
+            if levels:
+                effects = x.index.to_frame(index=True).iloc[:, levels]
+                # A panel intercept depends on the normalization of the absorbed effects.
+                x = x.loc[:, x.nunique() > 1]
+                b = b.loc[x.columns]
+    else:
+        raise ValueError("Only linearmodels IV2SLS, PooledOLS and PanelOLS are supported")
+    # Only panel models retain the explicit weight flag. IV2SLS stores normalized values.
+    if not getattr(m, "_is_weighted", False) and (w == 1).all():
+        w = None
+    return spatial_fit(
+        b,
+        x,
+        model.resids,
+        instruments=z,
+        fixed_effects=effects,
+        outcome_scale=np.max(np.abs(m.dependent.values2d)) if effects is not None else None,
+        weights=w,
+    )
+
+
+@singledispatch
+def as_spatial_fit(model) -> Fit:
+    """Convert a fitted model. Register new classes with a function returning spatial_fit(...)."""
+    if isinstance(model, Fit):
+        return model
     if type(getattr(model, "model", None)) in (OLS, WLS) and hasattr(model, "resid"):
         return _extract_statsmodels(model)
     if type(model).__module__.startswith("pyfixest."):
         return _extract_pyfixest(model)
+    if type(model).__module__.startswith("linearmodels.") and hasattr(model, "params"):
+        return _extract_linearmodels(model)
     raise ValueError(
-        "SCPC supports Statsmodels OLS or WLS and unweighted PyFixest OLS or ordinary 2SLS"
+        "Supply a spatial_fit, Statsmodels OLS or WLS, PyFixest feols, or a supported linearmodels fit"
     )
 
 
@@ -357,7 +545,7 @@ def _has_missing_labels(labels: pd.Index) -> bool:
 
 
 def _lossless_index_equal(left: pd.Index, right: pd.Index) -> bool:
-    if not left.equals(right):
+    if left.nlevels != right.nlevels or not left.equals(right):
         return False
     pairs = (
         zip(

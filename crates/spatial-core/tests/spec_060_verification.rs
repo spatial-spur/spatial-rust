@@ -156,6 +156,7 @@ fn scpc_ols(
             n_scores,
             coefficients: &coef[1..],
             bread: &bread[n_scores..],
+            bread_scales: &[],
             scores: &scores,
             design,
             design_cols: usize::from(design.is_some()) * n_scores,
@@ -843,6 +844,7 @@ fn v02_colocation_rejects_an_unresolved_perturbed_score_direction() {
         n_scores: 2,
         coefficients: &coef[1..2],
         bread: &bread[2..4],
+        bread_scales: &[],
         scores: &scores,
         design: Some(&x),
         design_cols: 2,
@@ -906,6 +908,7 @@ fn fitted_scpc_checks_fixed_effect_ids_with_stored_within_designs() {
                 n_scores: 1,
                 coefficients: &[0.25],
                 bread: &[1.0],
+                bread_scales: &[],
                 scores: &design,
                 design: Some(&design),
                 design_cols: 1,
@@ -1695,7 +1698,7 @@ fn v11_release_benchmarks_scpc_i0_transforms() {
 
 #[test]
 fn regression_fixes_version_short_halflife_point_null_cache_and_unconditional_fe() {
-    assert_eq!(SPEC_VERSION, "0.8.0");
+    assert_eq!(SPEC_VERSION, "0.9.0");
     let coords: Vec<f64> = (0..16).map(|i| (i as f64) / 15.0).collect();
     let y: Vec<f64> = coords.iter().map(|&s| s + 0.3 * (6.0 * s).cos()).collect();
     let draws = HalfLifeDraws::Seeded { seed: 77, b: 99 };

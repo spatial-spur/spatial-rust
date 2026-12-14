@@ -13,7 +13,7 @@ from numpy.typing import ArrayLike
 from . import _native
 from ._model import (
     FloatMatrix,
-    extract_fit,
+    as_spatial_fit,
     prepare_fit_sites,
     resolve_geometry_method,
 )
@@ -296,7 +296,7 @@ def scpc(
     geographic = bool(geographic)
     landmarks = integer(landmarks, "landmarks", 2)
     landmark_samples = integer(landmark_samples, "landmark_samples", 1)
-    fit = extract_fit(model)
+    fit = as_spatial_fit(model)
     if fit.weights is not None:
         estimator = "wls"
     elif fit.instruments is None:
@@ -346,6 +346,7 @@ def scpc(
         None if is_wls else fit.bread[:k],
         None if is_wls else fit.scores,
         avc,
+        bread_scales=fit.bread_scales,
         inference=procedure,
         method=method,
         design=fit.design if (conditional or is_wls) else None,
