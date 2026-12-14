@@ -1,28 +1,34 @@
 # Spatial SPUR
 
-Spatial SPUR provides spatial correlation-robust inference (SCPC), spatial unit root
-diagnostics, half-life confidence sets, spatial coefficient variability testing and
-scale estimation (`svptest` / `svpscale`), and spatial transformations. One Rust
-engine implements methods version 0.9.0. Python, R, and Stata fit models in their
-own runtimes. The 0.9.0 features below are available from this checkout.
-The release links point to previously published packages.
+Fit a regression in Python, R or Stata and use Spatial SPUR for spatial
+correlation-robust inference (SCPC), spatial unit root diagnostics, half-life
+confidence sets, coefficient variability tests and spatial transformations.
+All three packages use the same Rust implementation.
+
+[Version 0.9.0][release] adds a common `spatial_fit` interface for models
+you have already estimated and expands support for weighted least squares,
+instrumental variables and fixed effects. See the [supported models](#fitted-regressions-in-090)
+or follow the [worked example in all three languages][guide].
 
 ## Installation
 
 ### Python
 
-Use CPython 3.11 or newer. The prebuilt wheels include the native library—no Rust
-toolchain is needed.
+Use CPython 3.11 or newer. The wheels include the native library.
 
 ```sh
-python -m pip install spatial-spur --extra-index-url https://spatial-spur.github.io/wheels/
-python -c "from spatial_spur import scpc, spur"
+python -m pip install "spatial-spur==0.9.0" --extra-index-url https://spatial-spur.github.io/wheels/
+python -c "import spatial_spur as sp; print(sp.__version__)"
 ```
 
-To install the optional PyFixest support, run
-`python -m pip install "spatial-spur[pyfixest]" --extra-index-url https://spatial-spur.github.io/wheels/`.
-On Intel Macs, that extra requires Python 3.11–3.13. You can also download a
-platform wheel or source archive directly from the [0.7.0 GitHub release][release]:
+Statsmodels is included. For PyFixest and linearmodels, install either extra
+or both. On Intel Macs the PyFixest extra requires Python 3.11–3.13.
+
+```sh
+python -m pip install "spatial-spur[pyfixest,linearmodels]==0.9.0" --extra-index-url https://spatial-spur.github.io/wheels/
+```
+
+The [0.9.0 release][release] also provides direct downloads for
 [macOS ARM64][wheel-mac-arm], [macOS Intel][wheel-mac-intel],
 [Linux ARM64][wheel-linux-arm], [Linux x86-64][wheel-linux-x64],
 [Windows x64][wheel-windows-x64], or [Python source][python-source] (source builds
@@ -30,33 +36,34 @@ require Cargo and Rust 1.93 or newer).
 
 ### R
 
-Use R 4.2 or newer. Install prebuilt macOS and Windows binaries from R-universe
-(no Rust toolchain needed):
+Use R 4.2 or newer. R-universe provides macOS and Windows binaries.
 
 ```r
-install.packages("spatialSpur", repos = c("https://spatial-spur.r-universe.dev", "https://cloud.r-project.org"))
+install.packages("spatialSpur", repos = c(
+  "https://spatial-spur.r-universe.dev", "https://cloud.r-project.org"
+))
 library(spatialSpur)
+packageVersion("spatialSpur")
 ```
 
-Or compile offline from [the vendored R source archive][r-source] (requires Cargo,
-Rust 1.93 or newer, and R's compilation tools; on Windows use
+To build from source, download the [vendored R archive][r-source].
+You need Cargo, Rust 1.93 or newer and R's compilation tools. On Windows use
 [Rtools](https://cran.r-project.org/bin/windows/Rtools/) and
 `rustup target add x86_64-pc-windows-gnu` for x64 or `aarch64-pc-windows-gnullvm`
-for ARM64):
+for ARM64.
 
 ```sh
-R CMD INSTALL spatialSpur_0.7.0.tar.gz
+R CMD INSTALL spatialSpur_0.9.0.tar.gz
 ```
 
 ### Stata
 
-Use Stata 16 or newer on macOS (Apple Silicon or Intel), Windows (x64; untested in
-Stata), or Linux (x86-64; untested in Stata). Stata selects the matching native
-plugin automatically:
+Use Stata 16 or newer. In a fresh session, install the package and check
+that the native plugin reports specification 0.9.0.
 
 ```stata
 net install spatial_spur, from("https://spatial-spur.github.io/stata") replace
-which spur
+scpc, capabilities
 ```
 
 For offline installation, download the [Apple Silicon bundle][stata-arm],
@@ -110,10 +117,12 @@ p$transformed
 
 ### Stata
 
-Given a dataset containing coordinates and regression variables, put the
-latitude in `s_1` and the longitude in `s_2`.
+Start with an empty dataset. With `latlong`, latitude goes in `s_1` and
+longitude in `s_2`.
 
 ```stata
+import delimited "https://raw.githubusercontent.com/spatial-spur/spatial-rust/v0.9.0/python/spatial_spur/data/chetty.csv", varnames(1) asdouble
+drop if inlist(state, "AK", "HI") | missing(am, fracblack, lat, lon)
 generate double s_1 = lat
 generate double s_2 = lon
 regress am fracblack
@@ -161,9 +170,8 @@ work with `scpc` only.
 | Ordinary unweighted 2SLS | PyFixest, linearmodels IV2SLS | `fixest::feols`, `ivreg` from ivreg or AER | `ivregress 2sls` |
 | Absorbed effects | PyFixest, PanelOLS entity and/or time effects | `fixest::feols` | one-way `areg` (SCPC requires `uncond`) |
 
-Python users can install the optional adapters from the checkout with
-`python -m pip install ".[pyfixest,linearmodels]"`. Both extras include
-`pyhdfe` for multiway PyFixest fits and PanelOLS effects. The generic
+Both [Python extras](#python) include `pyhdfe` for multiway PyFixest fits
+and PanelOLS effects. The generic
 `fixed_effects` option requires `pyhdfe` in Python or `fixest` in R, even for
 one effect. Keep the original fitting data intact until conversion. Use stable
 row labels or fitted-order `coords` when the saved regressors repeat.
@@ -337,18 +345,19 @@ from the workbook in the Müller and Watson (2024) replication materials.
 The software is [MIT licensed][license]. The bundled example data carry
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Data notices][data-notices]
 
-[release]: https://github.com/spatial-spur/spatial-rust/releases/tag/v0.7.0
-[wheel-mac-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-macosx_11_0_arm64.whl
-[wheel-mac-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-macosx_10_12_x86_64.whl
-[wheel-linux-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-manylinux_2_28_aarch64.whl
-[wheel-linux-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-manylinux_2_28_x86_64.whl
-[wheel-windows-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0-cp311-abi3-win_amd64.whl
-[python-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial_spur-0.7.0.tar.gz
-[r-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatialSpur_0.7.0.tar.gz
-[stata-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-macos-arm64.zip
-[stata-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-macos-x86_64.zip
-[stata-win]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-windows-x86_64.zip
-[stata-linux]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.7.0/spatial-spur-stata-linux-x86_64.zip
+[guide]: https://spatial-spur.github.io/spatial-spur/
+[release]: https://github.com/spatial-spur/spatial-rust/releases/tag/v0.9.0
+[wheel-mac-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial_spur-0.9.0-cp311-abi3-macosx_11_0_arm64.whl
+[wheel-mac-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial_spur-0.9.0-cp311-abi3-macosx_10_12_x86_64.whl
+[wheel-linux-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial_spur-0.9.0-cp311-abi3-manylinux_2_28_aarch64.whl
+[wheel-linux-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial_spur-0.9.0-cp311-abi3-manylinux_2_28_x86_64.whl
+[wheel-windows-x64]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial_spur-0.9.0-cp311-abi3-win_amd64.whl
+[python-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial_spur-0.9.0.tar.gz
+[r-source]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatialSpur_0.9.0.tar.gz
+[stata-arm]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial-spur-stata-macos-arm64.zip
+[stata-intel]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial-spur-stata-macos-x86_64.zip
+[stata-win]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial-spur-stata-windows-x86_64.zip
+[stata-linux]: https://github.com/spatial-spur/spatial-rust/releases/download/v0.9.0/spatial-spur-stata-linux-x86_64.zip
 [stata-unix-build]: https://github.com/spatial-spur/spatial-rust/blob/main/scripts/build_stata_bundle.sh
 [stata-windows-build]: https://github.com/spatial-spur/spatial-rust/blob/main/crates/spatial-stata/build_windows.ps1
 [build]: https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md
