@@ -196,10 +196,12 @@ def _extract_statsmodels(model) -> Fit:
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             error = (pw * scale[:, None]) @ (wx / scale) - np.eye(len(names))
             identified = np.linalg.norm(error) <= 1e-2
-    # Statsmodels caches QR factors on the model even for older pinv results.
-    if not identified and hasattr(base, "effects") and hasattr(base, "exog_R"):
+    # Statsmodels 0.15 no longer stores R. The model can be shared by QR and
+    # pinv results, so check that the QR solve reproduces this result's coefficients.
+    if not identified and wx is not None and hasattr(base, "effects"):
         try:
-            identified = np.array_equal(params, np.linalg.solve(base.exog_R, base.effects))
+            r = np.linalg.qr(wx, mode="r")
+            identified = np.array_equal(params, np.linalg.solve(r, base.effects))
         except np.linalg.LinAlgError:
             pass
     if not identified:
