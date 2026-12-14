@@ -96,7 +96,7 @@ jobs:
       - name: Run tests from an installed wheel with current dependencies
         run: |
           wheel=$(find "$GITHUB_WORKSPACE/dist" -name '*.whl' -print -quit)
-          python -m pip install "$wheel[test,pyfixest]"
+          python -m pip install "$wheel[test,pyfixest,linearmodels]"
           cd "$RUNNER_TEMP"
           python -m pytest -q "$GITHUB_WORKSPACE/tests/python"
       - name: Run tests with minimum supported Statsmodels floor

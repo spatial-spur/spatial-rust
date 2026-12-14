@@ -35,8 +35,10 @@ license-files = ["LICENSE", "crates/spatial-py/THIRD_PARTY_NOTICES.txt", "python
 Repository = "https://github.com/spatial-spur/spatial-rust"
 
 [project.optional-dependencies]
+linearmodels = ["linearmodels>=7,<8", "pyhdfe>=0.2"]
 pyfixest = [
   "pyfixest>=0.50.1,<0.51",
+  "pyhdfe>=0.2",
   "formulaic>=1.2.1,<1.2.2",
   # Numba 0.62.x is the last release with Intel macOS wheels.
   "numba<0.63; sys_platform == 'darwin' and platform_machine == 'x86_64'",
