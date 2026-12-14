@@ -143,6 +143,10 @@ jobs:
 
   r-source:
     needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        r: [release, devel]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -154,6 +158,8 @@ jobs:
         with:
           tool: cargo-vendor-filterer
       - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           working-directory: r/spatialSpur
@@ -179,6 +185,7 @@ jobs:
             R CMD INSTALL -l "$RUNNER_TEMP/r-lib" "$r_tar"
           R_LIBS_USER="$RUNNER_TEMP/r-lib" Rscript "$GITHUB_WORKSPACE/scripts/check_r_library.R" spatialSpur
       - uses: actions/upload-artifact@v4
+        if: matrix.r == 'release'
         with:
           name: release-r-source
           path: ${{ runner.temp }}/r-dist/spatialSpur_*.tar.gz

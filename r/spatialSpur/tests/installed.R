@@ -377,7 +377,18 @@ wls_bad_ne <- wls_fit
 wls_bad_ne$residuals <- rev(wls_bad_ne$residuals)
 assert_error(scpc(wls_bad_ne, d_w, lon = "lon", lat = "lat", nthreads = 1L), "normal equations")
 w_extreme_r <- ifelse(seq_len(nrow(d_w)) <= 5L, 1e308, 1e-320)
-wls_extreme_r <- lm(y ~ x, d_w, weights = w_extreme_r)
+# R-devel's lm.wfit computes 0 * sum(weights) = NaN here. Fit the same
+# weighted system directly and pass the original weights and raw residuals.
+x_extreme <- model.matrix(~x, d_w)
+sw_extreme <- sqrt(w_extreme_r)
+fit_extreme <- lm.fit(x_extreme * sw_extreme, d_w$y * sw_extreme)
+wls_extreme_r <- spatial_fit(
+  fit_extreme$coefficients,
+  x_extreme,
+  fit_extreme$residuals / sw_extreme,
+  weights = w_extreme_r,
+  data = d_w
+)
 stopifnot(all(is.finite(scpc(wls_extreme_r, d_w, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats)),
           all(is.finite(scpc(wls_extreme_r, d_w, lon = "lon", lat = "lat", uncond = TRUE, nthreads = 1L)$scpcstats)))
 assert_error(svptest(wls_fit, d_w, lon = "lon", lat = "lat", q = 4L, nthreads = 1L), "unweighted")

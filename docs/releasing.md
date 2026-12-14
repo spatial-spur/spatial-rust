@@ -19,6 +19,9 @@ The R archive uses a two-member workspace with the same dependency versions.
 It filters and vendors locked registry sources with `cargo-vendor-filterer`,
 compresses them, and tests the result with an empty Cargo cache and network
 disabled. The archive must stay below the 5 MB CRAN source budget.
+Pull requests and tag builds run the installed package tests on R-release
+and R-devel on Linux. Both must pass before publication. Only R-release
+produces the archive for distribution.
 
 Install test artifacts from a working directory outside all source
 checkouts. Use SCPC and SPUR with `backend="rust"` or `backend(rust)`.
