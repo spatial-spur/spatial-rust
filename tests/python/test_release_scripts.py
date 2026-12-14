@@ -1,4 +1,5 @@
 import hashlib
+import json
 import subprocess
 import sys
 import tomllib
@@ -11,6 +12,61 @@ pytestmark = pytest.mark.skipif(
     not (ROOT / "scripts").is_dir() or not (ROOT / "stata").is_dir(),
     reason="release script tests require a repository checkout",
 )
+
+
+def test_public_pages_must_match_the_bundle(tmp_path, monkeypatch):
+    from scripts import verify_publication as publication
+
+    bundle, site = tmp_path / "bundle", tmp_path / "site"
+    monkeypatch.setattr(publication, "PAGES", site.as_uri())
+    for root in (bundle, site):
+        (root / "stata").mkdir(parents=True)
+        (root / "stata/_spatial_spur.ado").write_bytes(b"current")
+    publication.verify_pages(bundle)
+    (site / "stata/_spatial_spur.ado").write_bytes(b"stale")
+    with pytest.raises(ValueError, match="_spatial_spur.ado"):
+        publication.verify_pages(bundle)
+
+
+def test_r_universe_requires_matching_source_and_six_release_binaries(tmp_path, monkeypatch):
+    from scripts import verify_publication as publication
+
+    monkeypatch.setattr(publication, "UNIVERSE", tmp_path.as_uri())
+    api = tmp_path / "api/packages/spatialSpur"
+    api.parent.mkdir(parents=True)
+    digest = hashlib.sha256(b"built").hexdigest()
+    build = dict(r="4.6.2", version="0.9.0", commit="current", status="success")
+    binaries = [
+        dict(build, os=os, arch=arch, distro="resolute", fileid=f"https://r2.ropensci.org/{digest}")
+        for os in ("linux", "mac", "win")
+        for arch in ("x86_64", "aarch64")
+    ]
+    package = dict(
+        Version="0.9.0",
+        RemoteSha="current",
+        _status="success",
+        _rbuild="4.6.2",
+        _sha256=digest,
+        _binaries=binaries,
+    )
+    api.write_text(json.dumps(package))
+    with pytest.raises(ValueError, match="source"):
+        publication.verify_universe("0.9.0", "previous")
+    index = tmp_path / "src/contrib/PACKAGES"
+    index.parent.mkdir(parents=True)
+    index.write_text(f"Package: spatialSpur\nVersion: 0.8.0\nSHA256: {digest}\nPath: old\n")
+    with pytest.raises(ValueError, match="Stale"):
+        publication.verify_universe("0.9.0", "current")
+    for field, value in (
+        ("commit", "previous"),
+        ("status", "failure"),
+        ("version", "0.8.0"),
+        ("r", "4.7.0"),
+    ):
+        package["_binaries"] = [*binaries[:-1], {**binaries[-1], field: value}]
+        api.write_text(json.dumps(package))
+        with pytest.raises(ValueError, match="win.*aarch64"):
+            publication.verify_universe("0.9.0", "current")
 
 
 def test_build_python_index_generates_pep503_html_with_sha256(tmp_path):

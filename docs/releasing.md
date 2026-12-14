@@ -73,6 +73,18 @@ Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yaml`, which:
    uploads them as the `pages-bundle` workflow artifact, and pushes them to
    `spatial-spur/spatial-spur.github.io` (`wheels/` and `stata/`) when the
    `PAGES_DEPLOY_TOKEN` repository secret is configured.
+6. Requires a read-only `verify-publication` job to pass. It checks the public
+   manifest and every GitHub download against the build, then checks the
+   Python indexes and every Stata site file against `pages-bundle`. R-universe
+   must serve the new `r-dist` commit and matching downloads from the source
+   and R-release indexes for Linux, macOS and Windows on x86-64 and ARM64.
+
+Without a Pages token, deploy the bundle manually as described below while
+verification runs. The job allows two hours for publication. If a channel
+is delayed, fix it and rerun only `verify-publication` to avoid overwriting
+the release or changing the R commit. To check locally, unpack the workflow's
+`pages-bundle` (including `manifest.json`) and run
+`python3 scripts/verify_publication.py /path/to/pages-bundle R_DIST_COMMIT`.
 
 One-time external setup:
 
