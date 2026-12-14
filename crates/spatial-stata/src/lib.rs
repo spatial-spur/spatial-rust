@@ -1032,7 +1032,7 @@ mod tests {
         let b = [1.5, 1.0];
         let design = StataDesign::from_columns(n, p, true, 0, 0, &x_raw, &[]).unwrap();
         let check = |u: &[f64], beta: &[f64], scale| {
-            spatial_core::preparation::fitted_regression(&design.x, u, beta, None, scale)
+            spatial_core::preparation::fitted_regression(&design.x, u, beta, None, scale, 0.)
         };
         assert!(check(&u_orth, &b, 0.).is_ok());
 

@@ -104,6 +104,17 @@ local({
                              fixed_effects = groups), "absorbed|not separately identified")
     assert_error(spatial_fit(coef(fe), as.matrix(sample["x"]), sample$y - sample$x * coef(fe),
                              fixed_effects = groups), "residuals.*fixed effects")
+    shifted <- transform(sample, y = y + 1e11)
+    high <- fixest::feols(y ~ x | g, shifted, demeaned = TRUE)
+    manual_fe <- function(u, scale) {
+      spatial_fit(coef(high), sample["x"], u, fixed_effects = sample["g"], outcome_scale = scale)
+    }
+    actual <- manual_fe(high$residuals, max(abs(shifted$y)))
+    expected <- check(lm(y ~ x + factor(g), sample))["x", ]
+    stopifnot(max(abs(check(actual)["x", ] - expected)) < 2e-4)
+    assert_error(manual_fe(high$residuals + 0.5, 1e30), "residuals.*fixed effects")
+    assert_error(manual_fe(high$residuals + actual$x[, 1L], 1e30), "normal equations")
+    assert_error(manual_fe(high$residuals, -1), "scale")
   }
   if (requireNamespace("ivreg", quietly = TRUE)) {
     iv <- ivreg::ivreg(y ~ x + u | x + z + w, data = d, na.action = na.exclude)

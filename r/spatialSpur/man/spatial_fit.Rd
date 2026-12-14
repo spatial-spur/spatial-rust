@@ -10,7 +10,7 @@ The original model is not refitted.
 }
 \usage{
 spatial_fit(coefficients, design, residuals, instruments = NULL, weights = NULL,
-  fixed_effects = NULL, data = NULL)
+  fixed_effects = NULL, data = NULL, outcome_scale = NULL)
 
 as_spatial_fit(model)
 }
@@ -32,6 +32,10 @@ each absorbed effect. Supply only estimable slopes and omit absorbed columns
 from both matrices. Requires \pkg{fixest}.}
 \item{data}{Optional data frame of the fitted rows, for looking up coordinates,
 site labels or row identifiers. Supplied row names must agree across inputs.}
+\item{outcome_scale}{Optional maximum absolute outcome on the fitted rows,
+\code{max(abs(y))}, before removing fixed effects. Supply this value when
+subtracting a large level leaves rounding error in the fitted residuals.
+Requires \code{fixed_effects}.}
 \item{model}{A supported fitted model or an object returned by \code{spatial_fit}.}
 }
 \details{

@@ -133,6 +133,7 @@ pub(crate) fn load_fitted_regression(
             &estimates,
             design.z.as_deref().map(|z| (z, design.z_cols)),
             y_scale_hint,
+            0.,
         )
         .map_err(format_core_error)?
     };

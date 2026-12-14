@@ -448,13 +448,15 @@ fn build_scpc_result_dict<'py>(
 
 /// Share the fitted OLS/2SLS preparation between SCPC and the two SVP calls.
 #[pyfunction]
-#[pyo3(signature = (design, residuals, coefficients, instruments=None))]
+#[pyo3(signature = (design, residuals, coefficients, instruments=None, outcome_scale=0., max_fe_error=0.))]
 fn fitted_regression<'py>(
     py: Python<'py>,
     design: &Bound<'py, PyAny>,
     residuals: &Bound<'py, PyAny>,
     coefficients: &Bound<'py, PyAny>,
     instruments: Option<Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = "extract_f64")] outcome_scale: f64,
+    #[pyo3(from_py_with = "extract_f64")] max_fe_error: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let input = NumpyInput::new(py)?;
     let (x, n, p) = input.matrix(design, "design")?;
@@ -475,7 +477,8 @@ fn fitted_regression<'py>(
             &e,
             &b,
             z.as_ref().map(|(data, _, width)| (data.as_slice(), *width)),
-            0.,
+            outcome_scale,
+            max_fe_error,
         )
     })?
     .map_err(map_core_err)?;

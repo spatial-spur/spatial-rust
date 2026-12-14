@@ -570,17 +570,31 @@ pub fn regression_scores_with_directions(
 
 /// Prepare a host's fitted unweighted regression for both SCPC and SVP.
 /// The optional outcome scale protects checks after absorbing a large level.
+/// For host-projected effects, supply max |F u - u| as the last argument.
 pub fn fitted_regression(
     design_x: &[f64],
     residuals: &[f64],
     estimates: &[f64],
     instruments: Option<(&[f64], usize)>,
     y_scale_hint: f64,
+    max_fe_error: f64,
 ) -> Result<RegressionScores, CoreError> {
     let p = estimates.len();
     check_matrix(estimates, 1, p)?;
     if !y_scale_hint.is_finite() || y_scale_hint < 0.0 {
         return Err(CoreError::invalid_input("invalid fitted outcome scale"));
+    }
+    if max_fe_error != 0.0 {
+        let peak = residuals.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        // Absorption can accumulate roundoff across the fitted sample.
+        // A large outcome level must never disable the within check.
+        let roundoff = 8. * (residuals.len() as f64).sqrt() * f64::EPSILON * y_scale_hint;
+        let tol = (1e-7 * peak + roundoff).min(1e-2 * peak);
+        if !(0.0..=tol).contains(&max_fe_error) {
+            return Err(CoreError::invalid_input(
+                "fitted residuals must already account for the fixed effects",
+            ));
+        }
     }
     regression_scores_inner(
         design_x,
@@ -1885,33 +1899,33 @@ mod tests {
         let x = [1., -1., 1., 0., 1., 1.];
         let u = [1., -2., 1.];
         let b = [2., 0.5];
-        let reg = fitted_regression(&x, &u, &b, None, 0.).unwrap();
+        let reg = fitted_regression(&x, &u, &b, None, 0., 0.).unwrap();
         assert_eq!(reg.scores, [1., -1., -2., 0., 1., 1.]);
         assert_eq!(reg.direction_sq_sums, [3., 2.]);
-        let bad = fitted_regression(&x, &[-2., 1., 1.], &b, None, 0.).unwrap_err();
+        let bad = fitted_regression(&x, &[-2., 1., 1.], &b, None, 0., 0.).unwrap_err();
         assert!(bad.message().contains("normal equations"));
-        assert!(fitted_regression(&x, &u, &[2.], None, 0.).is_err());
+        assert!(fitted_regression(&x, &u, &[2.], None, 0., 0.).is_err());
     }
 
     #[test]
     fn fitted_regression_cannot_hide_stale_residuals_behind_large_levels() {
         let x = [1., 1e7 - 1., 1., 1e7 - 1., 1., 1e7 + 1., 1., 1e7 + 1.];
         for z in [None, Some((x.as_slice(), 2))] {
-            fitted_regression(&x, &[-1., 1., -1., 1.], &[0., 0.], z, 0.).unwrap();
-            let err = fitted_regression(&x, &[-1., -1., 1., 1.], &[0., 0.], z, 0.).unwrap_err();
+            fitted_regression(&x, &[-1., 1., -1., 1.], &[0., 0.], z, 0., 0.).unwrap();
+            let err = fitted_regression(&x, &[-1., -1., 1., 1.], &[0., 0.], z, 0., 0.).unwrap_err();
             assert!(err.message().contains("normal equations"));
         }
         for (x, b) in [(1., 1e15), (1e307, 1e-307)] {
-            let err = fitted_regression(&[x; 32], &[0.125; 32], &[b], None, 0.).unwrap_err();
+            let err = fitted_regression(&[x; 32], &[0.125; 32], &[b], None, 0., 0.).unwrap_err();
             assert!(err.message().contains("normal equations"));
         }
         let x = [0., 1., 1., 0.];
         for z in [None, Some((x.as_slice(), 1))] {
             let u = [1e20, 1., 2., 1e20];
-            let err = fitted_regression(&x, &u, &[1.], z, 0.).unwrap_err();
+            let err = fitted_regression(&x, &u, &[1.], z, 0., 0.).unwrap_err();
             assert!(err.message().contains("normal equations"));
             let u = [1e20, -1., 1., 1e20];
-            let fit = fitted_regression(&x, &u, &[1.], z, 0.).unwrap();
+            let fit = fitted_regression(&x, &u, &[1.], z, 0., 0.).unwrap();
             assert_eq!((fit.scores[0], fit.scores[3]), (0., 0.));
         }
     }
@@ -1940,7 +1954,7 @@ mod tests {
         let x = [1., 0., 1., 1e-170, 1., 2e-170];
         let residuals = [1e-170, -2e-170, 1e-170];
         for z in [None, Some((x.as_slice(), 2))] {
-            let err = fitted_regression(&x, &residuals, &[0., 1.], z, 0.).unwrap_err();
+            let err = fitted_regression(&x, &residuals, &[0., 1.], z, 0., 0.).unwrap_err();
             assert!(err.message().contains("floating-point range"));
         }
     }
@@ -1953,7 +1967,7 @@ mod tests {
             let x = [1., 0., 1., scale, 1., 2. * scale];
             let b = [1., 0.5 / scale];
             for instruments in [None, Some((z.as_slice(), 2))] {
-                let fit = fitted_regression(&x, &[1., -2., 1.], &b, instruments, 0.).unwrap();
+                let fit = fitted_regression(&x, &[1., -2., 1.], &b, instruments, 0., 0.).unwrap();
                 let out = prepare_scpc_inputs(ScpcPreparation {
                     n_sites: 3,
                     n_obs: 3,

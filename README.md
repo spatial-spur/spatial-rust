@@ -185,6 +185,11 @@ s <- spatial_fit(coef(fit), model.matrix(fit), fit$residuals, data = d)
 scpc(s, lon = "lon", lat = "lat")
 ```
 
+When fixed effects absorb a large outcome level, rounding errors can remain
+in the residuals. With `fixed_effects`, you can pass `outcome_scale=max(abs(y))`
+using the original outcome on the fitted rows. PanelOLS supplies this value
+automatically. Both checks on the residuals retain a 1% relative cap.
+
 For another model class, register a Python function with
 `@as_spatial_fit.register(MyModel)` or implement the R S3 method
 `as_spatial_fit.MyModel`. Return `spatial_fit(...)` from the method.

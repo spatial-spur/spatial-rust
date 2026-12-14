@@ -1080,6 +1080,8 @@ pub unsafe extern "C" fn wrap__rust_fitted_regression(
     residuals: SEXP,
     coefficients: SEXP,
     instruments: SEXP,
+    outcome_scale: SEXP,
+    max_fe_error: SEXP,
 ) -> SEXP {
     wrap_call(|| {
         let x = as_f64_matrix(design, "design")?;
@@ -1095,7 +1097,8 @@ pub unsafe extern "C" fn wrap__rust_fitted_regression(
             e,
             b,
             z.as_deref().map(|cols| (cols, width)),
-            0.,
+            as_f64(outcome_scale, "outcome_scale")?,
+            as_f64(max_fe_error, "max_fe_error")?,
         )?;
         let mut out = RListBuilder::new();
         out.real_mat("scores", &fit.scores, n, p)?;

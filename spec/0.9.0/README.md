@@ -38,7 +38,12 @@ and the restrictions on the combined SPUR workflow still apply.
    Posting replaces the active estimates. The variables must remain unchanged.
 3. For generic absorbed effects in Python and R, supply categorical groups and
    raw slope columns. Project the design and instruments off the group indicators
-   and check that the residuals already lie in the within space. Retain the
+   and check that the residuals already lie in the within space. With
+   $r=\max_i|u_i|$ and $a$ the supplied maximum absolute fitted-sample outcome
+   (zero if unavailable), require
+   $\max_i |(Fu)_i-u_i|\leq\min(10^{-7}r+8\sqrt{N}\epsilon a,10^{-2}r)$,
+   where $N$ is the fitted sample size and $\epsilon$ is binary64 machine
+   epsilon. Retain the
    fitted rows. Use the same effect space to project conditional spatial
    directions. Reject absorbed or numerically unresolved columns before
    rescaling. Adapters may use the exact within matrices retained at estimation.

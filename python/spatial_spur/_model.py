@@ -156,6 +156,8 @@ def _linear_fit(
     frame=None,
     host="spatial_fit",
     frame_covers_model=False,
+    outcome_scale=0.0,
+    max_fe_error=0.0,
 ) -> Fit:
     """One fitted-state check and score calculation for every host."""
     x = numeric_matrix(design, "Fitted design", width=len(names)).copy()
@@ -176,7 +178,7 @@ def _linear_fit(
     else:
         if instruments is not None:
             instruments = numeric_matrix(instruments, "Fitted instruments").copy()
-        prepared = _native.fitted_regression(x, e, b, instruments)
+        prepared = _native.fitted_regression(x, e, b, instruments, outcome_scale, max_fe_error)
     return Fit(
         names,
         b,
@@ -239,13 +241,16 @@ def spatial_fit(
     weights=None,
     fixed_effects=None,
     data=None,
+    outcome_scale=None,
 ) -> Fit:
     """Describe a fitted OLS, WLS or ordinary 2SLS model without refitting it.
 
     Pass the actual fitted rows, structural residuals and unweighted design, including
     the intercept if estimated. For 2SLS supply the full instrument matrix (including
     exogenous columns). For absorbed effects supply only slopes and one categorical
-    ID column per effect (requires pyhdfe). Analytic weights require plain WLS.
+    ID column per effect (requires pyhdfe). If a large level was absorbed,
+    outcome_scale can supply max(abs(y)) on the fitted rows for roundoff checks.
+    Analytic weights require plain WLS.
     All pandas row labels must agree. Use data for optional fitted-row metadata,
     e.g. coordinates.
     """
@@ -306,13 +311,18 @@ def spatial_fit(
     if instruments is not None:
         instruments = numeric_matrix(instruments, "Fitted instruments")
     residualize = None
+    max_fe_error = 0.0
+    if outcome_scale is not None:
+        if fixed_effects is None:
+            raise ValueError("outcome_scale requires fixed_effects")
+        if not np.isscalar(outcome_scale) or not is_real_numeric_dtype(np.asarray(outcome_scale)):
+            raise TypeError("outcome_scale must be a real number")
     if fixed_effects is not None:
         if weights is not None:
             raise ValueError("Absorbed fixed effects require unweighted regression")
         residualize = _within_transform(pd.DataFrame(fixed_effects), len(x))
         u = _vector(residuals, len(x), "residuals")[:, None]
-        if np.max(np.abs(residualize(u) - u)) > 1e-7 * np.max(np.abs(u)):
-            raise ValueError("Fitted residuals must already account for the fixed effects")
+        max_fe_error = np.max(np.abs(residualize(u) - u))
         x = residualize(x, design=True)
         if instruments is not None:
             instruments = residualize(instruments, design=True)
@@ -324,6 +334,8 @@ def spatial_fit(
         instruments=instruments,
         weights=weights,
         residualize=residualize,
+        outcome_scale=0.0 if outcome_scale is None else outcome_scale,
+        max_fe_error=max_fe_error,
         labels=labels,
         frame=frame,
     )
@@ -502,6 +514,7 @@ def _extract_linearmodels(model) -> Fit:
         model.resids,
         instruments=z,
         fixed_effects=effects,
+        outcome_scale=np.max(np.abs(m.dependent.values2d)) if effects is not None else None,
         weights=None if (w == 1).all() else w,
     )
 

@@ -604,6 +604,57 @@ def test_linearmodels_panel_slopes_match_explicit_indicators_and_pooled_wls():
         scpc(lm.PanelOLS(d.y, x, entity_effects=True, weights=d.id).fit(), d, **opts)
 
 
+@pytest.mark.parametrize("time_effects", [False, True])
+def test_absorbed_outcome_roundoff_and_stale_residuals(time_effects):
+    lm = pytest.importorskip("linearmodels")
+    from spatial_spur import spatial_fit
+
+    d = fixture(72).assign(t=np.arange(72) // 4).set_index(["g", "t"])
+    x = sm.add_constant(d[["x"]])
+    effects = d.index.to_frame()[["g", "t"] if time_effects else ["g"]]
+    opts = {"coords": d[["a", "b"]].to_numpy(), "nthreads": 1}
+    level = 1e11
+    model = lm.PanelOLS(d.y + level, x, entity_effects=True, time_effects=time_effects).fit()
+    indicators = pd.get_dummies(effects.astype(str), drop_first=True, dtype=float)
+    ref = sm.OLS(d.y, pd.concat([x, indicators], axis=1)).fit()
+    expected = scpc(ref, ncoef=2, **opts).scpcstats[1]
+    np.testing.assert_allclose(scpc(model, **opts).scpcstats[0], expected, atol=2e-4)
+
+    def manual(u, scale):
+        return spatial_fit(
+            model.params[["x"]], d[["x"]], u, fixed_effects=effects, outcome_scale=scale
+        )
+
+    fit = manual(model.resids, (d.y + level).abs().max())
+    np.testing.assert_allclose(scpc(fit, **opts).scpcstats, scpc(model, **opts).scpcstats)
+    with pytest.raises(ValueError, match="residuals.*fixed effects"):
+        manual(model.resids + 0.5, 1e30)
+    with pytest.raises(ValueError, match="normal equations"):
+        manual(model.resids + fit.design[:, 0], 1e30)
+    with pytest.raises(ValueError, match="scale"):
+        manual(model.resids, -1)
+    for invalid in (np.bool_(True), np.complex128(1 + 2j)):
+        with pytest.raises(TypeError, match="outcome_scale"):
+            manual(model.resids, invalid)
+    with pytest.raises(ValueError, match="fixed_effects"):
+        spatial_fit(model.params, x, model.resids, outcome_scale=level)
+
+
+def test_panelols_sparse_solver_handles_a_large_absorbed_level():
+    lm = pytest.importorskip("linearmodels")
+    from spatial_spur import as_spatial_fit
+
+    rng = np.random.default_rng(0)
+    index = pd.MultiIndex.from_product([range(70), range(7)], names=["g", "t"])
+    x = pd.DataFrame({"const": 1.0, "x": rng.normal(size=len(index))}, index=index)
+    x = x[rng.random(len(x)) > 0.17]
+    y = 1.5 * x.x + rng.normal(size=len(x))
+    ref = lm.PanelOLS(y, x, entity_effects=True, time_effects=True).fit()
+    shifted = lm.PanelOLS(y + 1e11, x, entity_effects=True, time_effects=True).fit(use_lsmr=True)
+    fit = as_spatial_fit(shifted)
+    np.testing.assert_allclose(fit.estimates, [ref.params.x], atol=1e-4)
+
+
 def test_spatial_fit_unbalanced_effects_are_invariant_to_regressor_units():
     pytest.importorskip("pyhdfe")
     from spatial_spur import spatial_fit

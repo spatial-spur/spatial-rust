@@ -84,7 +84,7 @@
 
 .linear_fit <- function(coefficients, x, residuals, z = NULL, weights = NULL,
                         groups = NULL, source = NULL, host = "spatial_fit",
-                        weight_name = NULL, iterations = 10000L) {
+                        weight_name = NULL, iterations = 10000L, outcome_scale = 0) {
   x <- .real_matrix(x, "Fitted design")
   n <- nrow(x)
   if (!is.numeric(coefficients) || !is.null(dim(coefficients)) || length(coefficients) != ncol(x)) {
@@ -142,6 +142,7 @@
   }
 
   residualize <- NULL
+  max_fe_error <- 0
   if (length(groups) > 1L || (length(groups) && host == "spatial_fit")) {
     if (!requireNamespace("fixest", quietly = TRUE)) {
       stop("Install fixest to absorb fixed effects", call. = FALSE)
@@ -162,15 +163,14 @@
     }
     # fixest already retained its exact within-transformed fitting matrices.
     if (host == "spatial_fit") {
-      if (max(abs(residualize(matrix(residuals)) - residuals)) > 1e-7 * max(abs(residuals))) {
-        stop("Fitted residuals must already account for the fixed effects", call. = FALSE)
-      }
+      max_fe_error <- max(abs(residualize(matrix(residuals)) - residuals))
       x <- residualize(x, design = TRUE)
       if (!is.null(z)) z <- residualize(z, design = TRUE)
     }
   }
   prep <- if (is.null(weights)) {
-    .handle_native_result(.Call(wrap__rust_fitted_regression, x, residuals, as.double(coefficients), z))
+    .handle_native_result(.Call(wrap__rust_fitted_regression, x, residuals, as.double(coefficients),
+                                z, outcome_scale, max_fe_error))
   }
   structure(c(list(x = x, z = z, estimates = coefficients, residuals = residuals,
                    weights = weights, weight_name = weight_name, rows = rows,
@@ -181,7 +181,11 @@
 }
 
 spatial_fit <- function(coefficients, design, residuals, instruments = NULL, weights = NULL,
-                        fixed_effects = NULL, data = NULL) {
+                        fixed_effects = NULL, data = NULL, outcome_scale = NULL) {
+  if (!is.null(outcome_scale) && is.null(fixed_effects)) {
+    stop("outcome_scale requires fixed_effects", call. = FALSE)
+  }
+  outcome_scale <- if (is.null(outcome_scale)) 0 else .scalar_double(outcome_scale, "outcome_scale")
   if (is.data.frame(design)) design <- as.matrix(design)
   if (is.data.frame(instruments)) instruments <- as.matrix(instruments)
   if (!is.null(data)) .require_data_frame(data)
@@ -209,7 +213,8 @@ spatial_fit <- function(coefficients, design, residuals, instruments = NULL, wei
       stop("Fixed effects must identify a group for every fitted row", call. = FALSE)
     }
   }
-  .linear_fit(coefficients, design, residuals, instruments, weights, fixed_effects, data)
+  .linear_fit(coefficients, design, residuals, instruments, weights, fixed_effects, data,
+              outcome_scale = outcome_scale)
 }
 
 .extract_lm <- function(model) {
