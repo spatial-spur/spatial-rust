@@ -48,7 +48,15 @@ except as extended or amended below.
   For unweighted fits with site score matrix $G$ and coefficient row $b^\top$
   of the inverse Hessian, a nonzero $\|G b\|_\infty$ at or below
   $8\sqrt{p}\,\varepsilon_{\rm mach}\sum_{l=1}^p |b_l|\,\|G_l\|_\infty$
-  requires a precision error. This also applies with one observation per site.
+  requires a precision error. Residual roundoff can also dominate a column
+  without cancellation in $G b$. For each requested coefficient with positive
+  $B_{jj}$, set $s_j=\|G b_j\|_\infty/\sqrt{B_{jj}}$, where $b_j^\top$ is
+  row $j$ of the inverse Hessian $B$. Require a precision error if
+  $0<s_j\le 8\sqrt{p}\,\varepsilon_{\rm mach}\max_l s_l$ over those coefficients.
+  When $\|h_j\|_\infty\le 8\sqrt{p}\,\varepsilon_{\rm mach}|\hat\beta_j|$,
+  also check the normal equation before centering. Require a precision
+  error if $|\sum_g h_{gj}|>10^{-2}\sum_g |h_{gj}|$. These checks apply with
+  one observation per site and when reporting a subset of coefficients.
 - **Conditional error benchmarks (`weight_benchmark` / `wbenchmark`)**:
   Using the same equilibrated thin SVD $\tilde X = U \Sigma V^\top$ with
   diagonal column scale $S = S_x S_t$ (snapping cancellation noise in $H$ via

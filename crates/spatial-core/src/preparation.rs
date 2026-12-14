@@ -27,7 +27,7 @@ pub struct ScpcPreparation<'a> {
     pub n_scores: usize,
     /// Estimates of the selected coefficients, in the order of the bread rows.
     pub coefficients: &'a [f64],
-    /// Selected rows of the inverse total Hessian (k × n_scores), in fitted score order.
+    /// Leading k rows of the inverse total Hessian (k × n_scores), in fitted score order.
     /// Must be empty when `wls` is `Some` (computed directly in equilibrated coordinates).
     pub bread: &'a [f64],
     /// Fitted score contribution for each observation (n_obs × n_scores).
@@ -1108,19 +1108,41 @@ fn prepare_scpc_inputs_with_rank_warning(
     // cancellation between score columns. Keep each bound invariant to units.
     let peaks = column_maxima(scores, req.n_scores);
     let tol = 8.0 * (req.n_scores as f64).sqrt() * f64::EPSILON;
-    for (peak, row) in column_maxima(&wj, k)
-        .into_iter()
-        .zip(req.bread.chunks_exact(req.n_scores))
-    {
+    let influence_peaks = column_maxima(&wj, k);
+    // Residual roundoff can be the only signal in an otherwise zero column,
+    // even without cancellation in the product. Divide by the direction norm
+    // sqrt(B_jj) to compare influences in common response units.
+    let mut residual_scale = 0.0_f64;
+    for (j, row) in req.bread.chunks_exact(req.n_scores).enumerate() {
+        if row[j] > 0.0 {
+            residual_scale = residual_scale.max(influence_peaks[j] / row[j].sqrt());
+        }
+    }
+    for (j, row) in req.bread.chunks_exact(req.n_scores).enumerate() {
+        let peak = influence_peaks[j];
+        if peak == 0.0 || !peak.is_finite() {
+            continue;
+        }
         let bound = row
             .iter()
             .zip(&peaks)
             .map(|(b, s)| b.abs() * s * tol)
             .sum::<f64>();
-        if peak > 0.0 && peak <= bound {
+        if peak <= bound.max(tol * residual_scale * row[j].sqrt()) {
             return Err(CoreError::numerical_accuracy(
                 "SCPC influence cannot be resolved in binary64 for this fitted design",
             ));
+        }
+        // A single requested coefficient has no other direction for comparison.
+        // If all contributions are at coefficient roundoff, check their balance
+        // before centering can hide a violated normal equation.
+        if peak <= tol * req.coefficients[j].abs() {
+            let h = wj.chunks_exact(k).map(|site| site[j] / peak);
+            if h.clone().sum::<f64>().abs() > 1e-2 * h.map(f64::abs).sum::<f64>() {
+                return Err(CoreError::numerical_accuracy(
+                    "SCPC influence cannot be resolved because the fitted scores do not balance",
+                ));
+            }
         }
     }
     let n = req.n_sites as f64;

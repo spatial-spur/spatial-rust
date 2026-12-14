@@ -487,12 +487,23 @@ def test_zero_slope_influence_after_shifting_the_regressor(method):
     # Every nonzero residual is on a row with exactly zero slope influence.
     i = np.arange(8)
     x = np.array([-1, 1, -1, 1, 0, 0, 0, 0])
-    for shift in (0, 1):
-        fit = method(np.tile([-1.0, 1.0], 4), sm.add_constant(x + shift)).fit()
+    y = np.tile([-1.0, 1.0], 4)
+    for shift, order in ((0, i), (1, i), (0, np.roll(i, -3))):
+        fit = method(y[order], sm.add_constant(x[order] + shift)).fit()
         for cluster in (None, i):
             for uncond in (False, True):
                 with pytest.raises(ValueError, match="degenerate|cannot be resolved"):
-                    scpc(fit, coords=i[:, None], cluster=cluster, uncond=uncond, nthreads=1)
+                    scpc(fit, coords=order[:, None], cluster=cluster, uncond=uncond, nthreads=1)
+
+    # Asking for just the slope must not turn roundoff into a nonzero variance.
+    for order in (np.array([6, 1, 5, 3, 0, 7, 4, 2]), np.array([4, 1, 0, 3, 2, 5, 7, 6])):
+        fit = method(y[order], sm.add_constant(x[order], prepend=False)).fit()
+        with pytest.raises(ValueError, match="degenerate|cannot be resolved"):
+            scpc(fit, coords=order[:, None], ncoef=1, uncond=True, nthreads=1)
+
+    y[:4] += 1e-9 * np.array([1, 1, -1, -1])
+    fit = method(y, sm.add_constant(x)).fit()
+    assert scpc(fit, coords=i[:, None], uncond=True, nthreads=1).scpcstats[1, 1] > 0
 
 
 def test_wls_unresolved_site_influence():
