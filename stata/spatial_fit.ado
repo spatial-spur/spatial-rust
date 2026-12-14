@@ -10,15 +10,23 @@ program spatial_fit, eclass
         di as error "Supply a coefficient row vector and specify endogenous() and instruments() together"
         exit 198
     }
+    local eqs : coleq `b'
+    local eqs : list uniq eqs
+    if `: word count `eqs'' != 1 {
+        di as error "Supply coefficients from a single equation"
+        exit 198
+    }
     local names : colnames `b'
     local constant _cons
     local x : list names - constant
     local unique : list uniq names
+    local excluded : list uniq instruments
     local overlap : list x & instruments
     local first : word count `endogenous'
     local leading : list x & endogenous
     if "`unique'" != "`names'" | "`overlap'" != "" | "`leading'" != "`endogenous'" | ///
-        `first' > `: word count `instruments'' | (`first' > 0 & "`weights'" != "") {
+        "`excluded'" != "`instruments'" | `first' > `: word count `instruments'' | ///
+        (`first' > 0 & "`weights'" != "") {
         di as error "Use distinct columns, enough excluded instruments and unweighted 2SLS"
         exit 198
     }
@@ -26,12 +34,12 @@ program spatial_fit, eclass
     foreach term of local names {
         local ++j
         if "`term'" == "_cons" & `j' == colsof(`b') continue
-        confirm numeric variable `term', exact
         local endogenous_term : list term in endogenous
-        if (`j' <= `first') != `endogenous_term' {
+        if "`term'" == "_cons" | (`j' <= `first') != `endogenous_term' {
             di as error "Endogenous regressors must be first and _cons last"
             exit 198
         }
+        confirm numeric variable `term', exact
     }
 
     quietly count if `sample'

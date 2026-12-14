@@ -514,8 +514,21 @@ matrix wrong_order = (1,2,3)
 matrix colnames wrong_order = g x _cons
 capture spatial_fit, coefficients(wrong_order) residuals(y) endogenous(x) instruments(z)
 assert _rc == 198
+// Reject malformed declarations before replacing active estimates.
+quietly regress y g x
+matrix bad_b = e(b)
+matrix coleq bad_b = first second second
+capture spatial_fit, coefficients(bad_b) residuals(y)
+assert _rc == 198 & "`e(cmd)'" == "regress"
+matrix bad_b = e(b)
+capture spatial_fit, coefficients(bad_b) residuals(y) endogenous(g x) instruments(z z)
+assert _rc == 198 & "`e(cmd)'" == "regress"
+matrix colnames bad_b = g _cons x
+capture spatial_fit, coefficients(bad_b) residuals(y)
+assert _rc == 198 & "`e(cmd)'" == "regress"
 quietly regress y x
 matrix small_b = 1e-12 * e(b)
+matrix coleq small_b = outcome outcome
 quietly predict double fit_u, residuals
 quietly replace fit_u = 1e-12 * fit_u
 spatial_fit, coefficients(small_b) residuals(fit_u)

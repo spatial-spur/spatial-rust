@@ -22,7 +22,8 @@ want to restore the original results.
 
 {pstd}
 Supply exactly the estimation sample. Save raw structural residuals in double
-precision. The coefficient row vector must name each fitted regressor in order.
+precision. The coefficient row vector must come from one equation and name each
+fitted regressor in order.
 Materialize transformations and indicators as numeric variables and omit aliased
 terms. Put {cmd:_cons} last if the model includes an intercept. Use explicit
 indicators for fixed effects. Keep these variables, the residuals, and locations
@@ -32,7 +33,7 @@ unchanged until inference finishes.
 For plain WLS, {opt weights()} names a strictly positive analytic weight variable.
 Only {help scpc} supports WLS. For ordinary unweighted 2SLS, list the endogenous
 regressors first in the vector and in the same order in {opt endogenous()}.
-Supply only the excluded instruments in {opt instruments()}. The remaining
+List each excluded instrument once in {opt instruments()}. The remaining
 regressors and intercept are included automatically. Use strong instruments.
 
 {title:Example}
