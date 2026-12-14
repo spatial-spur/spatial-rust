@@ -421,7 +421,7 @@ def test_pyfixest_weighted_uses_unscaled_design_and_structural_residuals():
     d = fixture(60)
     d.loc[d.index[::7], "y"] = np.nan
     d["weight"] = 1 + d.g
-    opts = dict(coords_euclidean=["a", "b"], nthreads=1)
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     fit = pf.feols("y ~ x", d, weights="weight")
     ref = smf.wls("y ~ x", d, weights=d.weight).fit()
     for extra in ({}, {"weight_benchmark": "precision"}, {"uncond": True}):
@@ -463,7 +463,7 @@ def test_spatial_fit_reuses_labeled_fitted_rows_and_dispatches_for_scpc_and_svp(
     def convert(model):
         return fit
 
-    opts = dict(coords_euclidean=["a", "b"], nthreads=1)
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     expected = scpc(ref, d, **opts)
     np.testing.assert_allclose(scpc(OtherOLS(), **opts).scpcstats, expected.scpcstats)
     actual = sp.svptest(fit, d.iloc[::-1], q=4, **opts)
@@ -527,7 +527,7 @@ def test_linearmodels_iv_matches_independent_projection_and_rejects_other_estima
     x = keep[["const", "x", "u"]]
     z = keep[["const", "x", "z", "w"]]
     b, e, influence, _ = regression(keep.y.to_numpy(), x.to_numpy(), z.to_numpy())
-    opts = dict(coords_euclidean=["a", "b"], nthreads=1)
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     out = scpc(m, d.iloc[::-1], **opts)
     assert out.estimator == "2sls" and out.observations.equals(keep.index)
     np.testing.assert_allclose(out.scpcstats[:, 0], b, atol=1e-11)
@@ -554,7 +554,7 @@ def test_linearmodels_panel_slopes_match_explicit_indicators_and_pooled_wls():
     import spatial_spur as sp
 
     d = fixture(72).assign(t=np.arange(72) // 4).set_index(["g", "t"])
-    opts = dict(coords_euclidean=["a", "b"], nthreads=1)
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     x = sm.add_constant(d[["x"]])
     m = lm.PooledOLS(d.y, x, weights=d.id).fit()
     ref = sm.WLS(d.y, x, weights=d.id).fit()
@@ -587,7 +587,7 @@ def test_spatial_fit_unbalanced_effects_are_invariant_to_regressor_units():
     ref = smf.ols("y ~ x + C(g) + C(h)", d).fit()
     with pytest.raises(ValueError, match="absorbed|not separately identified"):
         spatial_fit([ref.params.x, 0], d[["x", "h"]], ref.resid, fixed_effects=d[["g", "h"]])
-    opts = dict(coords_euclidean=["a", "b"], nthreads=1)
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     target = scpc(ref, d, **opts).scpcstats[-1]
     for scale in (1e-13, 1e12):
         fit = spatial_fit(

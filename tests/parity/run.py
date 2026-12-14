@@ -317,9 +317,7 @@ def main():
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     (work / "plus").mkdir()
-    fits, diagnostic, half_bundle, cvs_df, transforms, svp_bundle = common_inputs(
-        work, args.chetty
-    )
+    fits, diagnostic, half_bundle, cvs_df, transforms, svp_bundle = common_inputs(work, args.chetty)
     half, half_raw, half_seeded, half_pt_p = half_bundle
     svp_test_df, svp_scale_df, svp_mult = svp_bundle
     fits.to_csv(work / "scpc-python.csv", index=False)

@@ -1,7 +1,7 @@
 """Spatial correlation-robust inference and spatial unit root diagnostics."""
 
-from ._native import TiedEigenspaceError, build_info
 from ._model import as_spatial_fit, spatial_fit
+from ._native import TiedEigenspaceError, build_info
 from .scpc import SCPCResult, scpc
 from .spur import (
     HalfLifePointResult,
@@ -35,8 +35,8 @@ __all__ = [
     "Simulation",
     "TestResult",
     "TiedEigenspaceError",
-    "as_spatial_fit",
     "__version__",
+    "as_spatial_fit",
     "build_info",
     "load_chetty_data",
     "scpc",
