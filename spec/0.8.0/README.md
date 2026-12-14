@@ -29,11 +29,26 @@ except as extended or amended below.
   The core verifies the weighted normal equations
   $\|U^\top (\tilde w^{1/2} \circ \hat e)\|_2 \le \min\!\big(10^{-2}\|\tilde w^{1/2}\circ\hat e\|_2,\; 10^{-6}\|\tilde w^{1/2}\circ\hat e\|_2 + 64\sqrt{n}\,\varepsilon_{\text{mach}}(\|\tilde w^{1/2}\circ X\hat\beta\|_2 + \|\tilde w^{1/2}\circ\hat e\|_2)\big)$,
   rejects subnormal or overflowing influence scales cleanly, and forms site
-  influence values directly from $H = U \Sigma^{-1} V^\top$ (grouping weighted
-  scores $\tilde X^\top \tilde u$ by site before multiplying by
-  $V \Sigma^{-2} V^\top$ under clustering) without squaring column scales into
+  influence values directly from $H = U \Sigma^{-1} V^\top$ without squaring column scales into
   $(X^\top W X)^{-1}$, preserving positive weight-scale and slope-unit
   invariance and coinciding with `conditional_ols` when $w_i \equiv c > 0$.
+  Observed scores and calibration use the same $H$ after correcting roundoff
+  in the product of $U$ and $\Sigma^{-1} V^\top$. For $p$ regressors and site
+  incidence matrix $A$ (the identity for unclustered fits), a nonzero
+  $\|A^\top\operatorname{diag}(\tilde u)H_j\|_2$ at or below
+  $8\sqrt{p}\,\varepsilon_{\rm mach}\|\operatorname{diag}(\tilde u)\tilde X\|_F
+  \|\Sigma^{-2}V^\top e_j\|_2$ requires a precision error.
+- **Clustered SCPC scores**. Sum observation scores by site with compensated
+  summation, using $H_{ij}\tilde u_i$ for WLS before restoring coefficient units.
+  For each score column, give each site sum a roundoff allowance of
+  $64\sqrt{n}\,\varepsilon_{\rm mach}$ times the sum of absolute terms at that
+  site, with $n$ fitted observations. If all intervals share a common value,
+  treat the centered column as zero. This avoids creating variation by
+  rounding only some sites to zero.
+  For unweighted fits with site score matrix $G$ and coefficient row $b^\top$
+  of the inverse Hessian, a nonzero $\|G b\|_\infty$ at or below
+  $8\sqrt{p}\,\varepsilon_{\rm mach}\sum_{l=1}^p |b_l|\,\|G_l\|_\infty$
+  requires a precision error. This also applies with one observation per site.
 - **Conditional error benchmarks (`weight_benchmark` / `wbenchmark`)**:
   Using the same equilibrated thin SVD $\tilde X = U \Sigma V^\top$ with
   diagonal column scale $S = S_x S_t$ (snapping cancellation noise in $H$ via

@@ -273,6 +273,14 @@ y_zero <- rep(c(0, 2), 20L)
 assert_error(scpc(lm(y_zero ~ 1), coords = matrix(g_zero), cluster = g_zero, nthreads = 1L), "degenerate")
 assert_error(scpc(lm(y_zero ~ 1, weights = rep(1, 40L)), coords = matrix(g_zero), cluster = g_zero, nthreads = 1L), "degenerate")
 
+# Each site has the same observations, with alternating summation order.
+blocked <- c(rep(1.03, 512), rep(0.94, 256))
+balanced <- rep(c(blocked, rep(c(1.03, 1.03, 0.94), 256)), 4)
+site <- rep(0:7, each = length(blocked))
+for (m in list(lm(balanced ~ 1), lm(balanced ~ 1, weights = rep(1, length(site))))) {
+  assert_error(scpc(m, coords = matrix(site), cluster = site, nthreads = 1L), "degenerate")
+}
+
 d_sep <- transform(d, my_const = 2.5, g_fac = factor(g))
 sep_pipe <- do.call(spur, c(list(y ~ 0 + my_const + x, d_sep), opts))
 stopifnot(sep_pipe$n_obs == sep_pipe$levels$n_obs, sep_pipe$whitening_rank >= 2L)

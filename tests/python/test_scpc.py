@@ -482,6 +482,39 @@ def test_numeric_matrix_rejects_complex_boolean_and_nullable_na():
         scpc(fit, coords=nullable_coords, nthreads=1)
 
 
+@pytest.mark.parametrize("method", [sm.OLS, sm.WLS])
+def test_zero_slope_influence_after_shifting_the_regressor(method):
+    # Every nonzero residual is on a row with exactly zero slope influence.
+    i = np.arange(8)
+    x = np.array([-1, 1, -1, 1, 0, 0, 0, 0])
+    for shift in (0, 1):
+        fit = method(np.tile([-1.0, 1.0], 4), sm.add_constant(x + shift)).fit()
+        for cluster in (None, i):
+            for uncond in (False, True):
+                with pytest.raises(ValueError, match="degenerate|cannot be resolved"):
+                    scpc(fit, coords=i[:, None], cluster=cluster, uncond=uncond, nthreads=1)
+
+
+def test_wls_unresolved_site_influence():
+    # The intercept influence is +/-1/16 at the last eight sites. With a nearly
+    # constant regressor the inverse cross-product cannot resolve those terms.
+    z = np.r_[np.tile([-1.0, 1.0], 4), np.zeros(8)]
+    y = 1 / 32 + np.r_[np.zeros(8), np.tile([1.0, -1.0], 4)]
+    for copies in (1, 2):
+        g = np.arange(16).repeat(copies)
+        fit = sm.WLS(y[g], sm.add_constant(1 + 2.0**-24 * z[g])).fit()
+        for cluster in (None, g):
+            with pytest.raises(ValueError, match="influence cannot be resolved"):
+                scpc(fit, coords=g[:, None], cluster=cluster, ncoef=1, uncond=True, nthreads=1)
+
+    # Opposite residuals at identical design rows cancel within every site.
+    g = np.arange(16).repeat(2)
+    x = 1 + 1e-3 * np.sin(g)
+    fit = sm.WLS(1 / 32 + np.tile([1.0, -1.0], 16), sm.add_constant(x)).fit()
+    with pytest.raises(ValueError, match="degenerate|cannot be resolved"):
+        scpc(fit, coords=g[:, None], cluster=g, uncond=True, nthreads=1)
+
+
 def test_wls_scpc_benchmarks_identities_and_validation():
     from spatial_spur import svptest
 

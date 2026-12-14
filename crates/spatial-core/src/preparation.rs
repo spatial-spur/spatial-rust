@@ -324,13 +324,18 @@ fn demean(
     Ok(())
 }
 
-pub(crate) fn equilibrate(a: &mut [f64], cols: usize) -> Vec<f64> {
+fn column_maxima(a: &[f64], cols: usize) -> Vec<f64> {
     let mut scales = vec![0.0_f64; cols];
     for row in a.chunks_exact(cols) {
         for (s, x) in scales.iter_mut().zip(row) {
             *s = s.max(x.abs());
         }
     }
+    scales
+}
+
+pub(crate) fn equilibrate(a: &mut [f64], cols: usize) -> Vec<f64> {
+    let scales = column_maxima(a, cols);
     for row in a.chunks_exact_mut(cols) {
         for (x, &s) in row.iter_mut().zip(&scales) {
             if s > 0.0 {
@@ -694,8 +699,8 @@ pub fn prepare_scpc_inputs(req: ScpcPreparation<'_>) -> Result<PreparedScpcInput
         .map(|(inputs, _)| inputs)
 }
 
-/// Sum observation rows (optionally scaled per observation) by site, snapping
-/// roundoff-only cancellation noise (`<= 64 * eps * sum(|term|)`) to exact `0.0`.
+/// Accumulate site scores with Neumaier compensation. Treat a column as constant
+/// only if all site sums agree within their own construction error bounds.
 fn group_scores_snapped(
     rows: &[f64],
     row_scale: Option<&[f64]>,
@@ -704,20 +709,45 @@ fn group_scores_snapped(
     width: usize,
 ) -> Result<Vec<f64>, CoreError> {
     let mut sums = crate::zeroed(&[n_sites, width], "grouped regression scores")?;
+    let mut corrections = vec![0.0_f64; sums.len()];
     let mut abs_sums = vec![0.0_f64; sums.len()];
     for (i, (row, &g)) in rows.chunks_exact(width).zip(ids).enumerate() {
         let s = row_scale.map_or(1.0, |v| v[i]);
-        let grow = &mut sums[g * width..(g + 1) * width];
-        let arow = &mut abs_sums[g * width..(g + 1) * width];
-        for l in 0..width {
-            let term = row[l] * s;
-            grow[l] += term;
-            arow[l] += term.abs();
+        for (j, &value) in row.iter().enumerate() {
+            let idx = g * width + j;
+            let term = value * s;
+            let prev = sums[idx];
+            let next = prev + term;
+            corrections[idx] += if prev.abs() >= term.abs() {
+                (prev - next) + term
+            } else {
+                (term - next) + prev
+            };
+            sums[idx] = next;
+            abs_sums[idx] += term.abs();
         }
     }
-    for (val, &abs_sum) in sums.iter_mut().zip(&abs_sums) {
-        if val.abs() <= 64.0 * f64::EPSILON * abs_sum {
-            *val = 0.0;
+    // Rounding in the fitted residuals can dominate summation error. Snapping
+    // individual sites independently can itself manufacture spatial variation.
+    let tol = 64.0 * f64::EPSILON * (ids.len() as f64).sqrt();
+    for j in 0..width {
+        let mut lo = f64::NEG_INFINITY;
+        let mut hi = f64::INFINITY;
+        for idx in (j..sums.len()).step_by(width) {
+            sums[idx] += corrections[idx];
+            if !abs_sums[idx].is_finite() || !sums[idx].is_finite() {
+                return Err(CoreError::invalid_input(
+                    "SCPC site scores exceed the floating-point range",
+                ));
+            }
+            let error = tol * abs_sums[idx];
+            lo = lo.max(sums[idx] - error);
+            hi = hi.min(sums[idx] + error);
+        }
+        if lo <= hi {
+            for row in sums.chunks_exact_mut(width) {
+                row[j] = 0.0;
+            }
         }
     }
     Ok(sums)
@@ -876,31 +906,18 @@ fn prepare_wls_inputs(
     //   precision direction: xj_prec ~ H
     //   raw direction:       xj_raw  ~ diag(sw) * H
     let mut v_inv_s_k = vec![0.0_f64; p * k];
-    let mut v_inv_s_full = vec![0.0_f64; p * p];
     for (r, &s_val) in svd.s.iter().enumerate() {
         let vt_row = &svd.vt[r * p..(r + 1) * p];
-        for l in 0..p {
-            v_inv_s_full[r * p + l] = vt_row[l] / s_val;
-        }
         for j in 0..k {
             v_inv_s_k[r * k + j] = vt_row[j] / s_val;
         }
     }
-    let m_mat = product(&v_inv_s_full, &v_inv_s_k, p, p, k, true)?;
-    let mut a_mat = if req.cluster_ids.is_none() || conditional {
-        product(&svd.u, &v_inv_s_k, rows, p, k, false)?
-    } else {
-        Vec::new()
-    };
+    let mut a_mat = product(&svd.u, &v_inv_s_k, rows, p, k, false)?;
+    // Use the same resolved directions for observed scores and calibration.
+    snap_zero_directions(&mut a_mat, &svd.u, &v_inv_s_k, rows, p, k);
     let wj = if u_max > 0.0 {
         let mut wj = if let Some(ids) = req.cluster_ids {
-            let s_grouped = group_scores_snapped(&x_tilde, Some(&u_tilde), ids, req.n_sites, p)?;
-            let mut v_inv_s_t = vec![0.0_f64; p * p];
-            transpose::transpose(&v_inv_s_full, &mut v_inv_s_t, p, p);
-            let z = product(&s_grouped, &v_inv_s_t, req.n_sites, p, p, false)?;
-            let mut grouped = product(&z, &v_inv_s_k, req.n_sites, p, k, false)?;
-            snap_zero_directions(&mut grouped, &s_grouped, &m_mat, req.n_sites, p, k);
-            grouped
+            group_scores_snapped(&a_mat, Some(&u_tilde), ids, req.n_sites, k)?
         } else {
             let mut obs_infl = a_mat.clone();
             for (row, &ut) in obs_infl.chunks_exact_mut(k).zip(&u_tilde) {
@@ -910,9 +927,30 @@ fn prepare_wls_inputs(
             }
             obs_infl
         };
+        // Test the whole site score column after within-site cancellation.
+        // For a near-singular design, even resolved entries of H can leave
+        // only factorization noise in the sum.
+        let design_error = 8.0
+            * (p as f64).sqrt()
+            * f64::EPSILON
+            * x_tilde
+                .chunks_exact(p)
+                .zip(&u_tilde)
+                .map(|(row, &u)| (u / u_max).powi(2) * row.iter().map(|x| x * x).sum::<f64>())
+                .sum::<f64>()
+                .sqrt();
         let n_sites = req.n_sites as f64;
         for j in 0..k {
             let scale = col_scale[j];
+            let inverse_norm =
+                linalg::norm_in_scaled_units((0..p).map(|r| v_inv_s_k[r * k + j] / svd.s[r]), 1.0);
+            let score_norm =
+                linalg::norm_in_scaled_units((0..req.n_sites).map(|g| wj[g * k + j]), u_max);
+            if score_norm > 0.0 && score_norm <= design_error * inverse_norm {
+                return Err(CoreError::numerical_accuracy(
+                    "WLS influence cannot be resolved in binary64 for this fitted design",
+                ));
+            }
             let mut raw_max = 0.0_f64;
             let mut scaled_max = 0.0_f64;
             for g in 0..req.n_sites {
@@ -954,10 +992,6 @@ fn prepare_wls_inputs(
     if !conditional {
         return Ok((out, near_rank_cutoff));
     }
-
-    // Snap SVD cancellation noise in `H` using the row-wise Cauchy–Schwarz bound before
-    // choosing ±1 / cluster signs, preserving genuine small directions.
-    snap_zero_directions(&mut a_mat, &x_tilde, &m_mat, rows, p, k);
 
     let want_raw = matches!(
         weight_benchmark,
@@ -1070,6 +1104,25 @@ fn prepare_scpc_inputs_with_rank_warning(
         req.scores
     };
     let mut wj = product(scores, &bread_t, req.n_sites, req.n_scores, k, false)?;
+    // A shift of the regressor origin can turn an exact zero influence into
+    // cancellation between score columns. Keep each bound invariant to units.
+    let peaks = column_maxima(scores, req.n_scores);
+    let tol = 8.0 * (req.n_scores as f64).sqrt() * f64::EPSILON;
+    for (peak, row) in column_maxima(&wj, k)
+        .into_iter()
+        .zip(req.bread.chunks_exact(req.n_scores))
+    {
+        let bound = row
+            .iter()
+            .zip(&peaks)
+            .map(|(b, s)| b.abs() * s * tol)
+            .sum::<f64>();
+        if peak > 0.0 && peak <= bound {
+            return Err(CoreError::numerical_accuracy(
+                "SCPC influence cannot be resolved in binary64 for this fitted design",
+            ));
+        }
+    }
     let n = req.n_sites as f64;
     for v in &mut wj {
         *v *= n;
