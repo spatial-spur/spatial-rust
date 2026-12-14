@@ -186,19 +186,26 @@ def _extract_statsmodels(model) -> Fit:
             raise ValueError("SCPC requires unweighted regression")
         bread = coefficient_bread(x, names)
         scores = x * residuals[:, None]
-    if not hasattr(base, "effects"):
-        pw = getattr(base, "pinv_wexog", None)
-        wx = getattr(base, "wexog", None)
-        if (
-            pw is None
-            or wx is None
-            or not np.isfinite(pw).all()
-            or not np.isfinite(wx).all()
-            or not np.allclose(pw @ wx, np.eye(len(names)), atol=1e-2, rtol=0.0)
-        ):
-            raise ValueError(
-                "Fitted coefficients are not separately identified (rank-deficient host fit)"
-            )
+    # A dropped direction can be spread over many small entries. Check the full
+    # identity error in column-scaled units to avoid dependence on regressor units.
+    pw = getattr(base, "pinv_wexog", None)
+    wx = getattr(base, "wexog", None)
+    identified = False
+    if pw is not None and wx is not None:
+        scale = np.max(np.abs(wx), axis=0)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            error = (pw * scale[:, None]) @ (wx / scale) - np.eye(len(names))
+            identified = np.linalg.norm(error) <= 1e-2
+    # Statsmodels caches QR factors on the model even for older pinv results.
+    if not identified and hasattr(base, "effects") and hasattr(base, "exog_R"):
+        try:
+            identified = np.array_equal(params, np.linalg.solve(base.exog_R, base.effects))
+        except np.linalg.LinAlgError:
+            pass
+    if not identified:
+        raise ValueError(
+            "Fitted coefficients are not separately identified (rank-deficient host fit)"
+        )
     data = base.data
     frame = getattr(data, "frame", None)
     labels = data.row_labels

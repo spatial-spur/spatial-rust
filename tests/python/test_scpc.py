@@ -278,6 +278,24 @@ def test_statsmodels_external_default_index_needs_identifying_columns():
     np.testing.assert_allclose(scpc(direct, d, **opts).scpcstats, expected)
 
 
+def test_statsmodels_rejects_distributed_rank_loss_after_qr_refit():
+    # A lost direction with entries of size 1/m in the identity error.
+    m = 128
+    x = np.zeros((2 * m + 2, m + 1))
+    x[:m, :m] = x[m : 2 * m, :m] = np.eye(m) - (1 - 1 / 8) / m
+    x[-2:, -1] = 2.0**48
+    y = np.r_[np.full(m, 2.0), np.zeros(m), 2.0**26, -(2.0**26)]
+    opts = {"coords": np.arange(len(y))[:, None], "ncoef": 1, "uncond": True, "nthreads": 1}
+    model = sm.WLS(y, x)
+    fit = model.fit()
+    with pytest.raises(ValueError, match="rank-deficient host fit"):
+        scpc(fit, **opts)
+    qr = model.fit(method="qr")
+    np.testing.assert_allclose(scpc(qr, **opts).coef(), [8.0])
+    with pytest.raises(ValueError, match="rank-deficient host fit"):
+        scpc(fit, **opts)
+
+
 def test_scpc_validation_methods_and_metadata():
     assert TiedEigenspaceError.__module__ == "spatial_spur._native"
     info = build_info()
