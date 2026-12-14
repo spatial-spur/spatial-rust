@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use spatial_core::distance::canonical_coordinates;
-use spatial_core::preparation::regression_scores_with_directions;
+use spatial_core::preparation::fitted_regression;
 use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
     WeightBenchmark, WlsInputs,
@@ -129,21 +129,14 @@ pub(crate) fn load_fitted_regression(
         // are consolidated inside `spatial_core::run_fitted_scpc`.
         (Vec::new(), Vec::new(), Vec::new())
     } else {
-        let reg = regression_scores_with_directions(
+        let reg = fitted_regression(
             &design.x,
             &residuals,
-            p,
+            &estimates,
             design.z.as_deref().map(|z| (z, design.z_cols)),
+            y_scale_hint,
         )
         .map_err(format_core_error)?;
-        verify_normal_equations(
-            &reg.scores,
-            &residuals,
-            &design.x,
-            &estimates,
-            endog > 0,
-            y_scale_hint,
-        )?;
         (reg.scores, reg.bread, reg.direction_sq_sums)
     };
 
@@ -323,56 +316,4 @@ fn write_f64(path: &str, values: &[f64]) -> std::io::Result<()> {
         writer.write_all(&value.to_le_bytes())?;
     }
     writer.flush()
-}
-
-/// Confirm the supplied unweighted observations still satisfy `direction' * u == 0`.
-pub(crate) fn verify_normal_equations(
-    scores: &[f64],
-    residuals: &[f64],
-    design_x: &[f64],
-    estimates: &[f64],
-    is_iv: bool,
-    y_scale_hint: f64,
-) -> Result<(), String> {
-    let p = estimates.len();
-    let y_hat_max = design_x
-        .chunks_exact(p)
-        .map(|row| {
-            row.iter()
-                .zip(estimates)
-                .map(|(x, b)| x * b)
-                .sum::<f64>()
-                .abs()
-        })
-        .fold(0.0_f64, f64::max);
-    let u_max = residuals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let y_scale = y_scale_hint.max(y_hat_max + u_max);
-    let n_root = (residuals.len() as f64).sqrt();
-    for j in 0..p {
-        let abs_x = || design_x.chunks_exact(p).map(|row| row[j].abs());
-        let d_l1 = if is_iv {
-            let x_max = abs_x().fold(0.0_f64, f64::max);
-            if x_max == 0.0 {
-                continue;
-            }
-            x_max * abs_x().map(|x| (x / x_max).powi(2)).sum::<f64>().sqrt() * n_root
-        } else {
-            abs_x().sum::<f64>()
-        };
-        if !d_l1.is_finite() || d_l1 == 0.0 {
-            continue;
-        }
-        let (sum, l1) = scores.chunks_exact(p).fold((0.0, 0.0), |(sum, l1), row| {
-            (sum + row[j], l1 + row[j].abs())
-        });
-        let mean_score = (sum / d_l1).abs();
-        let mean_abs_score = l1 / d_l1;
-        let tol = 1e-6 * mean_abs_score + 64.0 * f64::EPSILON * y_scale;
-        if mean_score > tol {
-            return Err(
-                "current observations no longer satisfy the fitted normal equations".into(),
-            );
-        }
-    }
-    Ok(())
 }

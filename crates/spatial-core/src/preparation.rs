@@ -499,7 +499,7 @@ fn instrument_basis(
     if rank < min_rank {
         return Err(CoreError::invalid_input(rank_error));
     }
-    let basis = if rank == svd.s.len() {
+    let mut basis = if rank == svd.s.len() {
         svd.u
     } else {
         svd.u
@@ -507,6 +507,12 @@ fn instrument_basis(
             .flat_map(|row| row[..rank].iter().copied())
             .collect()
     };
+    // SVD roundoff on a zero instrument row must not create an IV score.
+    for (row, q) in z.chunks_exact(cols).zip(basis.chunks_exact_mut(rank)) {
+        if row.iter().all(|&v| v == 0.) {
+            q.fill(0.);
+        }
+    }
     Ok((basis, rank))
 }
 
@@ -527,7 +533,7 @@ pub fn regression_scores(
     columns: usize,
     instruments: Option<(&[f64], usize)>,
 ) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
-    let out = regression_scores_inner(x, residuals, columns, instruments, false)?;
+    let out = regression_scores_inner(x, residuals, columns, instruments, false, None)?;
     Ok((out.scores, out.bread))
 }
 
@@ -539,7 +545,97 @@ pub fn regression_scores_with_directions(
     columns: usize,
     instruments: Option<(&[f64], usize)>,
 ) -> Result<RegressionScores, CoreError> {
-    regression_scores_inner(x, residuals, columns, instruments, true)
+    let out = regression_scores_inner(x, residuals, columns, instruments, true, None)?;
+    if out
+        .direction_sq_sums
+        .iter()
+        .any(|v| !v.is_finite() || *v <= 0.0)
+    {
+        return Err(CoreError::invalid_input(
+            "regression direction norms exceed the floating-point range",
+        ));
+    }
+    Ok(out)
+}
+
+/// Prepare a host's fitted unweighted regression for both SCPC and SVP.
+/// The optional outcome scale protects checks after absorbing a large level.
+pub fn fitted_regression(
+    design_x: &[f64],
+    residuals: &[f64],
+    estimates: &[f64],
+    instruments: Option<(&[f64], usize)>,
+    y_scale_hint: f64,
+) -> Result<RegressionScores, CoreError> {
+    let p = estimates.len();
+    check_matrix(estimates, 1, p)?;
+    if !y_scale_hint.is_finite() || y_scale_hint < 0.0 {
+        return Err(CoreError::invalid_input("invalid fitted outcome scale"));
+    }
+    regression_scores_inner(
+        design_x,
+        residuals,
+        p,
+        instruments,
+        true,
+        Some((estimates, y_scale_hint)),
+    )
+}
+
+// Test orthogonality in the fitted column space, so adding a large level to
+// a regressor cannot conceal errors. For 2SLS the basis is Q_z U_c.
+fn normal_equations_hold(
+    left: &[f64],
+    x: &[f64],
+    residuals: &[f64],
+    beta: &[f64],
+    instruments: Option<(&[f64], usize)>,
+    y_scale_hint: f64,
+) -> Result<bool, CoreError> {
+    let rows = residuals.len();
+    let p = beta.len();
+    let mut u = residuals.to_vec();
+    // Zero leverage rows must not set the tolerance.
+    let (leverage, width) = instruments.unwrap_or((x, p));
+    for (row, value) in leverage.chunks_exact(width).zip(&mut u) {
+        if row.iter().all(|&v| v == 0.0) {
+            *value = 0.0;
+        }
+    }
+    let scale = u.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Ok(true);
+    }
+    for v in &mut u {
+        *v /= scale;
+    }
+    let u_norm = linalg::norm_in_scaled_units(u.iter().copied(), 1.0);
+    let y_hat = product(x, beta, rows, p, 1, false)?;
+    if y_hat.iter().any(|v| !v.is_finite()) {
+        return Err(CoreError::invalid_input(
+            "fitted values exceed the floating-point range",
+        ));
+    }
+    let max_y = y_hat.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let fitted_norm = if max_y > 0.0 {
+        (max_y / scale) * linalg::norm_in_scaled_units(y_hat.into_iter(), max_y)
+    } else {
+        0.0
+    };
+    let (u, rank) = match instruments {
+        Some((q, rank)) => (product(q, &u, rank, rows, 1, true)?, rank),
+        None => (u, rows),
+    };
+    let proj = product(left, &u, p, rank, 1, true)?;
+    let discrepancy = linalg::norm_in_scaled_units(proj.into_iter(), 1.0);
+    // A large fitted offset must not disable the check or overflow the tolerance.
+    let tol = (1e-6 * u_norm
+        + 64.0
+            * (rows as f64).sqrt()
+            * f64::EPSILON
+            * (fitted_norm.max(y_scale_hint / scale) + u_norm))
+        .min(1e-2 * u_norm);
+    Ok(discrepancy.is_finite() && tol.is_finite() && discrepancy <= tol)
 }
 
 fn regression_scores_inner(
@@ -548,6 +644,7 @@ fn regression_scores_inner(
     columns: usize,
     instruments: Option<(&[f64], usize)>,
     compute_dir_sq: bool,
+    verify: Option<(&[f64], f64)>,
 ) -> Result<RegressionScores, CoreError> {
     crate::threads::check_native_process()?;
     let n = residuals.len();
@@ -558,6 +655,16 @@ fn regression_scores_inner(
     }
     check_matrix(x, n, columns)?;
     check_matrix(residuals, n, 1)?;
+    let check = |left: &[f64], q: Option<(&[f64], usize)>| -> Result<(), CoreError> {
+        if let Some((beta, hint)) = verify {
+            if !normal_equations_hold(left, x, residuals, beta, q, hint)? {
+                return Err(CoreError::invalid_input(
+                    "current observations no longer satisfy the fitted normal equations",
+                ));
+            }
+        }
+        Ok(())
+    };
     let (mut scores, mut dual, singular_values, scales) = if let Some((z, width)) = instruments {
         if width < columns || width > i32::MAX as usize {
             return Err(CoreError::invalid_input("too few fitted instruments"));
@@ -586,6 +693,7 @@ fn regression_scores_inner(
                 "fitted coefficients are not separately identified (rank-deficient 2SLS projection)",
             ));
         }
+        check(&csvd.u, Some((&q, rank)))?;
         let mut fitted = product(&q, &c, n, rank, columns, false)?;
         for row in fitted.chunks_exact_mut(columns) {
             for (value, &scale) in row.iter_mut().zip(&scales) {
@@ -602,6 +710,7 @@ fn regression_scores_inner(
                 "fitted coefficients are not separately identified (rank-deficient design)",
             ));
         }
+        check(&fit.u, None)?;
         (x.to_vec(), fit.vt, fit.s, scales)
     };
     for (row, s) in dual.chunks_exact_mut(columns).zip(singular_values) {
@@ -621,11 +730,8 @@ fn regression_scores_inner(
         for (sq, &scale) in sums.iter_mut().zip(&scales) {
             *sq = (*sq * scale) * scale;
         }
-        if sums.iter().any(|v| !v.is_finite() || *v <= 0.0) {
-            return Err(CoreError::invalid_input(
-                "regression direction norms exceed the floating-point range",
-            ));
-        }
+        // Only SVP scale needs these squares. It checks the selected columns
+        // there, so an extreme nuisance unit cannot disable SCPC.
         sums
     } else {
         Vec::new()
@@ -864,39 +970,13 @@ fn prepare_wls_inputs(
         ));
     }
     if u_max > 0.0 {
-        let u_scaled: Vec<f64> = u_tilde.iter().map(|&v| v / u_max).collect();
-        let u_norm_scaled = linalg::norm_in_scaled_units(u_scaled.iter().copied(), 1.0);
         let tbeta: Vec<f64> = wls
             .full_coefficients
             .iter()
             .zip(&col_scale)
             .map(|(&b, &s)| b * s)
             .collect();
-        if tbeta.iter().any(|v| !v.is_finite()) {
-            return Err(CoreError::invalid_input(
-                "WLS fitted values exceed the floating-point range",
-            ));
-        }
-        let y_hat = product(&x_tilde, &tbeta, rows, p, 1, false)?;
-        let yh_max = y_hat.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        if !yh_max.is_finite() {
-            return Err(CoreError::invalid_input(
-                "WLS fitted values exceed the floating-point range",
-            ));
-        }
-        let y_hat_norm_scaled = if yh_max > 0.0 {
-            (yh_max / u_max) * linalg::norm_in_scaled_units(y_hat.iter().copied(), yh_max)
-        } else {
-            0.0
-        };
-        let proj = product(&svd.u, &u_scaled, p, rows, 1, true)?;
-        let proj_scaled = proj.iter().map(|v| v * v).sum::<f64>().sqrt();
-        // Cap relative orthogonality tolerance at 1% so a large fitted offset cannot
-        // disable the normal-equation check or overflow tolerance to +Inf.
-        let tol = (1e-6 * u_norm_scaled
-            + 64.0 * (rows as f64).sqrt() * f64::EPSILON * (y_hat_norm_scaled + u_norm_scaled))
-            .min(1e-2 * u_norm_scaled);
-        if !proj_scaled.is_finite() || !tol.is_finite() || proj_scaled > tol {
+        if !normal_equations_hold(&svd.u, &x_tilde, &u_tilde, &tbeta, None, 0.0)? {
             return Err(CoreError::invalid_input(
                 "fitted WLS model does not satisfy the weighted normal equations",
             ));
@@ -1742,6 +1822,42 @@ mod tests {
             let err = run_fitted_scpc(prep, &coords, 1, Metric::Euclidean, opts, false, None)
                 .unwrap_err();
             assert!(err.message().contains("between 1 and 1024"), "got: {err:?}");
+        }
+    }
+
+    #[test]
+    fn fitted_regression_checks_all_columns_even_when_only_one_slope_is_reported() {
+        let x = [1., -1., 1., 0., 1., 1.];
+        let u = [1., -2., 1.];
+        let b = [2., 0.5];
+        let reg = fitted_regression(&x, &u, &b, None, 0.).unwrap();
+        assert_eq!(reg.scores, [1., -1., -2., 0., 1., 1.]);
+        assert_eq!(reg.direction_sq_sums, [3., 2.]);
+        let bad = fitted_regression(&x, &[-2., 1., 1.], &b, None, 0.).unwrap_err();
+        assert!(bad.message().contains("normal equations"));
+        assert!(fitted_regression(&x, &u, &[2.], None, 0.).is_err());
+    }
+
+    #[test]
+    fn fitted_regression_cannot_hide_stale_residuals_behind_large_levels() {
+        let x = [1., 1e7 - 1., 1., 1e7 - 1., 1., 1e7 + 1., 1., 1e7 + 1.];
+        for z in [None, Some((x.as_slice(), 2))] {
+            fitted_regression(&x, &[-1., 1., -1., 1.], &[0., 0.], z, 0.).unwrap();
+            let err = fitted_regression(&x, &[-1., -1., 1., 1.], &[0., 0.], z, 0.).unwrap_err();
+            assert!(err.message().contains("normal equations"));
+        }
+        for (x, b) in [(1., 1e15), (1e307, 1e-307)] {
+            let err = fitted_regression(&[x; 32], &[0.125; 32], &[b], None, 0.).unwrap_err();
+            assert!(err.message().contains("normal equations"));
+        }
+        let x = [0., 1., 1., 0.];
+        for z in [None, Some((x.as_slice(), 1))] {
+            let u = [1e20, 1., 2., 1e20];
+            let err = fitted_regression(&x, &u, &[1.], z, 0.).unwrap_err();
+            assert!(err.message().contains("normal equations"));
+            let u = [1e20, -1., 1., 1e20];
+            let fit = fitted_regression(&x, &u, &[1.], z, 0.).unwrap();
+            assert_eq!((fit.scores[0], fit.scores[3]), (0., 0.));
         }
     }
 

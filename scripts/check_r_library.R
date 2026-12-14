@@ -23,7 +23,7 @@ symbols <- function(path) {
 
 for (pkg in packages) {
   loadNamespace(pkg)
-  for (sym in c("wrap__rust_run_model_scpc", "wrap__rust_run_spur_i0")) {
+  for (sym in c("wrap__rust_fitted_regression", "wrap__rust_run_model_scpc", "wrap__rust_run_spur_i0")) {
     stopifnot(is.loaded(sym, PACKAGE = pkg))
   }
   info <- .Call("wrap__rust_build_info", PACKAGE = pkg)

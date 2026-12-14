@@ -117,8 +117,9 @@ SP_DEF_GETTER(sp_r_ncols, int, Rf_ncols, 0)
 /* Reuse each arity's argument list for the declaration and forwarding call. */
 #define SP_CALL_ARGS_0(type, empty) empty
 #define SP_CALL_ARGS_1(type, empty) type a0
+#define SP_CALL_ARGS_4(type, empty) SP_CALL_ARGS_1(type, empty), type a1, type a2, type a3
 #define SP_CALL_ARGS_8(type, empty) \
-    SP_CALL_ARGS_1(type, empty), type a1, type a2, type a3, type a4, type a5, type a6, type a7
+    SP_CALL_ARGS_4(type, empty), type a4, type a5, type a6, type a7
 #define SP_CALL_ARGS_10(type, empty) SP_CALL_ARGS_8(type, empty), type a8, type a9
 #define SP_CALL_ARGS_11(type, empty) SP_CALL_ARGS_10(type, empty), type a10
 #define SP_CALL_ARGS_12(type, empty) SP_CALL_ARGS_11(type, empty), type a11
@@ -132,6 +133,7 @@ SP_DEF_GETTER(sp_r_ncols, int, Rf_ncols, 0)
     SP_CALL_ARGS_21(type, empty), type a21, type a22
 
 #define SP_CALL_ENTRIES(entry) \
+    entry(wrap__rust_fitted_regression, 4) \
     entry(wrap__rust_run_model_scpc, 23) \
     entry(wrap__rust_build_info, 0) \
     entry(wrap__rust_canonical_lonlat, 1) \

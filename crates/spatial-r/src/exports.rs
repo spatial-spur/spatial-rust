@@ -1061,6 +1061,50 @@ pub unsafe extern "C" fn wrap__rust_run_spur_pipeline(
     })
 }
 
+fn read_design(
+    matrix: Option<RealMatrixView<'_>>,
+    n_obs: usize,
+) -> Result<(Option<Vec<f64>>, usize), String> {
+    let Some(m) = matrix else {
+        return Ok((None, 0));
+    };
+    if m.nrows != n_obs {
+        return Err("a model matrix has the wrong number of observations".into());
+    }
+    Ok((Some(m.row_major()?), m.ncols))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wrap__rust_fitted_regression(
+    design: SEXP,
+    residuals: SEXP,
+    coefficients: SEXP,
+    instruments: SEXP,
+) -> SEXP {
+    wrap_call(|| {
+        let x = as_f64_matrix(design, "design")?;
+        let e = as_f64_slice(residuals, "residuals")?;
+        let b = as_f64_slice(coefficients, "coefficients")?;
+        let (n, p) = (x.nrows, x.ncols);
+        if e.len() != n || b.len() != p {
+            return Err("inconsistent fitted matrix dimensions".into());
+        }
+        let (z, width) = read_design(as_opt_f64_matrix(instruments, "instruments")?, n)?;
+        let fit = spatial_core::preparation::fitted_regression(
+            &x.row_major()?,
+            e,
+            b,
+            z.as_deref().map(|cols| (cols, width)),
+            0.,
+        )?;
+        let mut out = RListBuilder::new();
+        out.real_mat("scores", &fit.scores, n, p)?;
+        out.real_mat("bread", &fit.bread, p, p)?;
+        out.real_vec("direction_sq_sums", &fit.direction_sq_sums)?;
+        Ok(out.finish()?)
+    })
+}
+
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn wrap__rust_run_model_scpc(
@@ -1119,22 +1163,8 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         let cluster = parse_r_index_slice(cluster_slice, n, "cluster_id", "clusters")?;
         let n_obs = cluster.as_ref().map_or(n, Vec::len);
         let fe = parse_r_index_slice(fe_slice, n_obs, "fe_id", "observations")?;
-        let read_design =
-            |matrix: Option<crate::r_ffi::RealMatrixView<'_>>| -> Result<(Option<Vec<f64>>, usize), String> {
-                match matrix {
-                    None => Ok((None, 0)),
-                    Some(m) => {
-                        if m.nrows != n_obs {
-                            return Err(
-                                "a model matrix has the wrong number of observations".to_string()
-                            );
-                        }
-                        Ok((Some(m.row_major()?), m.ncols))
-                    }
-                }
-            };
-        let (x, design_cols) = read_design(design)?;
-        let (z, instrument_cols) = read_design(instruments)?;
+        let (x, design_cols) = read_design(design, n_obs)?;
+        let (z, instrument_cols) = read_design(instruments, n_obs)?;
         let (p, obs_scores, bread_rows, wls) = if let Some(w) = weights_slice {
             if scores.is_some() || bread.is_some() {
                 return Err(
