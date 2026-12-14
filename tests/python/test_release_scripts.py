@@ -35,20 +35,27 @@ def test_r_universe_requires_matching_source_and_six_release_binaries(tmp_path, 
     api = tmp_path / "api/packages/spatialSpur"
     api.parent.mkdir(parents=True)
     digest = hashlib.sha256(b"built").hexdigest()
-    build = dict(r="4.6.2", version="0.9.0", commit="current", status="success")
+    build = {
+        "r": "4.6.2",
+        "version": "0.9.0",
+        "commit": "current",
+        "status": "success",
+        "distro": "resolute",
+        "fileid": f"https://r2.ropensci.org/{digest}",
+    }
     binaries = [
-        dict(build, os=os, arch=arch, distro="resolute", fileid=f"https://r2.ropensci.org/{digest}")
+        {**build, "os": os, "arch": arch}
         for os in ("linux", "mac", "win")
         for arch in ("x86_64", "aarch64")
     ]
-    package = dict(
-        Version="0.9.0",
-        RemoteSha="current",
-        _status="success",
-        _rbuild="4.6.2",
-        _sha256=digest,
-        _binaries=binaries,
-    )
+    package = {
+        "Version": "0.9.0",
+        "RemoteSha": "current",
+        "_status": "success",
+        "_rbuild": "4.6.2",
+        "_sha256": digest,
+        "_binaries": binaries,
+    }
     api.write_text(json.dumps(package))
     with pytest.raises(ValueError, match="source"):
         publication.verify_universe("0.9.0", "previous")
