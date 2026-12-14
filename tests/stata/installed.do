@@ -464,6 +464,70 @@ assert "`r(estimator)'" == "2sls" & rowsof(r(stats)) == 2
 svpscale, q(4) nrep(1500) seed(7) nthreads(1)
 assert "`r(estimator)'" == "2sls" & rowsof(r(stats)) == 2
 
+// Posting a fitted model preserves the selected sample, design and IV score directions.
+preserve
+gen double fit_w = 1 + g
+foreach kind in ols wls iv {
+    local postopts
+    if "`kind'" == "iv" {
+        quietly ivregress 2sls y (x = z) if _n > 4
+        local postopts endogenous(x) instruments(z)
+    }
+    else if "`kind'" == "wls" {
+        quietly regress y x if _n > 4 [aw=fit_w]
+        local postopts weights(fit_w)
+    }
+    else quietly regress y x if _n > 4
+    matrix fitted_b = e(b)
+    quietly predict double fit_u if e(sample), residuals
+    quietly scpc, nthreads(1)
+    matrix direct_scpc = e(scpcstats)
+    if "`kind'" != "wls" {
+        quietly svptest, q(4) nthreads(1)
+        matrix direct_svp = r(stats)
+    }
+    spatial_fit if e(sample), coefficients(fitted_b) residuals(fit_u) `postopts'
+    quietly scpc, nthreads(1)
+    assert "`e(cmd)'" == "spatial_fit" & e(N) == _N - 4
+    assert mreldif(direct_scpc, e(scpcstats)) < 1e-10
+    if "`kind'" != "wls" {
+        quietly svptest, q(4) nthreads(1)
+        assert mreldif(direct_svp, r(stats)) < 1e-10
+    }
+    else {
+        capture quietly svptest, q(4) nthreads(1)
+        assert _rc == 198
+    }
+    capture spatial_fit, coefficients(fitted_b) residuals(fit_u) `postopts'
+    assert _rc == 198
+    quietly replace fit_u = fit_u + 1 in 10
+    capture quietly scpc, nthreads(1)
+    assert _rc != 0
+    drop fit_u
+}
+capture spatial_fit, coefficients(fitted_b) residuals(y) weights(fit_w) endogenous(x) instruments(z)
+assert _rc == 198
+replace fit_w = 0 in 1
+capture spatial_fit, coefficients(fitted_b) residuals(y) weights(fit_w)
+assert _rc == 198
+matrix wrong_order = (1,2,3)
+matrix colnames wrong_order = g x _cons
+capture spatial_fit, coefficients(wrong_order) residuals(y) endogenous(x) instruments(z)
+assert _rc == 198
+quietly regress y x
+matrix small_b = 1e-12 * e(b)
+quietly predict double fit_u, residuals
+quietly replace fit_u = 1e-12 * fit_u
+spatial_fit, coefficients(small_b) residuals(fit_u)
+quietly scpc, nthreads(1)
+quietly replace fit_u = fit_u * 2
+capture quietly scpc, nthreads(1)
+assert _rc == 198
+capture quietly svptest, q(4) nthreads(1)
+assert _rc == 198
+assert `"`c(rngstate)'"' == `"`state'"'
+restore
+
 // Native WLS SCPC: aweight and pweight, both/raw/precision, w=1 == OLS, fweight rejected.
 preserve
 gen double w_const = 3.25

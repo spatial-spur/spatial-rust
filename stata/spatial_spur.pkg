@@ -8,6 +8,7 @@ d Author: Paul David Boll, Daniel Goettlich, Sascha O. Becker, and Hans-Joachim 
 d Support: https://github.com/spatial-spur/spatial-rust
 f _spatial_spur.ado
 f scpc.ado
+f spatial_fit.ado
 f spur.ado
 f spurtest.ado
 f spurtransform.ado
@@ -16,6 +17,7 @@ f svptest.ado
 f svpscale.ado
 f spatial_spur.plugin
 f scpc.sthlp
+f spatial_fit.sthlp
 f spur.sthlp
 f spurtest.sthlp
 f spurtransform.sthlp
