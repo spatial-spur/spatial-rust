@@ -47,7 +47,7 @@ fn cholesky_lower(cov: &[f64], n: usize) -> Vec<f64> {
 
 #[test]
 fn svp_null_size_and_alternative_power() {
-    assert_eq!(SPEC_VERSION, "0.7.0");
+    assert_eq!(SPEC_VERSION, "0.8.0");
     let m = 56usize;
     let r = 300usize;
     let coords = make_map(m, 2025);

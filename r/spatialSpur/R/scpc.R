@@ -58,7 +58,8 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
                  large_n_seed = 1, uncond = FALSE, cvs = FALSE, backend = NULL,
                  nthreads = NULL, coords = NULL, geographic = FALSE, row_id = NULL,
                  units = NULL, inference = NULL, landmarks = 1000L,
-                 landmark_samples = 20L, cv_tolerance = 0.001) {
+                 landmark_samples = 20L, cv_tolerance = 0.001,
+                 weight_benchmark = NULL) {
   execution <- .execution(backend, nthreads)
   uncond <- .scalar_logical(uncond, "uncond")
   cvs <- .scalar_logical(cvs, "cvs")
@@ -68,13 +69,25 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   landmarks_val <- .integer_option(landmarks, "landmarks", 2)
   samples_val <- .integer_option(landmark_samples, "landmark_samples")
   fit <- .fitted_model(model)
-  estimator <- if (is.null(fit$z)) "ols" else "2sls"
+  estimator <- if (!is.null(fit$weights)) "wls" else if (is.null(fit$z)) "ols" else "2sls"
   conditional <- paste0("conditional_", estimator)
   if (is.null(inference)) inference <- if (uncond) "unconditional" else conditional
   if (!inference %in% c(conditional, "unconditional") ||
       (uncond && inference != "unconditional")) {
     stop("The requested inference is incompatible with this fitted ", estimator, " model",
          call. = FALSE)
+  }
+  if (identical(inference, "conditional_wls")) {
+    resolved_benchmark <- if (is.null(weight_benchmark)) "both" else weight_benchmark
+    if (!is.character(resolved_benchmark) || length(resolved_benchmark) != 1L ||
+        is.na(resolved_benchmark) || !resolved_benchmark %in% c("both", "raw", "precision")) {
+      stop("weight_benchmark must be 'both', 'raw', or 'precision'", call. = FALSE)
+    }
+  } else {
+    if (!is.null(weight_benchmark)) {
+      stop("weight_benchmark is only supported for conditional WLS SCPC", call. = FALSE)
+    }
+    resolved_benchmark <- NULL
   }
   loc <- .prepare_fit_sites(fit, data, lon, lat, coords_euclidean, coords,
                             geographic, units, cluster, row_id)
@@ -90,15 +103,19 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   })
   coef_names <- names(fit$estimates)[use]
   conditional <- inference != "unconditional"
+  is_wls <- !is.null(fit$weights)
   out <- .handle_native_result(.Call(wrap__rust_run_model_scpc,
     sites$coords, geographic, avc, cvs, as.double(fit$estimates[use]),
-    .real_matrix(fit$scores, "Fitted scores"), fit$bread[use, , drop = FALSE],
-    if (conditional) fit$x, if (conditional) fit$z,
+    if (!is_wls) .real_matrix(fit$scores, "Fitted scores"),
+    if (!is_wls) fit$bread[use, , drop = FALSE],
+    if (conditional || is_wls) fit$x, if (conditional) fit$z,
     if (!is.null(sites$group)) sites$group - 1L,
     if (conditional && !is.null(fit$fe)) fit$fe - 1L,
     execution$nthreads_requested, inference, method,
     seed, as.integer(landmarks_val), as.integer(samples_val), cv_tolerance,
-    if (conditional) fit$residualize))
+    if (conditional) fit$residualize, if (is_wls) fit$weights,
+    if (is.null(resolved_benchmark)) "both" else resolved_benchmark,
+    if (is_wls) fit$residuals, if (is_wls) as.double(fit$estimates)))
   if ("near_fitted_rank_cutoff" %in% out$advisories) {
     warning("The fitted SCPC design is close to the numerical rank cutoff. Check for nearly redundant regressors or instruments.",
             call. = FALSE)
@@ -108,6 +125,7 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   names(out$critical_95) <- coef_names
   rownames(out$wfin) <- as.character(sites$ids)
   metadata <- list(W = out$wfin, cv = out$cvfin, inference = inference, estimator = estimator,
+    weight_benchmark = resolved_benchmark,
     method = method, avc = avc, observations = rows, sites = sites$ids, coordinates = sites$coords,
     site_membership = if (is.null(sites$group)) seq_along(rows) else sites$group,
     n_obs = length(rows), n_sites = length(sites$ids),
@@ -124,11 +142,14 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
 .print_scpc_body <- function(obj, summary_mode = FALSE, ...) {
   if (summary_mode) {
     cat("SCPC Inference Summary\n")
-    cat("Inference:", obj$inference, "| Estimator:", obj$estimator, "| Method:", obj$method, "\n")
+    wb <- if (!is.null(obj$weight_benchmark)) paste(" | Weight benchmark:", obj$weight_benchmark) else ""
+    cat("Inference:", obj$inference, "| Estimator:", obj$estimator, "| Method:",
+        paste0(obj$method, wb), "\n")
     cat("Observations:", obj$n_obs, "| Sites:", obj$n_sites, "| q:", obj$q, "| avc:", obj$avc, "\n")
     cat("Backend: rust (", obj$execution$linalg_provider, ")\n", sep = "")
   } else {
-    cat("SCPC ", obj$inference, ", ", obj$method, ", q = ", obj$q, ", avc = ", format(obj$avc),
+    wb <- if (!is.null(obj$weight_benchmark)) paste0(", weight_benchmark = ", obj$weight_benchmark) else ""
+    cat("SCPC ", obj$inference, wb, ", ", obj$method, ", q = ", obj$q, ", avc = ", format(obj$avc),
         ", backend = rust (", obj$execution$linalg_provider, ")\n", sep = "")
   }
   if (identical(obj$method, "nystrom") && !is.null(obj$approximation)) {

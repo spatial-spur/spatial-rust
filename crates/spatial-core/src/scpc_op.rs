@@ -25,6 +25,13 @@ const INITIAL_PREFIX_LIMIT: usize = 20;
 /// Left and right factors of the transposed projection, followed by their width.
 pub(crate) type ProjectionFactors<'a> = (&'a [f64], &'a [f64], usize);
 
+/// Additional conditional SCPC family inputs evaluated alongside the primary conditional family.
+pub(crate) struct ConditionalFamily<'a> {
+    pub(crate) xj: &'a [f64],
+    pub(crate) xjs: &'a [f64],
+    pub(crate) projection: Option<ProjectionFactors<'a>>,
+}
+
 /// Complete internal input bundle for exact or Nyström SCPC inference.
 ///
 /// All two-dimensional arrays are contiguous and row-major.
@@ -240,7 +247,7 @@ fn build_conditional_basis(
         xjs: Some(xjs),
         projection,
     };
-    conditional_basis(wfin, q, &common, xj, xjs, col_j, None)
+    conditional_basis(wfin, q, &common, xj, xjs, projection, col_j, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,6 +257,7 @@ fn conditional_basis(
     common: &ScpcRequest<'_>,
     xj: &[f64],
     xjs: &[f64],
+    projection: Option<ProjectionFactors<'_>>,
     col_j: usize,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<Vec<f64>, CoreError> {
@@ -293,7 +301,7 @@ fn conditional_basis(
         } else if let Some(ids) = fe_id {
             crate::preparation::within(&mut weighted, q, ids, false)?;
         }
-        if let Some((u, v, proj_rank)) = common.projection {
+        if let Some((u, v, proj_rank)) = projection {
             let mut vtw = crate::zeroed(&[proj_rank, q], "fixed-effect score projection")?;
             let mut adjustment = crate::zeroed(&[m_obs, q], "fixed-effect score adjustment")?;
             linalg::multiply(v, &weighted, &mut vtw, proj_rank, m_obs, q, true);
@@ -318,7 +326,7 @@ fn conditional_basis(
         }
         pre_frob = denominator_norm(&wx, width);
 
-        if let Some((u, v, proj_rank)) = common.projection {
+        if let Some((u, v, proj_rank)) = projection {
             let mut u_cl = crate::zeroed(&[n, proj_rank], "clustered projection left factor")?;
             let mut v_cl = crate::zeroed(&[n, proj_rank], "clustered projection right factor")?;
             for i in 0..m_obs {
@@ -567,14 +575,40 @@ fn finalize_scpc_output(
 
     let conditional = omsx_list
         .map(|omegas| {
+            debug_assert_eq!(omegas.len() % k_use, 0);
+            let n_families = omegas.len() / k_use;
             map_indices(k_use, |j| {
-                let family = ProbabilityFamily::new(&omegas[j], q + 1, q)?;
                 let mut ws = ProbabilityWorkspace::new(q);
-                let cv = ws
-                    .critical_with_hint(&family, 0.05, cv_tolerance, Some(cvfin))?
-                    .cv;
-                let p = ws.maximum(&family, tau_vec[j].abs() / q_root, TailKind::Inclusive)?;
-                Ok((p, cv, extra_cutoffs(&family, cv)?))
+                let mut best_p: Option<(f64, usize)> = None;
+                let mut best_cv = 0.0_f64;
+                let mut best_extra: Option<[f64; 4]> = None;
+                for f in 0..n_families {
+                    let family = ProbabilityFamily::new(&omegas[f * k_use + j], q + 1, q)?;
+                    let cv = ws
+                        .critical_with_hint(&family, 0.05, cv_tolerance, Some(cvfin))?
+                        .cv;
+                    let p = ws.maximum(&family, tau_vec[j].abs() / q_root, TailKind::Inclusive)?;
+                    let extra = extra_cutoffs(&family, cv)?;
+                    if best_p.is_none_or(|prev| p.0 > prev.0) {
+                        best_p = Some(p);
+                    }
+                    best_cv = best_cv.max(cv);
+                    if let Some(ex) = extra {
+                        match &mut best_extra {
+                            Some(prev) => {
+                                for (a, b) in prev.iter_mut().zip(ex) {
+                                    *a = a.max(b);
+                                }
+                            }
+                            None => best_extra = Some(ex),
+                        }
+                    }
+                }
+                Ok((
+                    best_p.expect("at least one conditional family"),
+                    best_cv,
+                    best_extra,
+                ))
             })
         })
         .transpose()?;
@@ -649,19 +683,19 @@ struct ScpcPhaseOne<'a> {
     basis_metadata: BasisMetadata,
 }
 
-fn project_conditional_weights(
+fn project_conditional_family(
     geom: &UnitDiameterGeometry<'_>,
     wfin: &[f64],
     q: usize,
     common: &ScpcRequest<'_>,
+    family: &ConditionalFamily<'_>,
     residualize: Option<&Residualize<'_>>,
 ) -> Result<Vec<Vec<f64>>, CoreError> {
     let k_use = common.coef.len();
-    let (xj, _) = normalized_columns(common.xj.expect("validated conditional xj"), k_use);
-    let xjs = common.xjs.expect("validated conditional xjs");
+    let (xj, _) = normalized_columns(family.xj, k_use);
     let width = q + 1;
     let project_col = |j, host: Option<&Residualize<'_>>| {
-        let wx = conditional_basis(wfin, q, common, &xj, xjs, j, host)?;
+        let wx = conditional_basis(wfin, q, common, &xj, family.xjs, family.projection, j, host)?;
         check_colocation_group_degeneracy(&wx, geom.locations(), width, j)?;
         Ok(normalize_covariance_basis(wx))
     };
@@ -672,17 +706,54 @@ fn project_conditional_weights(
     }
 }
 
+fn project_conditional_weights(
+    geom: &UnitDiameterGeometry<'_>,
+    wfin: &[f64],
+    q: usize,
+    common: &ScpcRequest<'_>,
+    extra_conditional: &[ConditionalFamily<'_>],
+    residualize: Option<&Residualize<'_>>,
+) -> Result<Vec<Vec<f64>>, CoreError> {
+    let primary = ConditionalFamily {
+        xj: common.xj.expect("validated conditional xj"),
+        xjs: common.xjs.expect("validated conditional xjs"),
+        projection: common.projection,
+    };
+    let mut out = project_conditional_family(geom, wfin, q, common, &primary, residualize)?;
+    for alt in extra_conditional {
+        out.extend(project_conditional_family(
+            geom,
+            wfin,
+            q,
+            common,
+            alt,
+            residualize,
+        )?);
+    }
+    Ok(out)
+}
+
 fn finish_scpc_pipeline(
     phase1: ScpcPhaseOne<'_>,
     common: &ScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
+    extra_conditional: &[ConditionalFamily<'_>],
 ) -> Result<ScpcOutput, CoreError> {
     let q = phase1.selected.q;
     let width = q + 1;
     // Host fixed-effect callbacks execute strictly on the initiating thread without requiring Sync.
     let conditional = common.options.inference != Unconditional;
     let precomputed_wx = (conditional && residualize.is_some())
-        .then(|| project_conditional_weights(&phase1.geom, &phase1.wfin, q, common, residualize))
+        .then(|| {
+            project_conditional_weights(
+                &phase1.geom,
+                &phase1.wfin,
+                q,
+                common,
+                extra_conditional,
+                residualize,
+            )
+        })
         .transpose()?;
 
     run_with_threads(common.options.nthreads, || {
@@ -696,6 +767,7 @@ fn finish_scpc_pipeline(
                 &phase1.wfin,
                 q,
                 common,
+                extra_conditional,
                 None,
             )?)
         };
@@ -716,6 +788,7 @@ fn finish_scpc_pipeline(
 pub(crate) fn run_scpc_prepared(
     common: ScpcRequest<'_>,
     residualize: Option<&Residualize<'_>>,
+    extra_conditional: &[ConditionalFamily<'_>],
 ) -> Result<ScpcOutput, CoreError> {
     // Fitted preparation checks sample and array dimensions, site membership,
     // and finiteness of the influence and direction arrays before this call.
@@ -843,7 +916,7 @@ pub(crate) fn run_scpc_prepared(
         },
     )??;
 
-    finish_scpc_pipeline(phase1, &common, residualize)
+    finish_scpc_pipeline(phase1, &common, residualize, extra_conditional)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 Package: spatialSpur
 Type: Package
 Title: Spatial Correlation-Robust Inference and Unit Root Diagnostics
-Version: 0.7.0
+Version: 0.8.0
 Authors@R: c(
     person("Paul David", "Boll", email = "david.boll@warwick.ac.uk", role = c("aut", "cre", "cph")),
     person("Daniel", "Goettlich", role = c("aut", "cph")),

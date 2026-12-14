@@ -130,7 +130,7 @@ fn cluster_coordinates(
     let m_obs = cl_raw.len();
     if m_obs < 2 {
         return Err(format!(
-            "too few active observations ({m_obs}) for clustered SCPC"
+            "too few active observations ({m_obs}) for clustered spatial estimation"
         ));
     }
     let mut cluster_id = Vec::with_capacity(m_obs);
@@ -145,7 +145,9 @@ fn cluster_coordinates(
     }
     let n_clust = max_id + 1;
     if n_clust < 2 {
-        return Err(format!("too few active clusters ({n_clust}) for SCPC"));
+        return Err(format!(
+            "too few active clusters ({n_clust}) for spatial estimation"
+        ));
     }
 
     let mut seen = vec![false; n_clust];
@@ -200,6 +202,7 @@ impl LoadedStataScpc {
             direction_design: None,
             cluster_ids: self.cluster_id.as_deref(),
             fixed_effects: None,
+            wls: None,
         }
     }
 }
@@ -917,13 +920,20 @@ mod tests {
             "meta",
             "_",
             "10.0",
+            "0",
+            "both",
         ];
-        assert!(fitted::run_scpc(&args[..23])
+        assert!(fitted::run_scpc(&args[..25])
             .unwrap_err()
             .contains("argument count"));
         let mut bad_seed = args;
         bad_seed[13] = "-1";
         assert!(fitted::run_scpc(&bad_seed).unwrap_err().contains("seed"));
+        let mut bad_wb = args;
+        bad_wb[25] = "bogus";
+        assert!(fitted::run_scpc(&bad_wb)
+            .unwrap_err()
+            .contains("wbenchmark"));
         assert!(dispatch(&["require_spec", spatial_core::SPEC_VERSION]).is_ok());
         assert!(dispatch(&["require_spec", "0.0.0"])
             .unwrap_err()
@@ -1094,5 +1104,52 @@ mod tests {
             fitted::verify_normal_equations(&zero_scores, &zero_u, &design.x, &b, false, 1.0)
                 .is_ok()
         );
+
+        // Weighted normal equations are verified in `spatial_core::preparation`.
+        let weights: Vec<f64> = (0..n).map(|i| 0.5 + (i % 5) as f64).collect();
+        let sum_w: f64 = weights.iter().sum();
+        let sum_wx: f64 = weights.iter().zip(&x_raw).map(|(w, x)| w * x).sum();
+        let sum_wxx: f64 = weights.iter().zip(&x_raw).map(|(w, x)| w * x * x).sum();
+        let raw_e: Vec<f64> = (0..n).map(|i| ((i + 1) as f64 * 0.7).sin()).collect();
+        let sum_we: f64 = weights.iter().zip(&raw_e).map(|(w, e)| w * e).sum();
+        let sum_wxe: f64 = weights
+            .iter()
+            .zip(&x_raw)
+            .zip(&raw_e)
+            .map(|((w, x), e)| w * x * e)
+            .sum();
+        let det = sum_w * sum_wxx - sum_wx * sum_wx;
+        let a0 = (sum_wxx * sum_we - sum_wx * sum_wxe) / det;
+        let a1 = (-sum_wx * sum_we + sum_w * sum_wxe) / det;
+        let u_wls: Vec<f64> = (0..n).map(|i| raw_e[i] - a0 - a1 * x_raw[i]).collect();
+        let check_wls = |u: &[f64]| {
+            spatial_core::preparation::prepare_scpc_inputs(ScpcPreparation {
+                n_sites: n,
+                n_obs: n,
+                n_scores: p,
+                coefficients: &b,
+                bread: &[],
+                scores: &[],
+                design: Some(&design.x),
+                design_cols: p,
+                instruments: None,
+                instrument_cols: 0,
+                direction_design: None,
+                cluster_ids: None,
+                fixed_effects: None,
+                wls: Some(spatial_core::WlsInputs {
+                    weights: &weights,
+                    residuals: u,
+                    full_coefficients: &b,
+                }),
+            })
+        };
+        assert!(check_wls(&u_wls).is_ok());
+        let mut u_wls_stale = u_wls;
+        u_wls_stale.swap(0, 1);
+        assert!(check_wls(&u_wls_stale)
+            .unwrap_err()
+            .message()
+            .contains("normal equations"));
     }
 }

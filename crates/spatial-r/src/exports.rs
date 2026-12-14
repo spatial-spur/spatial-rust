@@ -9,7 +9,7 @@ use spatial_core::{
     Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcOutput, ScpcPreparation,
     SpurHalfLifeOutput, SpurHalfLifePointOutput, SpurI0Output, SpurI1Output, SpurPipelineRequest,
     SpurRequest, SpurTransformKind, SpurTransformRequest, SvpGeometry, SvpScaleRequest,
-    SvpTestRequest,
+    SvpTestRequest, WeightBenchmark, WlsInputs,
 };
 
 use crate::r_ffi::{
@@ -651,6 +651,7 @@ unsafe fn run_spur_test_r_impl(
     draws: SEXP,
     tuning_draws: SEXP,
     nthreads: SEXP,
+    cluster_id: SEXP,
     is_i0: bool,
 ) -> Result<SEXP, ScpcError> {
     let coords = as_f64_matrix(coords, "coords")?;
@@ -662,10 +663,13 @@ unsafe fn run_spur_test_r_impl(
     let nrep_tune_opt = as_opt_i32(nrep_tune, "nrep_tune")?;
     let seed_opt = as_opt_uint32(seed, "seed")?;
     let nthreads_usize = parse_r_nthreads(as_opt_i32(nthreads, "nthreads")?)?;
+    let cluster_slice = as_opt_i32_slice(cluster_id, "cluster_id")?;
 
-    let n = coords.nrows;
+    let n_sites = coords.nrows;
     let d = coords.ncols;
-    let n_y = spur_matrix_cols(&y, n, "Y", "coords rows n")?;
+    let cluster = parse_r_index_slice(cluster_slice, n_sites, "cluster_id", "sites")?;
+    let n_obs = cluster.as_ref().map_or(n_sites, Vec::len);
+    let n_y = spur_matrix_cols(&y, n_obs, "Y", "observations")?;
     let metric = metric_from_latlong(latlong);
 
     let coords_rm = coords.row_major()?;
@@ -682,20 +686,21 @@ unsafe fn run_spur_test_r_impl(
         None => (None, 0usize),
         Some(xs) => {
             let xm = as_f64_matrix(xs, "x_in")?;
-            let kx = spur_matrix_cols(&xm, n, "X_in", "n")?;
+            let kx = spur_matrix_cols(&xm, n_obs, "X_in", "observations")?;
             (Some(xm.row_major()?), kx)
         }
     };
 
     let req = SpurRequest {
         coords: &coords_rm,
-        n,
+        n: n_obs,
         d,
         metric,
         y: &y_rm,
         n_y,
         x_in: x_rm.as_deref(),
         k_x,
+        cluster_id: cluster.as_deref(),
         draws: r_draws.as_borrowed(),
         q: q_usize,
         nthreads: nthreads_usize,
@@ -771,6 +776,7 @@ macro_rules! wrap_r_spur_test {
             draws: SEXP,
             tuning_draws: SEXP,
             nthreads: SEXP,
+            cluster_id: SEXP,
         ) -> SEXP {
             wrap_call(|| {
                 run_spur_test_r_impl(
@@ -785,6 +791,7 @@ macro_rules! wrap_r_spur_test {
                     draws,
                     tuning_draws,
                     nthreads,
+                    cluster_id,
                     $is_i0,
                 )
             })
@@ -808,6 +815,7 @@ unsafe fn parse_r_hl_common(
     draws: SEXP,
     level: SEXP,
     nthreads: SEXP,
+    cluster_id: SEXP,
 ) -> Result<OwnedSpurHalfLifeRequest, ScpcError> {
     let coords = as_f64_matrix(coords, "coords")?;
     let latlong = as_bool(latlong, "latlong")?;
@@ -818,17 +826,21 @@ unsafe fn parse_r_hl_common(
     let seed_opt = as_opt_uint32(seed, "seed")?;
     let level = as_f64(level, "level")?;
     let nthreads_usize = parse_r_nthreads(as_opt_i32(nthreads, "nthreads")?)?;
-    let (n, d) = (coords.nrows, coords.ncols);
-    check_y_length(y_slice.len(), n)?;
+    let cluster_slice = as_opt_i32_slice(cluster_id, "cluster_id")?;
+    let (n_sites, d) = (coords.nrows, coords.ncols);
+    let cluster = parse_r_index_slice(cluster_slice, n_sites, "cluster_id", "sites")?;
+    let n_obs = cluster.as_ref().map_or(n_sites, Vec::len);
+    check_y_length(y_slice.len(), n_obs)?;
     let metric = metric_from_latlong(latlong);
     let coords_rm = coords.row_major()?;
     let r_draws = resolve_r_halflife_draws(q_usize, nrep_opt, seed_opt, draws)?;
     Ok(OwnedSpurHalfLifeRequest {
         coords: coords_rm,
-        n,
+        n: n_obs,
         d,
         metric,
         y: y_slice.to_vec(),
+        cluster_id: cluster,
         q: q_usize,
         draws: r_draws,
         level,
@@ -849,9 +861,12 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife(
     level: SEXP,
     normdist: SEXP,
     nthreads: SEXP,
+    cluster_id: SEXP,
 ) -> SEXP {
     wrap_call(|| {
-        let request = parse_r_hl_common(coords, latlong, y, q, nrep, seed, draws, level, nthreads)?;
+        let request = parse_r_hl_common(
+            coords, latlong, y, q, nrep, seed, draws, level, nthreads, cluster_id,
+        )?;
         let normdist = as_bool(normdist, "normdist")?;
         let out = request.confidence_set()?;
         Ok(build_r_spur_hl_list(out, normdist)?)
@@ -872,11 +887,14 @@ pub unsafe extern "C" fn wrap__rust_run_spur_halflife_point(
     normdist: SEXP,
     level: SEXP,
     nthreads: SEXP,
+    cluster_id: SEXP,
 ) -> SEXP {
     wrap_call(|| {
         let h0_val = as_f64(h0, "h0")?;
         let normdist = as_bool(normdist, "normdist")?;
-        let request = parse_r_hl_common(coords, latlong, y, q, nrep, seed, draws, level, nthreads)?;
+        let request = parse_r_hl_common(
+            coords, latlong, y, q, nrep, seed, draws, level, nthreads, cluster_id,
+        )?;
         let out = request.test_point(h0_val, normdist)?;
         Ok(build_r_spur_hl_point_list(out)?)
     })
@@ -1065,6 +1083,10 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
     samples: SEXP,
     cv_tolerance: SEXP,
     residualizer: SEXP,
+    weights: SEXP,
+    weight_benchmark: SEXP,
+    residuals: SEXP,
+    full_coef: SEXP,
 ) -> SEXP {
     wrap_call(|| {
         let coords = as_f64_matrix(coords, "coords")?;
@@ -1072,8 +1094,8 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         let avc = as_f64(avc, "avc")?;
         let cvs = as_bool(cvs, "cvs")?;
         let coefficients = as_f64_slice(coef, "coef")?.to_vec();
-        let scores = as_f64_matrix(scores, "scores")?;
-        let bread = as_f64_matrix(bread, "bread")?;
+        let scores = as_opt_f64_matrix(scores, "scores")?;
+        let bread = as_opt_f64_matrix(bread, "bread")?;
         let design = as_opt_f64_matrix(design, "design")?;
         let instruments = as_opt_f64_matrix(instruments, "instruments")?;
         let cluster_slice = as_opt_i32_slice(cluster_id, "cluster_id")?;
@@ -1086,19 +1108,16 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         let samples = as_i32(samples, "samples")?;
         let cv_tolerance = as_f64(cv_tolerance, "cv_tolerance")?;
         let residualizer_fn = as_opt_function(residualizer, "residualizer")?;
+        let weights_slice = as_opt_f64_slice(weights, "weights")?;
+        let weight_benchmark = as_str(weight_benchmark, "weight_benchmark")?;
+        let residuals_slice = as_opt_f64_slice(residuals, "residuals")?;
+        let full_coef_slice = as_opt_f64_slice(full_coef, "full_coef")?;
 
         let n = coords.nrows;
         let d = coords.ncols;
-        let p = scores.ncols;
         let k = coefficients.len();
-        if bread.nrows != k || bread.ncols != p {
-            return Err("score or bread dimensions do not match the model".into());
-        }
         let cluster = parse_r_index_slice(cluster_slice, n, "cluster_id", "clusters")?;
         let n_obs = cluster.as_ref().map_or(n, Vec::len);
-        if scores.nrows != n_obs {
-            return Err("scores must have one row per observation".into());
-        }
         let fe = parse_r_index_slice(fe_slice, n_obs, "fe_id", "observations")?;
         let read_design =
             |matrix: Option<crate::r_ffi::RealMatrixView<'_>>| -> Result<(Option<Vec<f64>>, usize), String> {
@@ -1116,11 +1135,50 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             };
         let (x, design_cols) = read_design(design)?;
         let (z, instrument_cols) = read_design(instruments)?;
+        let (p, obs_scores, bread_rows, wls) = if let Some(w) = weights_slice {
+            if scores.is_some() || bread.is_some() {
+                return Err(
+                    "WLS SCPC takes design, weights, and residuals without host scores or bread"
+                        .into(),
+                );
+            }
+            if x.is_none() || design_cols == 0 || k == 0 || design_cols < k {
+                return Err("design and coefficient dimensions do not match the WLS model".into());
+            }
+            let (Some(res), Some(fc)) = (residuals_slice, full_coef_slice) else {
+                return Err("WLS SCPC requires residuals and full_coef".into());
+            };
+            (
+                design_cols,
+                Vec::new(),
+                Vec::new(),
+                Some(WlsInputs {
+                    weights: w,
+                    residuals: res,
+                    full_coefficients: fc,
+                }),
+            )
+        } else {
+            if residuals_slice.is_some() || full_coef_slice.is_some() {
+                return Err("residuals and full_coef are only used with weighted SCPC".into());
+            }
+            let (Some(scores), Some(bread)) = (scores, bread) else {
+                return Err("unweighted SCPC requires scores and bread matrices".into());
+            };
+            let p = scores.ncols;
+            if bread.nrows != k || bread.ncols != p || scores.nrows != n_obs {
+                return Err("score or bread dimensions do not match the model".into());
+            }
+            (p, scores.row_major()?, bread.row_major()?, None)
+        };
         if !cv_tolerance.is_finite() || cv_tolerance <= 0.0 {
             return Err("cv_tolerance must be finite and strictly positive".into());
         }
+        let benchmark = WeightBenchmark::parse(weight_benchmark)
+            .ok_or_else(|| "weight_benchmark must be 'both', 'raw', or 'precision'".to_string())?;
         let inference = match inference {
             "conditional_ols" => ScpcInference::ConditionalOls,
+            "conditional_wls" => ScpcInference::ConditionalWls(benchmark),
             "conditional_2sls" => ScpcInference::ConditionalTwoStageLeastSquares,
             "unconditional" => ScpcInference::Unconditional,
             _ => return Err("unknown SCPC inference procedure".into()),
@@ -1135,8 +1193,6 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             _ => return Err("invalid SCPC method or approximation settings".into()),
         };
         let coord_data = coords.row_major()?;
-        let obs_scores = scores.row_major()?;
-        let bread_rows = bread.row_major()?;
         let model = ScpcPreparation {
             n_sites: n,
             n_obs,
@@ -1151,6 +1207,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             direction_design: None,
             cluster_ids: cluster.as_deref(),
             fixed_effects: fe.as_deref(),
+            wls,
         };
         let project = |values: &mut [f64], width| {
             let func = residualizer_fn.expect("validated callback");

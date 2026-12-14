@@ -327,6 +327,101 @@ pub(crate) fn projected_kernel_eigenpairs(
     })
 }
 
+/// Matrix-free partial symmetric eigensolve for `M_X A K_site A^T M_X` via thick-restart block Krylov.
+pub(crate) fn clustered_projected_kernel_eigenpairs(
+    site_geom: &UnitDiameterGeometry<'_>,
+    n_obs: usize,
+    cluster_id: &[usize],
+    kernel: Kernel,
+    q: usize,
+    mut project_obs: impl FnMut(&mut [f64], usize) -> Result<(), CoreError>,
+) -> Result<SymmetricEigen, CoreError> {
+    let m = site_geom.n();
+    if m == 0 || n_obs < m || cluster_id.len() != n_obs || q == 0 || q >= m {
+        return Err(CoreError::invalid_input(
+            "symmetric eigenproblem dimensions do not match",
+        ));
+    }
+    if !can_solve_tiled(n_obs, q) {
+        return Err(CoreError::numerical_accuracy(
+            "tiled partial eigensolver failed to certify leading eigenspace",
+        ));
+    }
+    let mut obs_scratch = Vec::new();
+    let mut site_in = Vec::new();
+    let mut site_out = Vec::new();
+    let mut max_out_norm = 0.0_f64;
+    let Some(mut pairs) = block_partial_eigenvectors(n_obs, q, n_obs, true, |op| match op {
+        KrylovOp::Project(block, k) => project_obs(block, k),
+        KrylovOp::Apply(rhs, out, k) => {
+            obs_scratch.clear();
+            obs_scratch.try_reserve(rhs.len()).map_err(|_| {
+                CoreError::resource_limit("clustered eigensolver scratch allocation failed")
+            })?;
+            obs_scratch.extend_from_slice(rhs);
+            project_obs(&mut obs_scratch, k)?;
+            let mk = checked_len(&[m, k])?;
+            site_in.clear();
+            site_in.try_reserve(mk).map_err(|_| {
+                CoreError::resource_limit("clustered eigensolver site scratch allocation failed")
+            })?;
+            site_in.resize(mk, 0.0);
+            linalg::add_grouped_rows(&obs_scratch, cluster_id, k, &mut site_in);
+            site_out.clear();
+            site_out.try_reserve(mk).map_err(|_| {
+                CoreError::resource_limit("clustered eigensolver site output allocation failed")
+            })?;
+            site_out.resize(mk, 0.0);
+            covariance::multiply_kernel_tiles(
+                m,
+                kernel,
+                &site_in,
+                k,
+                |i, j, ni, nj, tile| site_geom.fill_tile_norm(i, j, ni, nj, tile),
+                &mut site_out,
+            )?;
+            for (i, &g) in cluster_id.iter().enumerate() {
+                out[i * k..(i + 1) * k].copy_from_slice(&site_out[g * k..(g + 1) * k]);
+            }
+            project_obs(out, k)?;
+            for col in 0..k {
+                let norm = (0..n_obs)
+                    .map(|row| out[row * k + col].powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                max_out_norm = if norm.is_finite() {
+                    max_out_norm.max(norm)
+                } else {
+                    f64::INFINITY
+                };
+            }
+            Ok(())
+        }
+    })?
+    else {
+        if max_out_norm <= tau_floor(n_obs) {
+            return Err(CoreError::invalid_input("insufficient positive rank").with_message(
+                format!(
+                    "SPUR residual spatial subspace has zero rank after partialling out X (requested q={q})."
+                ),
+            ));
+        }
+        return Err(CoreError::numerical_accuracy(
+            "tiled partial eigensolver failed to certify leading eigenspace",
+        ));
+    };
+    let tied = has_tied_values(&pairs.values, n_obs);
+    let next_value = (pairs.values.len() > q)
+        .then(|| pairs.values.pop())
+        .flatten();
+    Ok(SymmetricEigen {
+        values: pairs.values,
+        vectors: pairs.vectors,
+        tied,
+        next_value,
+    })
+}
+
 fn block_params(n: usize, q: usize) -> Option<(usize, usize, usize, usize)> {
     let need = (q + 1).min(n);
     let b = if q >= 32 { 16 } else { 8 }.min(n).max(2);

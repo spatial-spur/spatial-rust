@@ -240,12 +240,10 @@ def common_inputs(directory, full_chetty):
             directory / "chetty-cases.csv", float_precision="round_trip"
         ).groupby("term", sort=False):
             a = scpc(sm.OLS(data.y, data[["x"]]).fit(), data, **GEO)
-            transformed = spurtransform("y~x", data, **GEO)
-            b = scpc(
-                sm.OLS(transformed.h_y, transformed[["h_x"]].rename(columns={"h_x": "x"})).fit(),
-                transformed,
-                **GEO,
+            transformed = spurtransform("y~x", data, **GEO).rename(
+                columns={"x": "x_orig", "h_x": "x"}
             )
+            b = scpc(sm.OLS(transformed.h_y, transformed[["x"]]).fit(), transformed, **GEO)
             fits.extend([summary(a, term, "levels"), summary(b, term, "adjusted")])
     return (
         pd.concat(fits),

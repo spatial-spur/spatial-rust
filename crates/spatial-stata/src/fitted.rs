@@ -8,6 +8,7 @@ use spatial_core::distance::canonical_coordinates;
 use spatial_core::preparation::regression_scores_with_directions;
 use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
+    WeightBenchmark, WlsInputs,
 };
 
 use crate::stata_spi::{
@@ -33,12 +34,15 @@ pub(crate) struct LoadedRegression {
     pub(crate) bread: Vec<f64>,
     pub(crate) direction_sq_sums: Vec<f64>,
     pub(crate) estimates: Vec<f64>,
+    pub(crate) residuals: Vec<f64>,
+    pub(crate) weights: Option<Vec<f64>>,
 }
 
 pub(crate) fn load_fitted_regression(
     header: &[&str],
     estimates_name: &str,
     y_scale_hint: &str,
+    has_weights: bool,
 ) -> Result<LoadedRegression, String> {
     let &[d, regressors, report, has_cons, endog, excluded, cluster, geographic] = header else {
         return Err("invalid fitted header argument count".into());
@@ -68,9 +72,14 @@ pub(crate) fn load_fitted_regression(
     let n_obs = rows.len();
     let nx = p - usize::from(has_cons);
     let cluster_cols = usize::from(cluster);
+    let weight_cols = usize::from(has_weights);
+    if has_weights && (endog > 0 || excluded > 0) {
+        return Err("weighted SCPC supports non-absorbed WLS fits only".into());
+    }
     let expected_vars = d_val
         .checked_add(1)
         .and_then(|v| v.checked_add(cluster_cols))
+        .and_then(|v| v.checked_add(weight_cols))
         .and_then(|v| v.checked_add(nx))
         .and_then(|v| v.checked_add(excluded))
         .ok_or_else(|| "fitted input variable count overflow".to_string())?;
@@ -91,33 +100,52 @@ pub(crate) fn load_fitted_regression(
     } else {
         (n_obs, None, coords)
     };
-    let x = read_var_matrix(&rows, d_val + 2 + cluster_cols, nx, "structural regressors")?;
+    let weights = if has_weights {
+        Some(read_var_matrix(
+            &rows,
+            d_val + 2 + cluster_cols,
+            1,
+            "regression weights",
+        )?)
+    } else {
+        None
+    };
+    let x = read_var_matrix(
+        &rows,
+        d_val + 2 + cluster_cols + weight_cols,
+        nx,
+        "structural regressors",
+    )?;
     let z_excl = read_var_matrix(
         &rows,
-        d_val + 2 + cluster_cols + nx,
+        d_val + 2 + cluster_cols + weight_cols + nx,
         excluded,
         "excluded instruments",
     )?;
     let design = StataDesign::from_columns(n_obs, p, has_cons, endog, excluded, &x, &z_excl)?;
-    let reg = regression_scores_with_directions(
-        &design.x,
-        &residuals,
-        p,
-        design.z.as_deref().map(|z| (z, design.z_cols)),
-    )
-    .map_err(format_core_error)?;
-    let scores = reg.scores;
-    let bread = reg.bread;
-    let direction_sq_sums = reg.direction_sq_sums;
     let estimates = read_matrix_row(estimates_name, p)?;
-    verify_normal_equations(
-        &scores,
-        &residuals,
-        &design.x,
-        &estimates,
-        endog > 0,
-        y_scale_hint,
-    )?;
+    let (scores, bread, direction_sq_sums) = if weights.is_some() {
+        // WLS preparation, influence values, and weighted normal-equation verification
+        // are consolidated inside `spatial_core::run_fitted_scpc`.
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let reg = regression_scores_with_directions(
+            &design.x,
+            &residuals,
+            p,
+            design.z.as_deref().map(|z| (z, design.z_cols)),
+        )
+        .map_err(format_core_error)?;
+        verify_normal_equations(
+            &reg.scores,
+            &residuals,
+            &design.x,
+            &estimates,
+            endog > 0,
+            y_scale_hint,
+        )?;
+        (reg.scores, reg.bread, reg.direction_sq_sums)
+    };
 
     Ok(LoadedRegression {
         d: d_val,
@@ -134,6 +162,8 @@ pub(crate) fn load_fitted_regression(
         bread,
         direction_sq_sums,
         estimates,
+        residuals,
+        weights,
     })
 }
 
@@ -161,7 +191,7 @@ pub(crate) fn site_scores_subset(loaded: &LoadedRegression) -> Result<Vec<f64>, 
 }
 
 pub fn run_scpc(args: &[&str]) -> Result<(), String> {
-    let [_, _, _, _, _, _, _, _, avc, uncond, cvs, nthreads, method, seed, landmarks, samples, tolerance, estimates, table, cutoffs, effective, meta, weights_file, y_scale_hint] =
+    let [_, _, _, _, _, _, _, _, avc, uncond, cvs, nthreads, method, seed, landmarks, samples, tolerance, estimates, table, cutoffs, effective, meta, weights_file, y_scale_hint, has_weights, wbenchmark] =
         *args
     else {
         return Err("invalid fitted SCPC plugin argument count".into());
@@ -169,6 +199,9 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let avc = avc.parse().map_err(|_| "invalid avc")?;
     let uncond = parse_bool_flag(uncond, "unconditional")?;
     let cvs = parse_bool_flag(cvs, "cvs")?;
+    let has_weights = parse_bool_flag(has_weights, "has_weights")?;
+    let benchmark = WeightBenchmark::parse(wbenchmark)
+        .ok_or_else(|| "wbenchmark must be both, raw, or precision".to_string())?;
     let nthreads = parse_nthreads(nthreads)?;
     let geometry = match method {
         "exact" => ScpcGeometry::Exact,
@@ -182,12 +215,14 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let cv_tolerance = tolerance
         .parse()
         .map_err(|_| "invalid critical-value tolerance")?;
-    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint)?;
+    let loaded = load_fitted_regression(&args[..8], estimates, y_scale_hint, has_weights)?;
     let d_val = loaded.d;
     let inference = if uncond {
         ScpcInference::Unconditional
     } else if loaded.endog > 0 {
         ScpcInference::ConditionalTwoStageLeastSquares
+    } else if loaded.weights.is_some() {
+        ScpcInference::ConditionalWls(benchmark)
     } else {
         ScpcInference::ConditionalOls
     };
@@ -195,14 +230,23 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
     let p = loaded.p;
     let n_obs = loaded.n_obs;
     let n_sites = loaded.n_sites;
+    let wls = loaded.weights.as_deref().map(|weights| WlsInputs {
+        weights,
+        residuals: &loaded.residuals,
+        full_coefficients: &loaded.estimates,
+    });
     let output = run_fitted_scpc(
         ScpcPreparation {
             n_sites,
             n_obs,
             n_scores: p,
             coefficients: &loaded.estimates[..k],
-            bread: &loaded.bread[..k * p],
-            scores: &loaded.scores,
+            bread: if wls.is_some() {
+                &[]
+            } else {
+                &loaded.bread[..k * p]
+            },
+            scores: if wls.is_some() { &[] } else { &loaded.scores },
             design: Some(&loaded.design.x),
             design_cols: p,
             instruments: loaded.design.z.as_deref(),
@@ -210,6 +254,7 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
             direction_design: None,
             cluster_ids: loaded.membership.as_deref(),
             fixed_effects: None,
+            wls,
         },
         &loaded.coords,
         d_val,
@@ -280,7 +325,7 @@ fn write_f64(path: &str, values: &[f64]) -> std::io::Result<()> {
     writer.flush()
 }
 
-/// Confirm the supplied observations still satisfy `direction' * u == 0`.
+/// Confirm the supplied unweighted observations still satisfy `direction' * u == 0`.
 pub(crate) fn verify_normal_equations(
     scores: &[f64],
     residuals: &[f64],

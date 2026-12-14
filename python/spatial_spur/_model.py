@@ -1,6 +1,7 @@
 """Extract fitted regression state and map it to spatial sites."""
 
 import re
+import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
-from statsmodels.regression.linear_model import OLS
+from statsmodels.regression.linear_model import OLS, WLS
 
 FloatMatrix = NDArray[np.float64]
 RANK_TOLERANCE = 1e-10
@@ -20,14 +21,17 @@ class Fit:
     estimates: FloatMatrix
     design: FloatMatrix
     instruments: FloatMatrix | None
-    scores: FloatMatrix
-    bread: FloatMatrix
+    scores: FloatMatrix | None
+    bread: FloatMatrix | None
     labels: pd.Index | None
     frame: pd.DataFrame | None
     host: str
     fe_id: NDArray[np.int64] | None = None
     residualize: Callable[[FloatMatrix], FloatMatrix] | None = None
     direction: FloatMatrix | None = None
+    weights: FloatMatrix | None = None
+    residuals: FloatMatrix | None = None
+    frame_covers_model: bool = False
 
 
 @dataclass(frozen=True)
@@ -41,7 +45,7 @@ class Sites:
 
 def numeric_matrix(values: Any, name: str, *, width: int | None = None) -> FloatMatrix:
     if isinstance(values, pd.DataFrame):
-        if not all(is_real_numeric_dtype(values[col]) for col in values.columns):
+        if not all(is_real_numeric_dtype(dt) for dt in values.dtypes):
             raise TypeError(f"{name} must contain real numeric values")
         matrix = values.to_numpy(dtype=float, na_value=np.nan)
     else:
@@ -79,13 +83,31 @@ def is_real_numeric_dtype(values: Any) -> bool:
     )
 
 
+def _is_missing_label(value: Any) -> bool:
+    if isinstance(value, tuple):
+        return any(_is_missing_label(item) for item in value)
+    missing = pd.isna(value)
+    return bool(missing) if np.ndim(missing) == 0 else bool(np.any(missing))
+
+
 def factor_codes(values: Sequence, name: str) -> tuple[NDArray[np.int64], pd.Index]:
     if np.ndim(values) != 1:
         raise ValueError(f"{name} must be a one-dimensional vector of site labels")
-    codes, levels = pd.factorize(values if isinstance(values, pd.Series) else pd.Index(values))
-    if (codes < 0).any():
+    target = values if isinstance(values, pd.Series) else pd.Index(values)
+    if isinstance(target, pd.MultiIndex) and _has_missing_labels(target):
         raise ValueError(f"{name} contains missing labels")
-    return codes.astype(np.int64, copy=False), pd.Index(levels)
+    codes, levels = pd.factorize(target)
+    levels_idx = pd.Index(levels)
+    check_items = levels_idx.dtype == object or (
+        isinstance(levels_idx, pd.CategoricalIndex) and levels_idx.categories.dtype == object
+    )
+    if (
+        (codes < 0).any()
+        or _has_missing_labels(levels_idx)
+        or (check_items and any(_is_missing_label(v) for v in levels_idx))
+    ):
+        raise ValueError(f"{name} contains missing labels")
+    return codes.astype(np.int64, copy=False), levels_idx
 
 
 def scaled_svd(x: FloatMatrix):
@@ -120,45 +142,112 @@ def fitted_directions(x: FloatMatrix, z: FloatMatrix | None) -> FloatMatrix:
 def _extract_statsmodels(model) -> Fit:
     base = model.model
     raw = getattr(model, "_results", model)
+    is_wls = type(base) is WLS
     if (
-        type(base) is not OLS
+        type(base) not in (OLS, WLS)
         or type(raw).__name__ not in {"RegressionResults", "OLSResults"}
         or getattr(model, "method", None) in {"elastic_net", "sqrt_lasso"}
     ):
-        raise ValueError("SCPC requires an unpenalized unweighted Statsmodels OLS fit")
+        raise ValueError("SCPC requires an unpenalized Statsmodels OLS or WLS fit")
     if getattr(base, "offset", None) is not None or getattr(base, "exposure", None) is not None:
         raise ValueError("SCPC does not support regression offsets")
     for attr in ("freq_weights", "var_weights"):
         if getattr(base, attr, None) is not None:
-            raise ValueError("SCPC requires unweighted regression")
-    weights = getattr(base, "weights", None)
-    if weights is not None and not np.all(np.asarray(weights) == 1.0):
-        raise ValueError("SCPC requires unweighted regression")
+            raise ValueError("SCPC requires unweighted or analytic-weight WLS regression")
     names = tuple(base.exog_names)
     if not names:
         raise ValueError("SCPC requires at least one fitted regressor")
     x = numeric_matrix(base.exog, "Fitted design", width=len(names))
+    params = np.asarray(model.params, dtype=float)
+    if params.ndim != 1 or len(params) != len(names) or not np.isfinite(params).all():
+        raise ValueError("Fitted coefficients must be finite")
     residuals = np.asarray(model.resid, dtype=float)
+    if residuals.ndim != 1 or len(residuals) != len(x) or not np.isfinite(residuals).all():
+        raise ValueError("Fitted residuals must be finite")
+    bread: FloatMatrix | None = None
+    scores: FloatMatrix | None = None
+    weights_out: FloatMatrix | None = None
+    residuals_out: FloatMatrix | None = None
+    if is_wls:
+        raw_weights = getattr(base, "weights", None)
+        if raw_weights is None:
+            raise ValueError("SCPC WLS regression is missing observation weights")
+        w_raw = np.asarray(raw_weights)
+        if not is_real_numeric_dtype(w_raw):
+            raise ValueError("SCPC regression weights must be real numeric values")
+        w = w_raw.astype(float, copy=False)
+        if w.ndim == 0:
+            w = np.full(len(x), float(w), dtype=float)
+        if w.ndim != 1 or len(w) != len(x) or not np.isfinite(w).all() or not np.all(w > 0.0):
+            raise ValueError("SCPC regression weights must be finite and strictly positive")
+        weights_out = w
+        residuals_out = residuals
+    else:
+        weights = getattr(base, "weights", None)
+        if weights is not None and not np.all(np.asarray(weights) == 1.0):
+            raise ValueError("SCPC requires unweighted regression")
+        bread = coefficient_bread(x, names)
+        scores = x * residuals[:, None]
+    # A dropped direction can be spread over many small entries. Check the full
+    # identity error in column-scaled units to avoid dependence on regressor units.
+    pw = getattr(base, "pinv_wexog", None)
+    wx = getattr(base, "wexog", None)
+    identified = False
+    if pw is not None and wx is not None:
+        scale = np.max(np.abs(wx), axis=0)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            error = (pw * scale[:, None]) @ (wx / scale) - np.eye(len(names))
+            identified = np.linalg.norm(error) <= 1e-2
+    # Statsmodels 0.15 no longer stores R. The model can be shared by QR and
+    # pinv results, so check that the QR solve reproduces this result's coefficients.
+    if not identified and wx is not None and hasattr(base, "effects"):
+        try:
+            r = np.linalg.qr(wx, mode="r")
+            identified = np.array_equal(params, np.linalg.solve(r, base.effects))
+        except np.linalg.LinAlgError:
+            pass
+    if not identified:
+        raise ValueError(
+            "Fitted coefficients are not separately identified (rank-deficient host fit)"
+        )
     data = base.data
     frame = getattr(data, "frame", None)
+    frame_covers_model = isinstance(frame, pd.DataFrame)
     labels = data.row_labels
     if labels is not None:
         labels = labels.copy() if isinstance(labels, pd.Index) else pd.Index(labels)
+        # Direct OLS/WLS fits retain named pandas inputs without a formula frame.
+        if frame is None and labels.is_unique:
+            parts = [
+                v
+                for v in (data.orig_endog, data.orig_exog)
+                if isinstance(v, pd.DataFrame) or (isinstance(v, pd.Series) and v.name is not None)
+            ]
+            if parts:
+                frame = pd.concat(parts, axis=1)
+                frame_covers_model = frame.columns.is_unique and (
+                    len(parts) == 2
+                    or (parts[0] is data.orig_endog and len(names) == 1 and np.all(x == x[0]))
+                )
+                frame = frame.loc[:, ~frame.columns.duplicated(keep=False)]
     if isinstance(frame, pd.DataFrame) and labels is not None and frame.index.is_unique:
         frame = frame.loc[labels]
     else:
         frame = None
     return Fit(
         names,
-        np.asarray(model.params, dtype=float),
+        params,
         x,
         None,
-        x * residuals[:, None],
-        coefficient_bread(x, names),
+        scores,
+        bread,
         labels,
         frame,
         "statsmodels",
         direction=x,
+        weights=weights_out,
+        residuals=residuals_out,
+        frame_covers_model=frame_covers_model,
     )
 
 
@@ -252,17 +341,49 @@ def _extract_pyfixest(model) -> Fit:
 
 
 def extract_fit(model) -> Fit:
-    if type(getattr(model, "model", None)) is OLS and hasattr(model, "resid"):
+    if type(getattr(model, "model", None)) in (OLS, WLS) and hasattr(model, "resid"):
         return _extract_statsmodels(model)
     if type(model).__module__.startswith("pyfixest."):
         return _extract_pyfixest(model)
-    raise ValueError("SCPC supports unweighted Statsmodels OLS and PyFixest OLS or ordinary 2SLS")
+    raise ValueError(
+        "SCPC supports Statsmodels OLS or WLS and unweighted PyFixest OLS or ordinary 2SLS"
+    )
 
 
 def _has_missing_labels(labels: pd.Index) -> bool:
     if isinstance(labels, pd.MultiIndex):
         return any((codes < 0).any() for codes in labels.codes)
     return labels.hasnans
+
+
+def _lossless_index_equal(left: pd.Index, right: pd.Index) -> bool:
+    if not left.equals(right):
+        return False
+    pairs = (
+        zip(
+            (left.get_level_values(i) for i in range(left.nlevels)),
+            (right.get_level_values(i) for i in range(right.nlevels)),
+            strict=True,
+        )
+        if isinstance(left, pd.MultiIndex)
+        else [(left, right)]
+    )
+    for a, b in pairs:
+        a_int, b_int = (
+            pd.api.types.is_integer_dtype(a.dtype),
+            pd.api.types.is_integer_dtype(b.dtype),
+        )
+        a_flt, b_flt = pd.api.types.is_float_dtype(a.dtype), pd.api.types.is_float_dtype(b.dtype)
+        if (a_int and b_flt) or (b_int and a_flt):
+            iv = (a if a_int else b).to_numpy()
+            fv = (b if a_int else a).to_numpy(dtype=np.float64)
+            if not np.isfinite(fv).all() or not np.array_equal(fv, np.trunc(fv)):
+                return False
+            if np.any(np.abs(fv) >= 9007199254740992.0) and not all(
+                int(x) == float(y) for x, y in zip(iv.tolist(), fv.tolist(), strict=True)
+            ):
+                return False
+    return True
 
 
 def _match_keys(fitted: pd.Index, supplied: pd.Index, name: str) -> NDArray[np.intp]:
@@ -273,8 +394,18 @@ def _match_keys(fitted: pd.Index, supplied: pd.Index, name: str) -> NDArray[np.i
         or _has_missing_labels(supplied)
     ):
         raise ValueError(f"{name} must uniquely identify fitted and supplied rows")
+    if (
+        fitted.nlevels != supplied.nlevels
+        or isinstance(fitted, pd.IntervalIndex)
+        or isinstance(supplied, pd.IntervalIndex)
+    ):
+        raise ValueError(f"{name} does not identify every fitted row in the supplied data")
     positions = supplied.get_indexer(fitted)
-    if (positions < 0).any():
+    if (
+        (positions < 0).any()
+        or len(np.unique(positions)) != len(fitted)
+        or not _lossless_index_equal(supplied.take(positions), fitted)
+    ):
         raise ValueError(f"{name} does not identify every fitted row in the supplied data")
     return positions
 
@@ -339,13 +470,41 @@ def align_frame(
     if row_id is not None:
         if stored is None or row_id not in stored or row_id not in data:
             raise ValueError(
-                f"Fitted and supplied data must both contain row identifier {row_id!r}"
+                f"Fitted and supplied data must both contain row identifier {row_id!r}. "
+                "Set the index before fitting or supply coords in fitted order."
             )
         labels = pd.Index(stored[row_id])
         positions = _match_keys(labels, pd.Index(data[row_id]), row_id)
     elif fit.labels is not None:
         labels = fit.labels
         positions = _match_keys(labels, data.index, "Data index")
+        if data.index.equals(pd.RangeIndex(len(data))) and (
+            not common or data[common].duplicated(keep=False).to_numpy()[positions].any()
+        ):
+            # Ties require the original estimation frame. An added constant
+            # need not be in data, but a partial regressor table is ambiguous.
+            if (
+                stored is None
+                or not fit.frame_covers_model
+                or not any(stored[col].nunique(dropna=False) > 1 for col in common)
+                or any(
+                    not is_real_numeric_dtype(stored[col]) or stored[col].nunique(dropna=False) != 1
+                    for col in stored.columns.difference(data.columns, sort=False)
+                )
+            ):
+                raise ValueError(
+                    "Default row numbers do not identify fitted observations. "
+                    "Supply the named estimation inputs, a row_id saved in both frames, "
+                    "or coords in fitted order."
+                )
+            # Formula fits may also retain the original coordinates or site labels.
+            common.extend(col for col in stored if col in spatial_columns and col in data)
+            if fit.weights is not None and np.any(fit.weights != fit.weights[0]):
+                warnings.warn(
+                    "Repeated fitted values with varying weights rely on the original row order. "
+                    "If you reset the index after sorting, supply coords in fitted order.",
+                    stacklevel=4,
+                )
     else:
         if fit.host != "pyfixest" or stored is None:
             raise ValueError(

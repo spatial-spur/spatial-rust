@@ -66,7 +66,11 @@
          paste(coefficients[aliased], collapse = ", "), call. = FALSE)
   }
   factor <- sweep(sweep(decomp$v, 2L, decomp$d, "/"), 1L, decomp$scale, "/")
-  tcrossprod(factor)
+  bread <- tcrossprod(factor)
+  if (any(!is.finite(bread))) {
+    stop("Fitted coefficient covariance exceeds the floating-point range", call. = FALSE)
+  }
+  bread
 }
 
 .has_offset <- function(formula, data = NULL) {
@@ -80,9 +84,8 @@
 
 .extract_lm <- function(model) {
   if (inherits(model, "mlm")) {
-    stop("SCPC supports single-response unweighted lm fits", call. = FALSE)
+    stop("SCPC supports single-response lm fits", call. = FALSE)
   }
-  if (!is.null(model$weights)) stop("SCPC requires an unweighted fit", call. = FALSE)
   if (!is.null(model$offset) ||
       (!is.null(model$terms) && .has_offset(stats::formula(model), model$model))) {
     stop("SCPC does not support regression offsets", call. = FALSE)
@@ -94,15 +97,40 @@
   coefficients <- stats::coef(model)
   x <- .real_matrix(if (is.null(model[["x"]])) stats::model.matrix(model) else model[["x"]],
                     "Fitted lm design")
-  bread <- .coefficient_bread(x, names(coefficients))
+  weights <- NULL
+  residuals_out <- NULL
+  bread <- NULL
+  scores <- NULL
+  if (!is.null(model$weights)) {
+    if (!is.numeric(model$weights) || is.logical(model$weights) || !is.null(dim(model$weights))) {
+      stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
+    }
+    w <- as.double(model$weights)
+    if (length(w) != nrow(x) || any(!is.finite(w)) || any(w <= 0)) {
+      stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
+    }
+    res <- as.double(model$residuals)
+    if (length(res) != nrow(x) || any(!is.finite(res))) {
+      stop("Fitted lm residuals must be finite", call. = FALSE)
+    }
+    weights <- w
+    residuals_out <- res
+  } else {
+    bread <- .coefficient_bread(x, names(coefficients))
+    scores <- x * model$residuals
+  }
   if (anyNA(coefficients)) {
     aliased <- names(coefficients)[is.na(coefficients)]
     stop("Fitted coefficients are not separately identified: ",
          paste(aliased, collapse = ", "), call. = FALSE)
   }
   # Use stored residuals. residuals() can reinstate omitted rows with na.exclude.
-  list(x = x, z = NULL, direction = x, estimates = coefficients, scores = x * model$residuals,
-       bread = bread, rows = rownames(x), source = model$model, host = "lm")
+  list(x = x, z = NULL, direction = x, estimates = coefficients, scores = scores,
+       bread = bread, rows = rownames(x), source = model$model, host = "lm",
+       weight_name = if (!is.null(weights) && is.name(model$call$weights)) {
+         as.character(model$call$weights)
+       },
+       weights = weights, residuals = residuals_out)
 }
 
 .align_design <- function(x, columns, name) {
@@ -193,10 +221,10 @@
 }
 
 .fitted_model <- function(model) {
-  if (inherits(model, "mlm")) stop("SCPC supports single-response unweighted lm fits", call. = FALSE)
+  if (inherits(model, "mlm")) stop("SCPC supports single-response lm fits", call. = FALSE)
   if (identical(class(model), "lm")) return(.extract_lm(model))
   if (identical(class(model), "fixest")) return(.extract_fixest(model))
-  stop("SCPC supports unweighted lm, fixest OLS, and fixest ordinary 2SLS", call. = FALSE)
+  stop("SCPC supports lm, unweighted fixest OLS, and unweighted fixest ordinary 2SLS", call. = FALSE)
 }
 
 .coordinate_columns <- function(lon, lat, coords_euclidean) {
@@ -237,6 +265,7 @@
 
 .match_frame <- function(fit, data, row_id, spatial) {
   source <- fit$source
+  external <- !is.null(data)
   if (is.null(source) && fit$host == "fixest") {
     stop("Save fitted row identity with fixest::feols(data.save = TRUE), or supply coords in fitted order",
          call. = FALSE)
@@ -255,8 +284,7 @@
     }
     if (is.null(source) || !row_id %in% names(source)) {
       stop("Fitted model data does not contain row_id '", row_id,
-           "'; retain it in the fitted data (e.g. fixest::feols(data.save = TRUE)) or omit row_id to match by row names",
-           call. = FALSE)
+           "'. Set row names before fitting or supply coords in fitted order.", call. = FALSE)
     }
     rows <- source[[row_id]]
     labels <- data[[row_id]]
@@ -271,7 +299,29 @@
   position <- match(rows, labels)
   if (anyNA(position)) stop("Supplied data does not identify every fitted row", call. = FALSE)
   out <- data[position, , drop = FALSE]
+  if (!is.null(source) && !is.null(fit$weight_name) && fit$weight_name %in% names(out)) {
+    source[[fit$weight_name]] <- fit$weights
+  }
   common <- setdiff(intersect(names(source), names(out)), spatial)
+  if (external && is.null(row_id) && identical(labels, as.character(seq_len(nrow(data))))) {
+    # lm stores weights under a generated name. On the estimation frame,
+    # the original row numbers distinguish repeated responses and regressors.
+    keys <- as.data.frame(data)[common]
+    tied <- !length(common) || any(duplicated(keys)[position]) ||
+      any(duplicated(keys, fromLast = TRUE)[position])
+    complete <- fit$host == "lm" && all(names(source) %in% c(names(out), "(weights)"))
+    if (!length(common) || (tied && !complete)) {
+      stop("Default row numbers do not identify fitted observations. ",
+           "Supply the saved model columns, a row_id saved in both frames, ",
+           "or coords in fitted order.", call. = FALSE)
+    }
+    # A coordinate or cluster label can itself be a fitted regressor.
+    if (tied) common <- intersect(names(source), names(out))
+    if (tied && any(fit$weights != fit$weights[1L])) {
+      warning("Repeated fitted values with varying weights rely on the original row order. ",
+              "If you reset row names after sorting, supply coords in fitted order.", call. = FALSE)
+    }
+  }
   if (length(common) && !all(vapply(common, function(name) {
     isTRUE(all.equal(source[[name]], out[[name]], check.attributes = FALSE, tolerance = 0))
   }, logical(1)))) {
@@ -285,7 +335,7 @@
     stop("Coordinates must have one row per fitted observation", call. = FALSE)
   }
   if (is.null(group)) return(list(coords = coords, ids = rows, group = NULL))
-  if (length(group) != length(rows) || !is.null(dim(group)) || anyNA(group)) {
+  if (length(group) != length(rows) || !is.null(dim(group)) || anyNA(group, recursive = TRUE)) {
     stop("Supply one nonmissing cluster label per fitted observation", call. = FALSE)
   }
   ids <- unique(group)

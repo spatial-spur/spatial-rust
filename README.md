@@ -3,7 +3,7 @@
 Spatial SPUR provides spatial correlation-robust inference (SCPC), spatial unit root
 diagnostics, half-life confidence sets, spatial coefficient variability testing and
 scale estimation (`svptest` / `svpscale`), and spatial transformations. One Rust
-engine implements methods version 0.7.0. Python, R, and Stata fit models in their
+engine implements methods version 0.8.0. Python, R, and Stata fit models in their
 own runtimes.
 
 ## Installation
@@ -122,13 +122,21 @@ svpscale, latlong
 spur am fracblack, latlong
 ```
 
-The adapters use the fitted sample. For matching Python and R data frames,
-preserve unique row identifiers. A PyFixest fit needs stored data and either
+For Statsmodels and R `lm`, you can pass the original estimation frame with
+default row numbers even when responses and regressors repeat. Keep the
+original order, especially when weights vary. The adapter checks the named
+inputs saved by the fit. Use stable labels or fitted-order `coords` if inputs
+are unnamed NumPy arrays or R stores transformed columns like `factor(x)`
+that are absent from the supplied data.
+
+For a separate coordinate table, set a unique index or row names before
+fitting and preserve them, use a `row_id` column retained in both frames,
+or pass `coords` in fitted order. R `lm` and direct Statsmodels fits generally
+omit unused ID columns. A PyFixest fit needs stored data and either
 matching fitted row values or an explicit `row_id` column. For R fixest, use
-`demeaned = TRUE, data.save = TRUE`. Explicit coordinate matrices are accepted
-in fitted order. A spatial cluster must identify one actual site with constant
-coordinates across its fitted observations. Python's SPUR formula workflows
-build their design in Patsy and fit it with Statsmodels.
+`demeaned = TRUE, data.save = TRUE`. A spatial cluster must identify one actual
+site with constant coordinates across its fitted observations. Python's SPUR
+formula workflows build their design in Patsy and fit it with Statsmodels.
 
 SCPC returns coefficient-specific 95% critical values and separate
 location-only `cv`. Python and R return spatial weights in the reported site
@@ -287,7 +295,7 @@ The software is [MIT licensed][license]. The bundled example data carry
 [stata-unix-build]: https://github.com/spatial-spur/spatial-rust/blob/main/scripts/build_stata_bundle.sh
 [stata-windows-build]: https://github.com/spatial-spur/spatial-rust/blob/main/crates/spatial-stata/build_windows.ps1
 [build]: https://github.com/spatial-spur/spatial-rust/blob/main/docs/releasing.md
-[methods]: https://github.com/spatial-spur/spatial-rust/tree/main/spec/0.7.0
+[methods]: https://github.com/spatial-spur/spatial-rust/tree/main/spec/0.8.0
 [old-scpc-python]: https://github.com/spatial-spur/scpc-python/tree/83716a88de329d834b7b981d9bab7d58791b1633
 [old-spur-python]: https://github.com/spatial-spur/spur-python/tree/8c1a3b7b4f0151299f57d1283c2692cf92318ac5
 [old-scpcr]: https://github.com/spatial-spur/scpcR/tree/e6e451cafacdfc6337e3ba398efc3eaecdf9b350

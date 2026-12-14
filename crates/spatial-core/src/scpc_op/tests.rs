@@ -15,7 +15,7 @@ const SERIAL_EXACT_OPTIONS: ScpcOptions = ScpcOptions {
 };
 
 fn run_scpc(req: ScpcRequest<'_>) -> Result<ScpcOutput, CoreError> {
-    run_scpc_prepared(req, None)
+    run_scpc_prepared(req, None, &[])
 }
 
 #[test]

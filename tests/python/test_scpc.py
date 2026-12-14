@@ -238,7 +238,7 @@ def test_v02_four_site_conditional_degeneracy_and_strict_ols_support():
         pass
 
     d = fixture(32)
-    with pytest.raises(ValueError, match="unweighted Statsmodels OLS"):
+    with pytest.raises(ValueError, match="Statsmodels OLS or WLS"):
         scpc(
             CustomOLS(d.y, sm.add_constant(d[["x"]])).fit(),
             d,
@@ -246,7 +246,7 @@ def test_v02_four_site_conditional_degeneracy_and_strict_ols_support():
             nthreads=1,
         )
     reg_fit = smf.ols("y ~ x", d).fit_regularized(alpha=0.1)
-    with pytest.raises(ValueError, match="unweighted Statsmodels OLS"):
+    with pytest.raises(ValueError, match="Statsmodels OLS or WLS"):
         scpc(reg_fit, d, coords_euclidean=["a", "b"], nthreads=1)
 
 
@@ -259,6 +259,80 @@ def test_statsmodels_panel_index_aligns_by_observation():
     shuffled = scpc(model, d.iloc[::-1], **options)
     assert aligned.observations.equals(d.index)
     np.testing.assert_array_equal(aligned.scpcstats, shuffled.scpcstats)
+
+
+def test_statsmodels_external_default_index_needs_identifying_columns():
+    d = fixture(32).reset_index(drop=True).assign(k=1)
+    fit = smf.wls("y ~ x", d, weights=d.id).fit()
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    expected = scpc(fit, d, **opts).scpcstats
+    reordered = d.iloc[::-1][["a", "b"]]
+    np.testing.assert_array_equal(scpc(fit, reordered, **opts).scpcstats, expected)
+    reset = reordered.reset_index(drop=True)
+    for frame in (reset, reset.assign(k=1)):
+        with pytest.raises(ValueError, match="row_id.*coords"):
+            scpc(fit, frame, **opts)
+    keyed = reset.assign(id=d.id.to_numpy()[::-1])
+    np.testing.assert_array_equal(scpc(fit, keyed, row_id="id", **opts).scpcstats, expected)
+    direct = sm.WLS(d.y, sm.add_constant(d[["x"]]), weights=d.id).fit()
+    np.testing.assert_allclose(scpc(direct, d, **opts).scpcstats, expected)
+
+
+def test_default_index_estimation_frame_allows_repeated_observations():
+    i = np.arange(32)
+    d = pd.DataFrame({"y": (i % 5 >= 2).astype(int), "x": i % 2, "a": i, "b": np.sin(i)})
+    coords = d[["a", "b"]].to_numpy()
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    for fit in (
+        smf.ols("y ~ x", d).fit(),
+        sm.OLS(d.y, sm.add_constant(d[["x"]])).fit(),
+        sm.OLS(d.y, np.ones(len(d))).fit(),
+    ):
+        expected = scpc(fit, coords=coords, nthreads=1)
+        np.testing.assert_array_equal(scpc(fit, d, **opts).scpcstats, expected.scpcstats)
+        with pytest.raises(ValueError, match="row_id.*coords"):
+            scpc(fit, d.drop(columns="y"), **opts)
+        with pytest.raises(ValueError, match="disagree"):
+            scpc(fit, d.iloc[np.roll(i, 1)].reset_index(drop=True), **opts)
+
+    weighted = sm.WLS(d.y, sm.add_constant(d[["x"]]), weights=i + 1).fit()
+    with pytest.warns(UserWarning, match="original.*order"):
+        result = scpc(weighted, d, **opts)
+    expected = scpc(weighted, coords=coords, nthreads=1)
+    np.testing.assert_array_equal(result.scpcstats, expected.scpcstats)
+
+
+def test_default_index_ties_cannot_identify_an_external_table():
+    i = np.arange(32)
+    d = pd.DataFrame({"y": i % 3, "x": i % 2, "a": i})
+    opts = {"coords_euclidean": ["a"], "nthreads": 1}
+    for fit in (sm.OLS(d.y.to_numpy(), d[["x"]]).fit(), sm.OLS(d.y, d.x.to_numpy()).fit()):
+        with pytest.raises(ValueError, match="row_id.*coords"):
+            scpc(fit, d, **opts)
+    # Formula fits retain the coordinates, so a swap within a tie is detectable.
+    fit = smf.ols("y ~ x", d).fit()
+    swapped = d.copy()
+    swapped.loc[[0, 6], "a"] = [6, 0]
+    with pytest.raises(ValueError, match="disagree"):
+        scpc(fit, swapped, **opts)
+
+
+def test_statsmodels_rejects_distributed_rank_loss_after_qr_refit():
+    # A lost direction with entries of size 1/m in the identity error.
+    m = 128
+    x = np.zeros((2 * m + 2, m + 1))
+    x[:m, :m] = x[m : 2 * m, :m] = np.eye(m) - (1 - 1 / 8) / m
+    x[-2:, -1] = 2.0**48
+    y = np.r_[np.full(m, 2.0), np.zeros(m), 2.0**26, -(2.0**26)]
+    opts = {"coords": np.arange(len(y))[:, None], "ncoef": 1, "uncond": True, "nthreads": 1}
+    model = sm.WLS(y, x)
+    fit = model.fit()
+    with pytest.raises(ValueError, match="rank-deficient host fit"):
+        scpc(fit, **opts)
+    qr = model.fit(method="qr")
+    np.testing.assert_allclose(scpc(qr, **opts).coef(), [8.0])
+    with pytest.raises(ValueError, match="rank-deficient host fit"):
+        scpc(fit, **opts)
 
 
 def test_scpc_validation_methods_and_metadata():
@@ -284,9 +358,8 @@ def test_scpc_validation_methods_and_metadata():
     off = smf.ols("y ~ x", d, offset=d.z).fit()
     with pytest.raises(ValueError, match="offsets"):
         scpc(off, d, **base)
-    wls = smf.wls("y ~ x", d, weights=np.arange(1.0, len(d) + 1.0)).fit()
-    with pytest.raises(ValueError, match="unweighted"):
-        scpc(wls, d, **base)
+    with pytest.raises(ValueError, match="weight_benchmark"):
+        scpc(m, d, weight_benchmark="raw", **base)
 
     res = scpc(m, d, cvs=True, **base)
     np.testing.assert_allclose(res.coef(), m.params.to_numpy())
@@ -446,3 +519,248 @@ def test_numeric_matrix_rejects_complex_boolean_and_nullable_na():
     nullable_coords.loc[0, "a"] = pd.NA
     with pytest.raises(ValueError, match="missing or non-finite"):
         scpc(fit, coords=nullable_coords, nthreads=1)
+
+
+@pytest.mark.parametrize("method", [sm.OLS, sm.WLS])
+def test_zero_slope_influence_after_shifting_the_regressor(method):
+    # Every nonzero residual is on a row with exactly zero slope influence.
+    i = np.arange(8)
+    x = np.array([-1, 1, -1, 1, 0, 0, 0, 0])
+    y = np.tile([-1.0, 1.0], 4)
+    for shift, order in ((0, i), (1, i), (0, np.roll(i, -3))):
+        fit = method(y[order], sm.add_constant(x[order] + shift)).fit()
+        for cluster in (None, i):
+            for uncond in (False, True):
+                with pytest.raises(ValueError, match="degenerate|cannot be resolved"):
+                    scpc(fit, coords=order[:, None], cluster=cluster, uncond=uncond, nthreads=1)
+
+    # Asking for just the slope must not turn roundoff into a nonzero variance.
+    for order in (np.array([6, 1, 5, 3, 0, 7, 4, 2]), np.array([4, 1, 0, 3, 2, 5, 7, 6])):
+        fit = method(y[order], sm.add_constant(x[order], prepend=False)).fit()
+        with pytest.raises(ValueError, match="degenerate|cannot be resolved"):
+            scpc(fit, coords=order[:, None], ncoef=1, uncond=True, nthreads=1)
+
+    y[:4] += 1e-9 * np.array([1, 1, -1, -1])
+    fit = method(y, sm.add_constant(x)).fit()
+    assert scpc(fit, coords=i[:, None], uncond=True, nthreads=1).scpcstats[1, 1] > 0
+
+
+def test_wls_shift_and_reversal_preserve_slope_decision():
+    # The last two observations are at the mean, so their slope directions
+    # are zero. A spurious negative sign changes the 5% decision.
+    x = np.array([0, 2, 0, 2, 1, 1]) + 10_000
+    y = 2.32 * x + [1, 1, -1, -1, 0, 0]
+    i = np.arange(len(x))
+    ols = scpc(sm.OLS(y, sm.add_constant(x)).fit(), coords=i[:, None], nthreads=1)
+    assert ols.scpcstats[1, 3] > 0.05
+    for order in (i, i[::-1], [0, 3, 1, 5, 4, 2], [0, 1, 2, 4, 3, 5]):
+        fit = sm.WLS(y[order], sm.add_constant(x[order])).fit()
+        for benchmark in ("both", "raw", "precision"):
+            res = scpc(fit, coords=i[order, None], weight_benchmark=benchmark, nthreads=1)
+            assert not res.reject_95[1]
+            np.testing.assert_allclose(res.scpcstats[1, 3], ols.scpcstats[1, 3], atol=1e-10, rtol=0)
+
+
+def test_wls_unresolved_site_influence():
+    # Only rows with an all-zero design have nonzero residuals. Rounding in
+    # the fitted coefficients must not manufacture variance on the other rows.
+    i = np.arange(8)
+    x = np.array([0, 0, 2, 1, 1, 1, 1, 1], dtype=float)
+    design = np.column_stack((x, x * i))
+    response = design.sum(axis=1) + [1, -1, 0, 0, 0, 0, 0, 0]
+    for order in (i, i[::-1]):
+        fit = sm.WLS(response[order], design[order]).fit()
+        with pytest.raises(ValueError, match="degenerate|normal equations|cannot be resolved"):
+            scpc(fit, coords=order[:, None], uncond=True, nthreads=1)
+
+    # The intercept influence is +/-1/16 at the last eight sites. With a nearly
+    # constant regressor the inverse cross-product cannot resolve those terms.
+    z = np.r_[np.tile([-1.0, 1.0], 4), np.zeros(8)]
+    y = 1 / 32 + np.r_[np.zeros(8), np.tile([1.0, -1.0], 4)]
+    for copies in (1, 2):
+        g = np.arange(16).repeat(copies)
+        fit = sm.WLS(y[g], sm.add_constant(1 + 2.0**-24 * z[g])).fit()
+        for cluster in (None, g):
+            with pytest.raises(ValueError, match="influence cannot be resolved"):
+                scpc(fit, coords=g[:, None], cluster=cluster, ncoef=1, uncond=True, nthreads=1)
+
+    # Opposite residuals at identical design rows cancel within every site.
+    g = np.arange(16).repeat(2)
+    x = 1 + 1e-3 * np.sin(g)
+    fit = sm.WLS(1 / 32 + np.tile([1.0, -1.0], 16), sm.add_constant(x)).fit()
+    with pytest.raises(ValueError, match="degenerate|cannot be resolved"):
+        scpc(fit, coords=g[:, None], cluster=g, uncond=True, nthreads=1)
+
+
+def test_wls_scpc_benchmarks_identities_and_validation():
+    from spatial_spur import svptest
+
+    d = fixture(40)
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1, "cvs": True}
+
+    # Constant weights match unweighted OLS across all weight benchmarks.
+    ols_fit = smf.ols("y ~ x", d).fit()
+    ols_res = scpc(ols_fit, d, **opts)
+    wls_const = smf.wls("y ~ x", d, weights=np.full(len(d), 4.5)).fit()
+    for bench in ("both", "raw", "precision"):
+        res_c = scpc(wls_const, d, weight_benchmark=bench, **opts)
+        assert res_c.estimator == "wls"
+        assert res_c.inference == "conditional_wls"
+        assert res_c.weight_benchmark == bench
+        np.testing.assert_allclose(res_c.scpcstats, ols_res.scpcstats, rtol=1e-10, atol=1e-10)
+
+    # Non-constant weights: precision matches sqrt(w)-rescaled OLS, both == max(raw, precision).
+    w = np.exp(np.linspace(-1.5, 2.0, len(d)))
+    wls_fit = smf.wls("y ~ x", d, weights=w).fit()
+    res_both = scpc(wls_fit, d, **opts)
+    res_raw = scpc(wls_fit, d, weight_benchmark="raw", **opts)
+    res_prec = scpc(wls_fit, d, weight_benchmark="precision", **opts)
+    assert res_both.weight_benchmark == "both"
+    assert "weight_benchmark=both" in res_both.summary()
+
+    sw = np.sqrt(w)
+    x_mat = np.column_stack([sw, sw * d["x"].to_numpy()])
+    ols_tilde = sm.OLS(sw * d["y"].to_numpy(), x_mat).fit()
+    res_tilde = scpc(ols_tilde, coords=d[["a", "b"]].to_numpy(), nthreads=1, cvs=True)
+    np.testing.assert_allclose(res_prec.scpcstats, res_tilde.scpcstats, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(
+        res_both.scpcstats[:, 3],
+        np.maximum(res_raw.scpcstats[:, 3], res_prec.scpcstats[:, 3]),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        res_both.critical_95,
+        np.maximum(res_raw.critical_95, res_prec.critical_95),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    # Weight scaling invariance, extreme positive weight ratio preservation, no-intercept WLS,
+    # unconditional WLS, clustered WLS, Nystrom WLS.
+    wls_scaled = smf.wls("y ~ x", d, weights=w * 1e5).fit()
+    res_scaled = scpc(wls_scaled, d, **opts)
+    np.testing.assert_allclose(res_scaled.scpcstats, res_both.scpcstats, rtol=1e-10, atol=1e-10)
+
+    w_ext = np.where(np.arange(len(d)) < 5, 1e165, 1e-165)
+    wls_ext = sm.WLS(d["y"], sm.add_constant(d[["x"]]), weights=w_ext).fit()
+    res_ext_cond = scpc(wls_ext, d, **opts)
+    res_ext_uncond = scpc(wls_ext, d, uncond=True, **opts)
+    assert np.all(np.isfinite(res_ext_cond.scpcstats))
+    assert np.all(np.isfinite(res_ext_uncond.scpcstats))
+    # Rescaling fitted slope units across extreme scales preserves both conditional and
+    # unconditional WLS inference, and fits failing weighted normal equations are rejected.
+    x_huge_units = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * 1e100])
+    res_ext_units = scpc(sm.WLS(d["y"], x_huge_units, weights=w_ext).fit(method="qr"), d, **opts)
+    np.testing.assert_allclose(
+        res_ext_units.scpcstats[:, 2:4], res_ext_cond.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
+    )
+    # Default pinv drops a regressor at extreme unit disparity and is rejected up front.
+    with pytest.raises(ValueError, match="rank-deficient host fit"):
+        scpc(sm.WLS(d["y"], x_huge_units, weights=w_ext).fit(), d, **opts)
+    for tiny_scale in (1e-16, 2.0**-50):
+        x_tiny_slope = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * tiny_scale])
+        for cls in (sm.OLS, sm.WLS):
+            with pytest.raises(ValueError, match="rank-deficient host fit"):
+                scpc(cls(d["y"], x_tiny_slope).fit(), d, **opts)
+            if cls is sm.WLS:
+                with pytest.raises(ValueError, match="rank-deficient host fit"):
+                    scpc(cls(d["y"], x_tiny_slope).fit(), d, uncond=True, **opts)
+        res_qr = scpc(sm.WLS(d["y"], x_tiny_slope, weights=w).fit(method="qr"), d, **opts)
+        np.testing.assert_allclose(
+            res_qr.scpcstats[:, 2:4], res_both.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
+        )
+    for unit_scale in (1e-140, 1e140):
+        x_scaled_slope = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * unit_scale])
+        fit_scaled = sm.WLS(d["y"], x_scaled_slope, weights=w).fit(method="qr")
+        res_scaled_cond = scpc(fit_scaled, d, **opts)
+        res_scaled_uncond = scpc(fit_scaled, d, uncond=True, **opts)
+        np.testing.assert_allclose(
+            res_scaled_cond.scpcstats[:, 2:4], res_both.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
+        )
+        np.testing.assert_allclose(
+            res_scaled_uncond.scpcstats[:, 2:4],
+            scpc(wls_fit, d, uncond=True, **opts).scpcstats[:, 2:4],
+            rtol=1e-10,
+            atol=1e-10,
+        )
+    # Beyond statsmodels' own R'R inversion range (~1e154), scpc still stays unit-invariant at 1e±170.
+    for unit_scale in (1e-170, 1e170):
+        fit_ext_unit = smf.wls("y ~ x", d, weights=w).fit()
+        fit_ext_unit.model.exog = np.column_stack([np.ones(len(d)), d["x"].to_numpy() * unit_scale])
+        fit_ext_unit._results.params = np.array(
+            [wls_fit.params.iloc[0], wls_fit.params.iloc[1] / unit_scale]
+        )
+        res_eu = scpc(fit_ext_unit, d, **opts)
+        np.testing.assert_allclose(
+            res_eu.scpcstats[:, 2:4], res_both.scpcstats[:, 2:4], rtol=1e-10, atol=1e-10
+        )
+    # Mutated WLS weights violate weighted normal equations and are rejected.
+    bad_wls = smf.wls("y ~ x", d, weights=w).fit()
+    bad_wls.model.weights = w[::-1].copy()
+    with pytest.raises(ValueError, match="normal equations"):
+        scpc(bad_wls, d, **opts)
+    x_nuis_huge = np.column_stack([d["x"].to_numpy(), np.ones(len(d)), d["z"].to_numpy() * 1e170])
+    res_nuis_wls = scpc(
+        sm.WLS(d["y"], x_nuis_huge, weights=np.ones(len(d))).fit(method="qr"), d, ncoef=1, **opts
+    )
+    res_nuis_ols = scpc(sm.OLS(d["y"], x_nuis_huge).fit(method="qr"), d, ncoef=1, **opts)
+    np.testing.assert_allclose(
+        res_nuis_wls.scpcstats, res_nuis_ols.scpcstats, rtol=1e-10, atol=1e-10
+    )
+    w_extreme = np.where(np.arange(len(d)) < 5, 1e308, 1e-320)
+    wls_extreme = sm.WLS(d["y"], sm.add_constant(d[["x"]]), weights=w_extreme).fit()
+    for uncond_flag in (False, True):
+        assert np.all(np.isfinite(scpc(wls_extreme, d, uncond=uncond_flag, **opts).scpcstats))
+
+    wls_nocons = smf.wls("y ~ 0 + x + z", d, weights=w).fit()
+    res_nocons = scpc(wls_nocons, d, **opts)
+    assert res_nocons.scpcstats.shape == (2, 6)
+    assert np.all(np.isfinite(res_nocons.scpcstats))
+
+    res_uncond = scpc(wls_fit, d, uncond=True, **opts)
+    assert res_uncond.inference == "unconditional"
+    assert res_uncond.weight_benchmark is None
+    with pytest.raises(ValueError, match="weight_benchmark"):
+        scpc(wls_fit, d, uncond=True, weight_benchmark="raw", **opts)
+
+    d_cl = d.copy()
+    d_cl["a"] = d_cl["g"].astype(float) / 10.0
+    d_cl["b"] = (d_cl["g"].astype(float) ** 2) / 100.0
+    wls_cl = smf.wls("y ~ x", d_cl, weights=w).fit()
+    res_cl = scpc(wls_cl, d_cl, coords_euclidean=["a", "b"], cluster="g", nthreads=1)
+    assert res_cl.n_sites == d_cl["g"].nunique()
+
+    # Zero per-site residual sums under clustered WLS must report degenerate variance.
+    df_zero = pd.DataFrame(
+        {
+            "g": np.repeat(np.arange(20), 2),
+            "s": np.repeat(np.arange(20, dtype=float), 2),
+            "y": np.tile([0.0, 2.0], 20),
+        }
+    )
+    wls_zero = sm.WLS(df_zero["y"], np.ones((40, 1)), weights=np.ones(40)).fit()
+    with pytest.raises(ValueError, match="degenerate|zero"):
+        scpc(wls_zero, df_zero, coords_euclidean=["s"], cluster="g", nthreads=1)
+
+    res_nys = scpc(
+        wls_fit,
+        d,
+        coords_euclidean=["a", "b"],
+        method="nystrom",
+        landmarks=20,
+        landmark_samples=3,
+        large_n_seed=7,
+        nthreads=1,
+    )
+    assert res_nys.method == "nystrom"
+
+    # Validation errors: zero/negative weights, invalid benchmark, SVP rejection.
+    w_zero = w.copy()
+    w_zero[0] = 0.0
+    with pytest.raises(ValueError, match="strictly positive"):
+        scpc(smf.wls("y ~ x", d, weights=w_zero).fit(), d, **opts)
+    with pytest.raises(ValueError, match="weight_benchmark"):
+        scpc(wls_fit, d, weight_benchmark="invalid", **opts)
+    with pytest.raises(ValueError, match="unweighted"):
+        svptest(wls_fit, d, coords_euclidean=["a", "b"], nthreads=1)

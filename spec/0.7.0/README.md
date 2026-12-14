@@ -1,6 +1,6 @@
 # Spatial SPUR methods specification 0.7.0
 
-**Status: active specification.** Methods **0.7.0** incorporates all normative
+**Status: superseded by [0.8.0](../0.8.0/README.md).** Methods **0.7.0** incorporates all normative
 [0.6.0 chapters](../0.6.0/README.md) (`scpc.md`, `spur.md`,
 `half-life-and-transforms.md`, `numerics.md`, `decisions.md`, `verification.md`,
 and `sources.md`) unchanged, and adds [SVP (`svptest` and `svpscale`)](svp.md).

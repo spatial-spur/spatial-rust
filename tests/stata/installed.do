@@ -39,6 +39,26 @@ assert `"`c(rngstate)'"' == `"`state'"'
 spurtest i0 y, q(4) nrep(80) nrep_tune(25) seed(3000000000) backend(rust)
 assert r(tuning_draws) == 25
 assert `"`c(rngstate)'"' == `"`state'"'
+
+// Rank-tolerant residual SPUR with collinear and zero regressors
+preserve
+gen double x_alias = 2.5 * x
+gen double x_zero = 0
+spurtest i0resid y x, q(4) nrep(80) nrep_tune(25) seed(7) backend(rust) nthreads(1)
+scalar _lr_ref = r(teststat)
+scalar _p_ref = r(p)
+spurtest i0resid y x x_alias x_zero, q(4) nrep(80) nrep_tune(25) seed(7) backend(rust) nthreads(1)
+assert abs(r(teststat) - scalar(_lr_ref)) < 1e-11
+assert abs(r(p) - scalar(_p_ref)) < 1e-12
+// Collinear design with k_x > N - q (true rank = 2 << N - q) still succeeds
+forvalues j = 1/10 {
+    gen double x_dup`j' = `j' * x
+}
+spurtest i0resid y x x_dup1-x_dup10 if _n <= 12, q(4) nrep(80) nrep_tune(25) seed(7) backend(rust) nthreads(1)
+scalar _lr_w12 = r(teststat)
+spurtest i0resid y x if _n <= 12, q(4) nrep(80) nrep_tune(25) seed(7) backend(rust) nthreads(1)
+assert abs(r(teststat) - scalar(_lr_w12)) < 1e-11
+restore
 tempfile draw_inf draw_tune
 mata:
     _fh = fopen(st_local("draw_inf"), "w")
@@ -240,8 +260,8 @@ assert h_y == 0
 restore
 
 scpc, capabilities
-assert "`r(specification)'" == "0.7.0"
-assert "`r(profile)'" == "spatial-spur-finite-mesh-0.7.0"
+assert "`r(specification)'" == "0.8.0"
+assert "`r(profile)'" == "spatial-spur-finite-mesh-0.8.0"
 assert "`r(rng_id)'" != ""
 assert "`r(backend)'" == "rust"
 
@@ -443,5 +463,165 @@ svptest, q(4) nthreads(1)
 assert "`r(estimator)'" == "2sls" & rowsof(r(stats)) == 2
 svpscale, q(4) nrep(1500) seed(7) nthreads(1)
 assert "`r(estimator)'" == "2sls" & rowsof(r(stats)) == 2
+
+// Native WLS SCPC: aweight and pweight, both/raw/precision, w=1 == OLS, fweight rejected.
+preserve
+gen double w_const = 3.25
+gen double w_var = exp(-1.2 + 3.0 * (_n - 1) / (_N - 1))
+quietly regress y x
+quietly scpc, cvs nthreads(1)
+matrix ols_ref = e(scpcstats)
+capture quietly scpc, wbenchmark(raw) nthreads(1)
+assert _rc == 198
+quietly regress y x [aw=w_const]
+quietly scpc, cvs nthreads(1)
+assert "`e(inference)'" == "conditional_wls" & "`e(weight_benchmark)'" == "both"
+assert mreldif(e(scpcstats), ols_ref) < 1e-10
+quietly regress y x [aw=w_var]
+quietly scpc, cvs nthreads(1)
+matrix wls_both = e(scpcstats)
+matrix wls_c95_both = e(critical_95)
+quietly scpc, cvs wbenchmark(raw) nthreads(1)
+matrix wls_raw = e(scpcstats)
+matrix wls_c95_raw = e(critical_95)
+quietly scpc, cvs wbenchmark(precision) nthreads(1)
+matrix wls_prec = e(scpcstats)
+matrix wls_c95_prec = e(critical_95)
+assert abs(wls_both[1, 4] - max(wls_raw[1, 4], wls_prec[1, 4])) < 1e-12
+assert abs(wls_both[2, 4] - max(wls_raw[2, 4], wls_prec[2, 4])) < 1e-12
+assert abs(wls_c95_both[1, 1] - max(wls_c95_raw[1, 1], wls_c95_prec[1, 1])) < 1e-12
+quietly regress y x [pw=w_var]
+quietly scpc, cvs nthreads(1)
+assert "`e(inference)'" == "conditional_wls" & "`e(weight_benchmark)'" == "both"
+assert mreldif(e(scpcstats), wls_both) < 1e-10
+quietly scpc, uncond nthreads(1)
+assert "`e(inference)'" == "unconditional" & "`e(weight_benchmark)'" == ""
+capture quietly scpc, uncond wbenchmark(raw) nthreads(1)
+assert _rc == 198
+// Rescaling fitted slope units preserves WLS inference; stale mutated weights fail normal equations.
+gen double x_scaled = x * 1e12
+quietly regress y x_scaled [aw=w_var]
+quietly scpc, cvs nthreads(1)
+matrix wls_scaled = e(scpcstats)
+assert abs(wls_scaled[1, 3] - wls_both[1, 3]) < 1e-10 & abs(wls_scaled[1, 4] - wls_both[1, 4]) < 1e-10
+// Perturb weights while preserving weighted mean and e(rss) so the Rust weighted normal-equation check rejects.
+tempvar r_w
+quietly predict double `r_w' if e(sample), residuals
+scalar _r1 = `r_w'[1]^2
+scalar _r2 = `r_w'[2]^2
+scalar _r3 = `r_w'[3]^2
+scalar _d1 = _r2 - _r3
+scalar _d2 = _r3 - _r1
+scalar _d3 = _r1 - _r2
+scalar _step = 0.25 * min(w_var[1], w_var[2], w_var[3]) / max(abs(_d1), abs(_d2), abs(_d3))
+replace w_var = w_var + _step * _d1 in 1
+replace w_var = w_var + _step * _d2 in 2
+replace w_var = w_var + _step * _d3 in 3
+capture quietly scpc, nthreads(1)
+assert _rc != 0
+gen int fw = 1 + mod(_n, 3)
+quietly regress y x [fw=fw]
+capture quietly scpc, nthreads(1)
+assert _rc == 198
+// H2: Non-variable weight expressions (including wildcard-like multiplication) are rejected without mutating c(rngstate).
+gen double w_var2 = cond(_n <= 4, 100, 1)
+quietly regress y x [aw=w_var*2]
+capture quietly scpc, nthreads(1)
+assert _rc == 198
+quietly regress y x [pw=w_var*2]
+capture quietly scpc, nthreads(1)
+assert _rc == 198
+quietly regress y x [aw=cond(_n<=4,100,1)]
+capture quietly scpc, nthreads(1)
+assert _rc == 198
+quietly regress y x [aw=1+runiform()]
+local rng_before `"`c(rngstate)'"'
+capture quietly scpc, nthreads(1)
+assert _rc == 198 & `"`c(rngstate)'"' == `"`rng_before'"'
+// Clustered WLS with zero per-site residual sums rejects degenerate variance cleanly.
+clear
+set obs 40
+gen int site = ceil(_n / 2)
+gen double s_1 = site - 1
+gen double y = cond(mod(_n, 2) == 1, 0, 2)
+gen double w1 = 1
+quietly regress y [aw=w1]
+capture quietly scpc, cluster(site) nthreads(1)
+assert _rc != 0
+restore
+
+// Site-clustered SPUR diagnostics and half-life (uniform 4x duplication & colocation relief).
+preserve
+clear
+set seed 2027
+set obs 24
+gen int site = _n
+gen double s_1 = runiform(0, 4)
+gen double s_2 = runiform(0, 4)
+gen double x = rnormal()
+gen double y = rnormal()
+quietly spurtest i0 y, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+local ref_i0_stat = r(teststat)
+local ref_i0_p = r(p)
+quietly spurtest i1 y, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+local ref_i1_stat = r(teststat)
+quietly spurtest i0resid y x, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+local ref_i0r_stat = r(teststat)
+local ref_i0r_p = r(p)
+quietly spurtest i1resid y x, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+local ref_i1r_stat = r(teststat)
+quietly spurhalflife y, q(4) nrep(120) seed(19) nthreads(1)
+local ref_hl_l = r(ci_l)
+local ref_hl_u = r(ci_u)
+quietly spurhalflife y, h0(0.5) q(4) nrep(120) seed(19) nthreads(1)
+local ref_pt_p = r(p)
+
+expand 4
+capture quietly spurtest i0resid y x, q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert _rc != 0
+
+quietly spurtest i0 y, cluster(site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i0_stat') < 1e-11 & abs(r(p) - `ref_i0_p') < 1e-12
+assert r(n_obs) == 96 & r(n_sites) == 24 & "`r(spatial_cluster)'" == "site"
+quietly spurtest i1 y, cluster(site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i1_stat') < 1e-11 & r(n_obs) == 96 & r(n_sites) == 24
+quietly spurtest i0resid y x, cluster(site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i0r_stat') < 1e-11 & abs(r(p) - `ref_i0r_p') < 1e-12
+assert r(n_obs) == 96 & r(n_sites) == 24 & "`r(spatial_cluster)'" == "site"
+quietly spurtest i1resid y x, cluster(site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i1r_stat') < 1e-11 & r(n_obs) == 96 & r(n_sites) == 24
+quietly spurhalflife y, cluster(site) q(4) nrep(120) seed(19) nthreads(1)
+assert r(n_obs) == 96 & r(n_sites) == 24 & "`r(spatial_cluster)'" == "site"
+assert (missing(`ref_hl_l') & missing(r(ci_l))) | abs(r(ci_l) - `ref_hl_l') < 1e-12
+assert (missing(`ref_hl_u') & missing(r(ci_u))) | abs(r(ci_u) - `ref_hl_u') < 1e-12
+quietly spurhalflife y, h0(0.5) cluster(site) q(4) nrep(120) seed(19) nthreads(1)
+assert abs(r(p) - `ref_pt_p') < 1e-12 & r(n_obs) == 96 & r(n_sites) == 24 & "`r(spatial_cluster)'" == "site"
+quietly spurhalflife y, h0(inf) cluster(site) q(4) nrep(120) seed(19) nthreads(1)
+assert r(n_obs) == 96 & r(n_sites) == 24 & r(t0) == 1
+
+// String cluster(), if-sample filtering with missing cluster outside sample, and missing inside sample.
+gen str8 cl_site = "site_" + string(site)
+quietly spurtest i0 y, cluster(cl_site) q(4) nrep(120) nrep_tune(40) seed(19) nthreads(1)
+assert abs(r(teststat) - `ref_i0_stat') < 1e-11 & "`r(spatial_cluster)'" == "cl_site"
+replace cl_site = "" in 1
+capture quietly spurtest i0 y, cluster(cl_site) q(4) nrep(60) nrep_tune(31) seed(19) nthreads(1)
+assert _rc == 198
+quietly spurtest i0 y if _n > 1, cluster(cl_site) q(4) nrep(60) nrep_tune(31) seed(19) nthreads(1)
+assert r(n_obs) == 95 & r(n_sites) == 24
+
+// Non-constant coordinates within cluster rejected; latlong ±180 seam canonicalized within cluster.
+replace s_1 = s_1 + 0.25 in 25
+capture quietly spurtest i0 y, cluster(site) q(4) nrep(60) nrep_tune(31) seed(19) nthreads(1)
+assert _rc != 0
+clear
+set obs 36
+gen int site = ceil(_n / 3)
+gen double s_1 = -30 + (site - 1) * 5
+gen double s_2 = -180 + (site - 1) * 30
+replace s_2 = 180 in 2
+gen double y = rnormal()
+quietly spurtest i0 y, latlong cluster(site) q(4) nrep(60) nrep_tune(31) seed(7) nthreads(1)
+assert r(n_obs) == 36 & r(n_sites) == 12
+restore
 
 di "Stata installed integration checks passed"

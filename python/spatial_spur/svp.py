@@ -52,6 +52,8 @@ def _prepare_svp_inputs(
     integer(landmarks, "landmarks", 3)
     integer(landmark_samples, "landmark_samples", 1)
     fit = extract_fit(model)
+    if fit.weights is not None:
+        raise ValueError("SVP supports unweighted regressions only")
     idx = _resolve_parm_indices(fit.names, parm)
     if not idx:
         raise ValueError("parm must select at least one coefficient")
