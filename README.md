@@ -122,11 +122,17 @@ svpscale, latlong
 spur am fracblack, latlong
 ```
 
-The adapters use the fitted sample. For matching Python and R data frames,
-preserve unique row identifiers. With default row numbers, shared non-spatial
-columns must uniquely identify the fitted rows. For a separate coordinate
-table, keep the original labels, supply a shared unique `row_id`, or pass
-`coords` in fitted order. A PyFixest fit needs stored data and either
+For Statsmodels and R `lm`, you can pass the original estimation frame with
+default row numbers even when responses and regressors repeat. Keep the
+original order, especially when weights vary. The adapter checks the named
+inputs saved by the fit. Use stable labels or fitted-order `coords` if inputs
+are unnamed NumPy arrays or R stores transformed columns like `factor(x)`
+that are absent from the supplied data.
+
+For a separate coordinate table, set a unique index or row names before
+fitting and preserve them, use a `row_id` column retained in both frames,
+or pass `coords` in fitted order. R `lm` and direct Statsmodels fits generally
+omit unused ID columns. A PyFixest fit needs stored data and either
 matching fitted row values or an explicit `row_id` column. For R fixest, use
 `demeaned = TRUE, data.save = TRUE`. A spatial cluster must identify one actual
 site with constant coordinates across its fitted observations. Python's SPUR

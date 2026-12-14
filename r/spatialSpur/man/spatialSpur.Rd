@@ -117,9 +117,12 @@ analysis variables.}
 \item{coords_euclidean}{Names of Euclidean coordinate columns.}
 \item{coords}{A numeric coordinate matrix in fitted observation order.}
 \item{geographic}{Whether \code{coords} contains longitude and latitude.}
-\item{row_id}{A shared unique fitted row identifier column. With default row
-names, shared non-spatial columns must uniquely identify fitted rows unless
-you supply \code{row_id}. Alternatively, pass \code{coords} in fitted order.}
+\item{row_id}{A unique identifier column retained in both the fit and the
+supplied data. For \code{lm}, the original estimation frame may have repeated
+values and default row names. Keep its original order, especially when weights
+vary. For a separate coordinate table or when saved model columns such as
+\code{factor(x)} are absent from \code{data}, set unique row names before
+fitting and preserve them, or pass \code{coords} in fitted order.}
 \item{cluster}{A site label column or a fitted-order site label vector. For clustered \code{spurtest} and \code{spurhalflife}, the average-correlation bound is calibrated over distinct site pairs and assumes a pure site-level spatial disturbance (no observation-level nugget).}
 \item{units}{A descriptive label for the supplied coordinate units.}
 \item{ncoef}{The number of coefficients to report.}

@@ -1,6 +1,7 @@
 """Extract fitted regression state and map it to spatial sites."""
 
 import re
+import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -30,6 +31,7 @@ class Fit:
     direction: FloatMatrix | None = None
     weights: FloatMatrix | None = None
     residuals: FloatMatrix | None = None
+    frame_covers_model: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,7 @@ def _extract_statsmodels(model) -> Fit:
         )
     data = base.data
     frame = getattr(data, "frame", None)
+    frame_covers_model = isinstance(frame, pd.DataFrame)
     labels = data.row_labels
     if labels is not None:
         labels = labels.copy() if isinstance(labels, pd.Index) else pd.Index(labels)
@@ -222,6 +225,10 @@ def _extract_statsmodels(model) -> Fit:
             ]
             if parts:
                 frame = pd.concat(parts, axis=1)
+                frame_covers_model = frame.columns.is_unique and (
+                    len(parts) == 2
+                    or (parts[0] is data.orig_endog and len(names) == 1 and np.all(x == x[0]))
+                )
                 frame = frame.loc[:, ~frame.columns.duplicated(keep=False)]
     if isinstance(frame, pd.DataFrame) and labels is not None and frame.index.is_unique:
         frame = frame.loc[labels]
@@ -240,6 +247,7 @@ def _extract_statsmodels(model) -> Fit:
         direction=x,
         weights=weights_out,
         residuals=residuals_out,
+        frame_covers_model=frame_covers_model,
     )
 
 
@@ -462,21 +470,41 @@ def align_frame(
     if row_id is not None:
         if stored is None or row_id not in stored or row_id not in data:
             raise ValueError(
-                f"Fitted and supplied data must both contain row identifier {row_id!r}"
+                f"Fitted and supplied data must both contain row identifier {row_id!r}. "
+                "Set the index before fitting or supply coords in fitted order."
             )
         labels = pd.Index(stored[row_id])
         positions = _match_keys(labels, pd.Index(data[row_id]), row_id)
     elif fit.labels is not None:
         labels = fit.labels
         positions = _match_keys(labels, data.index, "Data index")
-        # Sorting followed by reset_index() can recreate every label in the wrong order.
         if data.index.equals(pd.RangeIndex(len(data))) and (
             not common or data[common].duplicated(keep=False).to_numpy()[positions].any()
         ):
-            raise ValueError(
-                "Default row numbers do not identify fitted observations. "
-                "Supply a stable row_id or coords in fitted order."
-            )
+            # Ties require the original estimation frame. An added constant
+            # need not be in data, but a partial regressor table is ambiguous.
+            if (
+                stored is None
+                or not fit.frame_covers_model
+                or not any(stored[col].nunique(dropna=False) > 1 for col in common)
+                or any(
+                    not is_real_numeric_dtype(stored[col]) or stored[col].nunique(dropna=False) != 1
+                    for col in stored.columns.difference(data.columns, sort=False)
+                )
+            ):
+                raise ValueError(
+                    "Default row numbers do not identify fitted observations. "
+                    "Supply the named estimation inputs, a row_id saved in both frames, "
+                    "or coords in fitted order."
+                )
+            # Formula fits may also retain the original coordinates or site labels.
+            common.extend(col for col in stored if col in spatial_columns and col in data)
+            if fit.weights is not None and np.any(fit.weights != fit.weights[0]):
+                warnings.warn(
+                    "Repeated fitted values with varying weights rely on the original row order. "
+                    "If you reset the index after sorting, supply coords in fitted order.",
+                    stacklevel=4,
+                )
     else:
         if fit.host != "pyfixest" or stored is None:
             raise ValueError(

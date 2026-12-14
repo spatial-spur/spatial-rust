@@ -110,12 +110,27 @@ assert_error(scpc(lm(cbind(y, x) ~ u, d), d, lon = "lon", lat = "lat"), "single-
 
 auto <- d
 rownames(auto) <- NULL
+auto$y <- as.integer(auto$y > 0)
+auto$x <- as.integer(auto$x > 0)
 auto_fit <- lm(y ~ x, auto)
+auto_wls <- lm(y ~ x, auto, weights = id)
 locations <- auto[reorder, c("lon", "lat")]
-stopifnot(identical(scpc(auto_fit, auto, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats,
-                    scpc(auto_fit, locations, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats))
+for (m in list(auto_fit, lm(y ~ 1, auto), auto_wls)) {
+  stopifnot(identical(scpc(m, auto, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats,
+                      scpc(m, locations, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats))
+}
 rownames(locations) <- NULL
 assert_error(scpc(auto_fit, locations, lon = "lon", lat = "lat"), "row_id.*coords")
+assert_error(scpc(auto_fit, transform(locations, x = auto$x), lon = "lon", lat = "lat"),
+             "row_id.*coords")
+assert_error(scpc(auto_fit, transform(auto, x = 1L - x), coords_euclidean = c("x", "lon")),
+             "disagree")
+assert_error(scpc(auto_wls, transform(auto, id = rev(id)), lon = "lon", lat = "lat"), "disagree")
+order_warning <- tryCatch(
+  scpc(lm(y ~ x, auto, weights = id + 1), auto, lon = "lon", lat = "lat", nthreads = 1L),
+  warning = identity
+)
+stopifnot(inherits(order_warning, "warning"), grepl("original row order", conditionMessage(order_warning)))
 
 id_fit <- lm(y ~ x, d)
 assert_error(

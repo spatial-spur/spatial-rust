@@ -278,6 +278,45 @@ def test_statsmodels_external_default_index_needs_identifying_columns():
     np.testing.assert_allclose(scpc(direct, d, **opts).scpcstats, expected)
 
 
+def test_default_index_estimation_frame_allows_repeated_observations():
+    i = np.arange(32)
+    d = pd.DataFrame({"y": (i % 5 >= 2).astype(int), "x": i % 2, "a": i, "b": np.sin(i)})
+    coords = d[["a", "b"]].to_numpy()
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    for fit in (
+        smf.ols("y ~ x", d).fit(),
+        sm.OLS(d.y, sm.add_constant(d[["x"]])).fit(),
+        sm.OLS(d.y, np.ones(len(d))).fit(),
+    ):
+        expected = scpc(fit, coords=coords, nthreads=1)
+        np.testing.assert_array_equal(scpc(fit, d, **opts).scpcstats, expected.scpcstats)
+        with pytest.raises(ValueError, match="row_id.*coords"):
+            scpc(fit, d.drop(columns="y"), **opts)
+        with pytest.raises(ValueError, match="disagree"):
+            scpc(fit, d.iloc[np.roll(i, 1)].reset_index(drop=True), **opts)
+
+    weighted = sm.WLS(d.y, sm.add_constant(d[["x"]]), weights=i + 1).fit()
+    with pytest.warns(UserWarning, match="original.*order"):
+        result = scpc(weighted, d, **opts)
+    expected = scpc(weighted, coords=coords, nthreads=1)
+    np.testing.assert_array_equal(result.scpcstats, expected.scpcstats)
+
+
+def test_default_index_ties_cannot_identify_an_external_table():
+    i = np.arange(32)
+    d = pd.DataFrame({"y": i % 3, "x": i % 2, "a": i})
+    opts = {"coords_euclidean": ["a"], "nthreads": 1}
+    for fit in (sm.OLS(d.y.to_numpy(), d[["x"]]).fit(), sm.OLS(d.y, d.x.to_numpy()).fit()):
+        with pytest.raises(ValueError, match="row_id.*coords"):
+            scpc(fit, d, **opts)
+    # Formula fits retain the coordinates, so a swap within a tie is detectable.
+    fit = smf.ols("y ~ x", d).fit()
+    swapped = d.copy()
+    swapped.loc[[0, 6], "a"] = [6, 0]
+    with pytest.raises(ValueError, match="disagree"):
+        scpc(fit, swapped, **opts)
+
+
 def test_statsmodels_rejects_distributed_rank_loss_after_qr_refit():
     # A lost direction with entries of size 1/m in the identity error.
     m = 128
@@ -702,7 +741,7 @@ def test_wls_scpc_benchmarks_identities_and_validation():
     )
     wls_zero = sm.WLS(df_zero["y"], np.ones((40, 1)), weights=np.ones(40)).fit()
     with pytest.raises(ValueError, match="degenerate|zero"):
-        scpc(wls_zero, coords=df_zero[["s"]].to_numpy(), cluster=df_zero.g, nthreads=1)
+        scpc(wls_zero, df_zero, coords_euclidean=["s"], cluster="g", nthreads=1)
 
     res_nys = scpc(
         wls_fit,

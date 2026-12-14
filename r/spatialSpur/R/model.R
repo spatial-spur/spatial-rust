@@ -127,6 +127,9 @@
   # Use stored residuals. residuals() can reinstate omitted rows with na.exclude.
   list(x = x, z = NULL, direction = x, estimates = coefficients, scores = scores,
        bread = bread, rows = rownames(x), source = model$model, host = "lm",
+       weight_name = if (!is.null(weights) && is.name(model$call$weights)) {
+         as.character(model$call$weights)
+       },
        weights = weights, residuals = residuals_out)
 }
 
@@ -281,8 +284,7 @@
     }
     if (is.null(source) || !row_id %in% names(source)) {
       stop("Fitted model data does not contain row_id '", row_id,
-           "'; retain it in the fitted data (e.g. fixest::feols(data.save = TRUE)) or omit row_id to match by row names",
-           call. = FALSE)
+           "'. Set row names before fitting or supply coords in fitted order.", call. = FALSE)
     }
     rows <- source[[row_id]]
     labels <- data[[row_id]]
@@ -297,13 +299,27 @@
   position <- match(rows, labels)
   if (anyNA(position)) stop("Supplied data does not identify every fitted row", call. = FALSE)
   out <- data[position, , drop = FALSE]
+  if (!is.null(source) && !is.null(fit$weight_name) && fit$weight_name %in% names(out)) {
+    source[[fit$weight_name]] <- fit$weights
+  }
   common <- setdiff(intersect(names(source), names(out)), spatial)
   if (external && is.null(row_id) && identical(labels, as.character(seq_len(nrow(data))))) {
+    # lm stores weights under a generated name. On the estimation frame,
+    # the original row numbers distinguish repeated responses and regressors.
     keys <- as.data.frame(data)[common]
-    if (!length(common) || any(duplicated(keys)[position]) ||
-        any(duplicated(keys, fromLast = TRUE)[position])) {
+    tied <- !length(common) || any(duplicated(keys)[position]) ||
+      any(duplicated(keys, fromLast = TRUE)[position])
+    complete <- fit$host == "lm" && all(names(source) %in% c(names(out), "(weights)"))
+    if (!length(common) || (tied && !complete)) {
       stop("Default row numbers do not identify fitted observations. ",
-           "Supply a stable row_id or coords in fitted order.", call. = FALSE)
+           "Supply the saved model columns, a row_id saved in both frames, ",
+           "or coords in fitted order.", call. = FALSE)
+    }
+    # A coordinate or cluster label can itself be a fitted regressor.
+    if (tied) common <- intersect(names(source), names(out))
+    if (tied && any(fit$weights != fit$weights[1L])) {
+      warning("Repeated fitted values with varying weights rely on the original row order. ",
+              "If you reset row names after sorting, supply coords in fitted order.", call. = FALSE)
     }
   }
   if (length(common) && !all(vapply(common, function(name) {

@@ -8,6 +8,14 @@ except as extended or amended below.
 
 ## Additive 0.8.0 extensions
 
+**Estimation frames with default row numbers.** For Statsmodels and R `lm`,
+supplying the full estimation frame declares that its original row numbers
+are intact. Apply fitted row selections and verify the retained input values
+at those positions, allowing repeated responses and regressors. Warn when
+ties with varying weights depend on this ordering. Partial tables still
+require identifying information under [§4.1](../0.6.0/README.md#41-fitted-state-contract).
+Default row numbers alone cannot identify rows in a separate coordinate table.
+
 ### 1. Native WLS in SCPC (`conditional_wls`)
 
 - **Scope**: Strictly positive analytic/probability weights on non-absorbed
