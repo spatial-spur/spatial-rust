@@ -1,5 +1,8 @@
 useDynLib(spatialSpur, .registration = TRUE)
 export(scpc)
+export(spatial_fit)
+export(as_spatial_fit)
+S3method(as_spatial_fit,default)
 export(spur)
 export(spurtest)
 export(spurtest_i0)

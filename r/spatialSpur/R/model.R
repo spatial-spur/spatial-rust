@@ -82,10 +82,126 @@
   !is.null(terms_obj) && length(attr(terms_obj, "offset")) > 0L
 }
 
-.extract_lm <- function(model) {
-  if (inherits(model, "mlm")) {
-    stop("SCPC supports single-response lm fits", call. = FALSE)
+.linear_fit <- function(coefficients, x, residuals, z = NULL, weights = NULL,
+                        groups = NULL, source = NULL, host = "spatial_fit",
+                        weight_name = NULL, iterations = 10000L) {
+  x <- .real_matrix(x, "Fitted design")
+  n <- nrow(x)
+  if (!is.numeric(coefficients) || !is.null(dim(coefficients)) || length(coefficients) != ncol(x)) {
+    stop("Coefficients must be a numeric vector matching the fitted design", call. = FALSE)
   }
+  if (is.null(colnames(x))) colnames(x) <- names(coefficients)
+  if (is.null(names(coefficients))) names(coefficients) <- colnames(x)
+  if (is.null(names(coefficients))) names(coefficients) <- paste0("x", seq_len(ncol(x)))
+  nm <- names(coefficients)
+  if (anyNA(nm) || any(!nzchar(nm)) || anyDuplicated(nm) ||
+      (!is.null(colnames(x)) && !identical(nm, colnames(x)))) {
+    stop("Coefficient names must be unique and match the design columns in order", call. = FALSE)
+  }
+  if (anyNA(coefficients)) {
+    # Diagnose the whole alias, including the retained column of an aliased pair.
+    if (is.null(z) && is.null(weights)) .coefficient_bread(x, nm)
+    stop("Fitted coefficients are not separately identified: ",
+         paste(nm[is.na(coefficients)], collapse = ", "), call. = FALSE)
+  }
+  if (any(!is.finite(coefficients)) || !is.numeric(residuals) || !is.null(dim(residuals)) ||
+      length(residuals) != n || any(!is.finite(residuals))) {
+    stop("Supply finite coefficients and one structural residual per fitted row", call. = FALSE)
+  }
+  if (!is.null(z)) z <- .real_matrix(z, "Fitted instruments")
+  if (!is.null(source)) {
+    if (nrow(.require_data_frame(source)) != n) {
+      stop("Stored estimation rows do not match the fitted design", call. = FALSE)
+    }
+    # A data.table can be reordered by reference even after fitting.
+    source <- as.data.frame(source)[seq_len(n), , drop = FALSE]
+    if (!length(groups) || host == "spatial_fit") {
+      for (mat in list(x, z)) {
+        for (name in intersect(colnames(mat), names(source))) {
+          if (!isTRUE(all.equal(mat[, name], as.vector(source[[name]]),
+                                check.attributes = FALSE, tolerance = 0))) {
+            stop("Fitted design and data disagree", call. = FALSE)
+          }
+        }
+      }
+    }
+  }
+  rows <- rownames(source)
+  if (is.null(rows)) rows <- rownames(x)
+  if (is.null(rows)) rows <- as.character(seq_len(n))
+  residuals <- as.double(residuals)[seq_len(n)]
+  if (!is.null(weights)) {
+    if (!is.null(z) || length(groups)) {
+      stop("Only unweighted fits support instruments or absorbed fixed effects", call. = FALSE)
+    }
+    if (!is.numeric(weights) || !is.null(dim(weights)) || length(weights) != n ||
+        any(!is.finite(weights)) || any(weights <= 0)) {
+      stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
+    }
+    weights <- as.double(weights)[seq_len(n)]
+  }
+
+  residualize <- NULL
+  if (length(groups) > 1L || (length(groups) && host == "spatial_fit")) {
+    if (!requireNamespace("fixest", quietly = TRUE)) {
+      stop("Install fixest to absorb fixed effects", call. = FALSE)
+    }
+    groups <- lapply(groups, function(g) match(g, unique(g)))
+    residualize <- function(values, design = FALSE) {
+      scale <- apply(abs(values), 2L, max)
+      scale[scale == 0] <- 1
+      within <- fixest::demean(sweep(values, 2L, scale, "/"), f = groups, tol = 1e-13,
+                               iter = iterations, nthreads = 1L)
+      if (design) {
+        size <- apply(abs(within), 2L, max)
+        if (any(size <= 1e-10) || any(apply(abs(residualize(within) - within), 2L, max) > 1e-7 * size)) {
+          stop("Omit absorbed or numerically unresolved design and instrument columns", call. = FALSE)
+        }
+      }
+      .real_matrix(sweep(within, 2L, scale, "*"), "Within spatial directions")
+    }
+    # fixest already retained its exact within-transformed fitting matrices.
+    if (host == "spatial_fit") {
+      if (max(abs(residualize(matrix(residuals)) - residuals)) > 1e-7 * max(abs(residuals))) {
+        stop("Fitted residuals must already account for the fixed effects", call. = FALSE)
+      }
+      x <- residualize(x, design = TRUE)
+      if (!is.null(z)) z <- residualize(z, design = TRUE)
+    }
+  }
+  prep <- if (is.null(weights)) {
+    .handle_native_result(.Call(wrap__rust_fitted_regression, x, residuals, as.double(coefficients), z))
+  }
+  structure(c(list(x = x, z = z, estimates = coefficients, residuals = residuals,
+                   weights = weights, weight_name = weight_name, rows = rows,
+                   source = source, host = host,
+                   fe = if (length(groups) == 1L) match(groups[[1L]], unique(groups[[1L]])),
+                   residualize = if (length(groups) > 1L) residualize), prep),
+            class = "spatial_fit")
+}
+
+spatial_fit <- function(coefficients, design, residuals, instruments = NULL, weights = NULL,
+                        fixed_effects = NULL, data = NULL) {
+  if (is.data.frame(design)) design <- as.matrix(design)
+  if (is.data.frame(instruments)) instruments <- as.matrix(instruments)
+  if (!is.null(data)) .require_data_frame(data)
+  labels <- Filter(Negate(is.null), list(rownames(design), names(residuals), rownames(instruments),
+                                         names(weights), rownames(fixed_effects), rownames(data)))
+  if (length(labels) && !all(vapply(labels, identical, logical(1), labels[[1L]]))) {
+    stop("Fitted row names must match in order", call. = FALSE)
+  }
+  if (length(labels)) rownames(design) <- labels[[1L]]
+  if (is.null(data)) data <- as.data.frame(design)
+  if (!is.null(fixed_effects)) {
+    fixed_effects <- as.data.frame(fixed_effects)
+    if (!ncol(fixed_effects) || nrow(fixed_effects) != nrow(design) || anyNA(fixed_effects)) {
+      stop("Fixed effects must identify a group for every fitted row", call. = FALSE)
+    }
+  }
+  .linear_fit(coefficients, design, residuals, instruments, weights, fixed_effects, data)
+}
+
+.extract_lm <- function(model) {
   if (!is.null(model$offset) ||
       (!is.null(model$terms) && .has_offset(stats::formula(model), model$model))) {
     stop("SCPC does not support regression offsets", call. = FALSE)
@@ -94,43 +210,13 @@
     stop("Retain the fitted model frame or design with lm(model = TRUE) or lm(x = TRUE)",
          call. = FALSE)
   }
-  coefficients <- stats::coef(model)
-  x <- .real_matrix(if (is.null(model[["x"]])) stats::model.matrix(model) else model[["x"]],
-                    "Fitted lm design")
-  weights <- NULL
-  residuals_out <- NULL
-  bread <- NULL
-  scores <- NULL
-  if (!is.null(model$weights)) {
-    if (!is.numeric(model$weights) || is.logical(model$weights) || !is.null(dim(model$weights))) {
-      stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
-    }
-    w <- as.double(model$weights)
-    if (length(w) != nrow(x) || any(!is.finite(w)) || any(w <= 0)) {
-      stop("SCPC regression weights must be finite and strictly positive", call. = FALSE)
-    }
-    res <- as.double(model$residuals)
-    if (length(res) != nrow(x) || any(!is.finite(res))) {
-      stop("Fitted lm residuals must be finite", call. = FALSE)
-    }
-    weights <- w
-    residuals_out <- res
-  } else {
-    bread <- .coefficient_bread(x, names(coefficients))
-    scores <- x * model$residuals
-  }
-  if (anyNA(coefficients)) {
-    aliased <- names(coefficients)[is.na(coefficients)]
-    stop("Fitted coefficients are not separately identified: ",
-         paste(aliased, collapse = ", "), call. = FALSE)
-  }
-  # Use stored residuals. residuals() can reinstate omitted rows with na.exclude.
-  list(x = x, z = NULL, direction = x, estimates = coefficients, scores = scores,
-       bread = bread, rows = rownames(x), source = model$model, host = "lm",
-       weight_name = if (!is.null(weights) && is.name(model$call$weights)) {
-         as.character(model$call$weights)
-       },
-       weights = weights, residuals = residuals_out)
+  x <- if (is.null(model[["x"]])) stats::model.matrix(model) else model[["x"]]
+  # residuals() can reinstate omitted rows with na.exclude.
+  .linear_fit(stats::coef(model), x, model$residuals, weights = model$weights,
+              source = model$model, host = "lm",
+              weight_name = if (!is.null(model$weights) && is.name(model$call$weights)) {
+                as.character(model$call$weights)
+              })
 }
 
 .align_design <- function(x, columns, name) {
@@ -141,8 +227,8 @@
 }
 
 .extract_fixest <- function(model) {
-  if (!identical(model$method, "feols") || !is.null(model$weights)) {
-    stop("SCPC supports unweighted fixest::feols() and ordinary 2SLS", call. = FALSE)
+  if (!identical(model$method, "feols")) {
+    stop("SCPC supports fixest::feols() and ordinary 2SLS", call. = FALSE)
   }
   if (!is.null(model$offset) || .has_offset(model$fml_all$linear, model$data)) {
     stop("SCPC does not support regression offsets", call. = FALSE)
@@ -154,15 +240,13 @@
     stop("Retain the fitted design with fixest::feols(demeaned = TRUE)", call. = FALSE)
   }
   estimates <- stats::coef(model)
-  if (anyNA(estimates)) {
-    aliased <- names(estimates)[is.na(estimates)]
-    stop("Fitted coefficients are not separately identified: ",
-         paste(aliased, collapse = ", "), call. = FALSE)
-  }
   direction <- .align_design(model$X_demeaned, names(estimates), "Stored fixest design")
   x <- direction
   z <- NULL
   if (isTRUE(model[["is_iv"]]) || isTRUE(model[["iv"]])) {
+    if (!is.null(model[["weights"]])) {
+      stop("Only unweighted fits support instruments", call. = FALSE)
+    }
     if (is.null(model$iv_first_stage) || !identical(as.integer(model$iv_stage), 2L)) {
       stop("Retain the fitted fixest 2SLS model and its first stages", call. = FALSE)
     }
@@ -187,20 +271,6 @@
       stop("Stored first stages do not reproduce the fitted 2SLS projections", call. = FALSE)
     }
   }
-  groups <- model$fixef_id
-  if (length(groups) > 1L) {
-    if (!requireNamespace("fixest", quietly = TRUE)) {
-      stop("Package 'fixest' (>= 0.14.0) is required for multi-way fixed-effect residualization",
-           call. = FALSE)
-    }
-    residualize <- function(x) {
-      .real_matrix(fixest::demean(x, f = groups, tol = 1e-10,
-                                 iter = max(10000L, model$fixef.iter),
-                                 nthreads = 1L), "Within spatial directions")
-    }
-  } else {
-    residualize <- NULL
-  }
   source <- model$data
   if (!is.null(source) && !is.null(model$obs_selection)) {
     sel <- model$obs_selection
@@ -210,21 +280,35 @@
       source <- source[sel[[i]], , drop = FALSE]
     }
   }
-  if (!is.null(source) && nrow(source) != nrow(x)) {
-    stop("Stored fixest estimation rows do not match the fitted design", call. = FALSE)
-  }
-  list(x = x, z = z, direction = direction, estimates = estimates, scores = direction * model$residuals,
-       bread = .coefficient_bread(direction, names(estimates)), source = source,
-       rows = if (is.null(source)) seq_len(nrow(x)) else rownames(source), host = "fixest",
-       fe = if (length(groups) == 1L) match(groups[[1L]], unique(groups[[1L]])) else NULL,
-       residualize = residualize)
+  # weights(model) expands omitted rows. The stored vector is in estimation order.
+  .linear_fit(estimates, x, model$residuals, z, model[["weights"]], model$fixef_id,
+              source, "fixest", iterations = max(10000L, model$fixef.iter))
 }
 
-.fitted_model <- function(model) {
+.extract_ivreg <- function(model) {
+  # AER's original ivreg fits ordinary 2SLS and has no method field.
+  if ((!is.null(model$method) && model$method != "OLS") || !is.null(model$weights) ||
+      !is.null(model$offset) || any(vapply(model$terms, function(t) length(attr(t, "offset")) > 0L,
+                                         logical(1)))) {
+    stop("ivreg requires ordinary unweighted 2SLS without offsets", call. = FALSE)
+  }
+  if (is.null(model$model) && is.null(model[["x"]])) {
+    stop("Retain the ivreg model frame or matrices", call. = FALSE)
+  }
+  .linear_fit(stats::coef(model), stats::model.matrix(model, component = "regressors"),
+              model$residuals, stats::model.matrix(model, component = "instruments"),
+              source = model$model, host = "ivreg")
+}
+
+as_spatial_fit <- function(model) UseMethod("as_spatial_fit")
+
+as_spatial_fit.default <- function(model) {
+  if (identical(class(model), "spatial_fit")) return(model)
   if (inherits(model, "mlm")) stop("SCPC supports single-response lm fits", call. = FALSE)
   if (identical(class(model), "lm")) return(.extract_lm(model))
   if (identical(class(model), "fixest")) return(.extract_fixest(model))
-  stop("SCPC supports lm, unweighted fixest OLS, and unweighted fixest ordinary 2SLS", call. = FALSE)
+  if (identical(class(model), "ivreg")) return(.extract_ivreg(model))
+  stop("SCPC supports lm, fixest, ordinary ivreg 2SLS and spatial_fit models", call. = FALSE)
 }
 
 .coordinate_columns <- function(lon, lat, coords_euclidean) {

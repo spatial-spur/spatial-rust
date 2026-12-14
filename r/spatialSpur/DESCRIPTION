@@ -23,6 +23,6 @@ BugReports: https://github.com/spatial-spur/spatial-rust/issues
 Encoding: UTF-8
 Depends: R (>= 4.2)
 Imports: stats, utils
-Suggests: fixest (>= 0.14.0)
+Suggests: fixest (>= 0.14.0), ivreg
 SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.93), GNU make
 NeedsCompilation: yes

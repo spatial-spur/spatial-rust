@@ -68,7 +68,7 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
   cv_tolerance <- .scalar_double(cv_tolerance, "cv_tolerance", gt = 0)
   landmarks_val <- .integer_option(landmarks, "landmarks", 2)
   samples_val <- .integer_option(landmark_samples, "landmark_samples")
-  fit <- .fitted_model(model)
+  fit <- as_spatial_fit(model)
   estimator <- if (!is.null(fit$weights)) "wls" else if (is.null(fit$z)) "ols" else "2sls"
   conditional <- paste0("conditional_", estimator)
   if (is.null(inference)) inference <- if (uncond) "unconditional" else conditional
