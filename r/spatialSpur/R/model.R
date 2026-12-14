@@ -185,8 +185,19 @@ spatial_fit <- function(coefficients, design, residuals, instruments = NULL, wei
   if (is.data.frame(design)) design <- as.matrix(design)
   if (is.data.frame(instruments)) instruments <- as.matrix(instruments)
   if (!is.null(data)) .require_data_frame(data)
-  labels <- Filter(Negate(is.null), list(rownames(design), names(residuals), rownames(instruments),
-                                         names(weights), rownames(fixed_effects), rownames(data)))
+  # Check each supplied column before as.data.frame can discard names or recycle rows.
+  groups <- if (is.list(fixed_effects) && !is.data.frame(fixed_effects)) {
+    fixed_effects
+  } else {
+    list(fixed_effects)
+  }
+  if (!is.null(fixed_effects) && any(vapply(groups, NROW, integer(1)) != nrow(design))) {
+    stop("Fixed effects must identify a group for every fitted row", call. = FALSE)
+  }
+  inputs <- c(list(design, residuals, instruments, weights, data), groups)
+  labels <- Filter(Negate(is.null), lapply(inputs, function(x) {
+    if (is.null(dim(x))) names(x) else rownames(x)
+  }))
   if (length(labels) && !all(vapply(labels, identical, logical(1), labels[[1L]]))) {
     stop("Fitted row names must match in order", call. = FALSE)
   }

@@ -87,6 +87,16 @@ local({
     absorbed <- spatial_fit(coef(fe), as.matrix(sample["x"]), fe$residuals,
                             fixed_effects = groups)
     stopifnot(max(abs(check(absorbed) - check(fe))) < 1e-8)
+    g <- setNames(groups$g, rownames(groups))
+    h <- setNames(groups$h, rownames(groups))
+    bad_g <- setNames(g, rev(names(g)))
+    for (bad in list(bad_g, list(g = as.matrix(bad_g)), list(g = g, h = rev(h)), list(g = rev(g), h = h))) {
+      assert_error(spatial_fit(coef(fe), sample["x"], fe$residuals, fixed_effects = bad), "order")
+    }
+    for (ok in list(list(g = g, h = h), unname(as.matrix(groups)))) {
+      s <- spatial_fit(coef(fe), sample["x"], fe$residuals, fixed_effects = ok)
+      stopifnot(max(abs(check(s) - check(fe))) < 1e-8)
+    }
     assert_error(spatial_fit(c(coef(fe), h = 0), sample[c("x", "h")], fe$residuals,
                              fixed_effects = groups), "absorbed|not separately identified")
     assert_error(spatial_fit(coef(fe), as.matrix(sample["x"]), sample$y - sample$x * coef(fe),

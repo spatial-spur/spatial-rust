@@ -589,6 +589,19 @@ def test_spatial_fit_unbalanced_effects_are_invariant_to_regressor_units():
         spatial_fit([ref.params.x, 0], d[["x", "h"]], ref.resid, fixed_effects=d[["g", "h"]])
     opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     target = scpc(ref, d, **opts).scpcstats[-1]
+    # Even if the group partition is unchanged, check every input before
+    # pandas can align a later Series to the first one's index.
+    for groups in (
+        {"g": d.g, "h": d.h.iloc[::-1]},
+        {"g": d.g.iloc[::-1], "h": d.h},
+        [d.g, d.h],
+        (row for _, row in d[["g", "h"]].iloc[::-1].iterrows()),
+    ):
+        with pytest.raises(ValueError, match="fixed_effects.*order"):
+            spatial_fit([ref.params.x], d[["x"]], ref.resid, fixed_effects=groups)
+    for groups in ({"g": d.g, "h": d.h}, d[["g", "h"]].to_numpy()):
+        fit = spatial_fit([ref.params.x], d[["x"]], ref.resid, fixed_effects=groups)
+        np.testing.assert_allclose(scpc(fit, d, **opts).scpcstats[0], target, atol=1e-9)
     for scale in (1e-13, 1e12):
         fit = spatial_fit(
             [ref.params.x / scale], d[["x"]] * scale, ref.resid, fixed_effects=d[["g", "h"]]

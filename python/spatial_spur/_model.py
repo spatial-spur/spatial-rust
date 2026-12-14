@@ -2,7 +2,7 @@
 
 import re
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import singledispatch
 from typing import Any
@@ -250,13 +250,29 @@ def spatial_fit(
     """
     if data is not None and (not isinstance(data, pd.DataFrame) or not data.columns.is_unique):
         raise ValueError("data must be a DataFrame with unique column names")
+    # A DataFrame constructor can silently align the Series in a mapping.
+    # Check each column first, retaining positional semantics for plain arrays.
+    if isinstance(fixed_effects, Iterator):
+        fixed_effects = list(fixed_effects)
+    if isinstance(fixed_effects, Mapping):
+        fixed_effects = {
+            key: pd.Series(col) if isinstance(col, Mapping) else col
+            for key, col in fixed_effects.items()
+        }
+        groups = fixed_effects.values()
+    elif isinstance(fixed_effects, Sequence) and any(
+        isinstance(col, pd.Series) for col in fixed_effects
+    ):
+        raise ValueError("Supply fixed_effects as named columns in fitted row order")
+    else:
+        groups = (fixed_effects,)
     labels = None
     for name, v in (
         ("design", design),
         ("residuals", residuals),
         ("instruments", instruments),
         ("weights", weights),
-        ("fixed_effects", fixed_effects),
+        *(("fixed_effects", col) for col in groups),
         ("data", data),
     ):
         if isinstance(v, (pd.DataFrame, pd.Series)):
