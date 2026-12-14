@@ -178,7 +178,7 @@ SPUR diagnostics and returns both the levels SCPC fit and the no-intercept
 LBM-GLS transformed SCPC fit; \code{spurtransform} evaluates formula terms or
 variable names on complete cases and returns the augmented data frame;
 \code{spurhalflife} returns half-life confidence intervals and matrices of confidence
-components with units and normalization using spec 0.8.0;
+components with units and normalization using spec 0.9.0;
 \code{spurhalflife_point} returns point-null test exceedance counts, p-values, and
 acceptance indicators; \code{svptest} returns the \enc{Müller}{Muller}--Watson (2025)
 coefficient stability test statistics, p-values, critical values, selected

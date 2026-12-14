@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 0.7.0  01dec2026}{...}
+{* *! version 0.9.0  14dec2026}{...}
 {viewerjumpto "Syntax" "svpscale##syntax"}{...}
 {viewerjumpto "Description" "svpscale##description"}{...}
 {viewerjumpto "Options" "svpscale##options"}{...}

@@ -24,10 +24,10 @@ def _synthetic_ols_df(n: int = 45, seed: int = 7) -> pd.DataFrame:
     return pd.DataFrame({"y": y, "x": x, "z": z, "c1": c1, "c2": c2})
 
 
-def test_build_info_exposes_080_and_svp_api():
+def test_build_info_exposes_090_and_svp_api():
     info = build_info()
-    assert info["spec_version"] == "0.8.0"
-    assert info["api_version"] == 9
+    assert info["spec_version"] == "0.9.0"
+    assert info["api_version"] == 10
     assert info["spur_api_version"] == 7
     assert info["svp_api_version"] == 1
 

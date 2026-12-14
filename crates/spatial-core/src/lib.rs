@@ -47,9 +47,9 @@ pub use svp_op::{
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SPEC_VERSION: &str = "0.8.0";
-pub const PROFILE_ID: &str = "spatial-spur-finite-mesh-0.8.0";
-pub const SCPC_API_VERSION: usize = 9;
+pub const SPEC_VERSION: &str = "0.9.0";
+pub const PROFILE_ID: &str = "spatial-spur-finite-mesh-0.9.0";
+pub const SCPC_API_VERSION: usize = 10;
 pub const SPUR_API_VERSION: usize = 7;
 pub const SVP_API_VERSION: usize = 1;
 pub const EARTH_RADIUS_M: f64 = 6_371_008.8;

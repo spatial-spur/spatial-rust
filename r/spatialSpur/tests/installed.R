@@ -630,8 +630,8 @@ stopifnot(
 
 # SVP stability test (svptest) and variation scale (svpscale)
 binfo <- spatial_build_info()
-stopifnot(identical(binfo$spec_version, "0.8.0"),
-          identical(binfo$scpc_api_version, 9L),
+stopifnot(identical(binfo$spec_version, "0.9.0"),
+          identical(binfo$scpc_api_version, 10L),
           identical(binfo$spur_api_version, 7L),
           identical(binfo$svp_api_version, 1L))
 
