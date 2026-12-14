@@ -26,15 +26,23 @@ except as extended or amended below.
   $\tilde w_i^{1/2} = \sqrt{w_i} / \sqrt{\max_j w_j}$, and $X$ undergoes
   two-stage column equilibration ($X_{\text{unit}} = X S_x^{-1}$,
   $\tilde X = \tilde W^{1/2} X_{\text{unit}} S_t^{-1} = U \Sigma V^\top$).
+  A zero row of $X$ has zero leverage. Set the corresponding row of $U$
+  to zero and exclude its residual from score and normal-equation norms,
+  retaining the observation in the spatial sample.
   The core verifies the weighted normal equations
   $\|U^\top (\tilde w^{1/2} \circ \hat e)\|_2 \le \min\!\big(10^{-2}\|\tilde w^{1/2}\circ\hat e\|_2,\; 10^{-6}\|\tilde w^{1/2}\circ\hat e\|_2 + 64\sqrt{n}\,\varepsilon_{\text{mach}}(\|\tilde w^{1/2}\circ X\hat\beta\|_2 + \|\tilde w^{1/2}\circ\hat e\|_2)\big)$,
   rejects subnormal or overflowing influence scales cleanly, and forms site
   influence values directly from $H = U \Sigma^{-1} V^\top$ without squaring column scales into
   $(X^\top W X)^{-1}$, preserving positive weight-scale and slope-unit
   invariance and coinciding with `conditional_ols` when $w_i \equiv c > 0$.
-  Observed scores and calibration use the same $H$ after correcting roundoff
-  in the product of $U$ and $\Sigma^{-1} V^\top$. For $p$ regressors and site
-  incidence matrix $A$ (the identity for unclustered fits), a nonzero
+  For $p$ regressors, set $H_{ij}$ to zero for both observed scores and
+  calibration if
+  $|H_{ij}| \le 8\sqrt{p}\,\varepsilon_{\rm mach}\|\tilde X_{i,:}\|_2
+  \|\Sigma^{-2}V^\top e_j\|_2$. This bounds cancellation in
+  $H=\tilde X V\Sigma^{-2}V^\top$ without forming the inverse cross-product.
+  If this removes every nonzero contribution to a coefficient's score,
+  report a precision error. For site incidence matrix $A$ (the identity
+  for unclustered fits), a nonzero
   $\|A^\top\operatorname{diag}(\tilde u)H_j\|_2$ at or below
   $8\sqrt{p}\,\varepsilon_{\rm mach}\|\operatorname{diag}(\tilde u)\tilde X\|_F
   \|\Sigma^{-2}V^\top e_j\|_2$ requires a precision error.
@@ -82,6 +90,9 @@ except as extended or amended below.
     $I - U U^\top$.
   - `both` *(default)*: conservative envelope taking the maximum over
     `{location, raw, precision}` across the calibration mesh in a single pass.
+
+  With constant weights the two conditional families coincide. Use the
+  same symmetric projector $I-UU^\top$ for all three benchmark choices.
 
 ### 2. Rank-tolerant and non-formula residual SPUR (`i0resid`, `i1resid`)
 

@@ -753,9 +753,9 @@ fn group_scores_snapped(
     Ok(sums)
 }
 
-/// Snap SVD/inner-product cancellation noise in `mat = left * right` (`rows x k`,
-/// with `left: rows x p`, `right: p x k`) to exact `0.0` using the Cauchy–Schwarz
-/// roundoff bound `8 * sqrt(p) * eps * ||left[i, :]||_2 * ||right[:, j]||_2`.
+/// Snap cancellation noise using the Cauchy–Schwarz bound
+/// `8 * sqrt(p) * eps * ||left[i, :]||_2 * ||right[:, j]||_2`.
+/// Return the right column norms for the site influence check.
 fn snap_zero_directions(
     mat: &mut [f64],
     left: &[f64],
@@ -763,7 +763,7 @@ fn snap_zero_directions(
     rows: usize,
     p: usize,
     k: usize,
-) {
+) -> Vec<f64> {
     let factor = 8.0 * (p as f64).sqrt() * f64::EPSILON;
     let col_norms: Vec<f64> = (0..k)
         .map(|j| {
@@ -792,6 +792,7 @@ fn snap_zero_directions(
             }
         }
     }
+    col_norms
 }
 
 fn prepare_wls_inputs(
@@ -836,25 +837,26 @@ fn prepare_wls_inputs(
         ));
     }
 
-    let svd = thin_svd(&x_tilde, rows, p, true)?;
+    let mut svd = thin_svd(&x_tilde, rows, p, true)?;
     let cutoff = RANK_TOL * svd.s[0];
     if svd.s[p - 1] <= cutoff {
         return Err(deficient());
     }
     let near_rank_cutoff = svd.s[p - 1] <= RANK_WARNING_MULTIPLIER * cutoff;
 
+    // A zero design row has exactly zero leverage. Its residual cannot
+    // contribute to scores or set the tolerance for the normal equations.
+    let mut u_raw_max = 0.0_f64;
+    let mut u_tilde = vec![0.0; rows];
+    for (i, row) in raw.chunks_exact(p).enumerate() {
+        if row.iter().all(|&x| x == 0.0) {
+            svd.u[i * p..(i + 1) * p].fill(0.0);
+        } else {
+            u_raw_max = u_raw_max.max(wls.residuals[i].abs());
+            u_tilde[i] = sqrt_w[i] * wls.residuals[i];
+        }
+    }
     // Verify weighted normal equations U^T (sw * u) == 0 in u_max-normalized coordinates.
-    let u_raw_max = wls
-        .residuals
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max);
-    let u_tilde: Vec<f64> = wls
-        .residuals
-        .iter()
-        .zip(&sqrt_w)
-        .map(|(&u, &sw)| sw * u)
-        .collect();
     let u_max = u_tilde.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     if !u_max.is_finite() || (u_raw_max > 0.0 && u_max < f64::MIN_POSITIVE) {
         return Err(CoreError::invalid_input(
@@ -913,8 +915,22 @@ fn prepare_wls_inputs(
         }
     }
     let mut a_mat = product(&svd.u, &v_inv_s_k, rows, p, k, false)?;
-    // Use the same resolved directions for observed scores and calibration.
-    snap_zero_directions(&mut a_mat, &svd.u, &v_inv_s_k, rows, p, k);
+    // Distinguish a direction lost entirely to rounding from actual
+    // cancellation of nonzero terms within every site.
+    let has_terms = |h: &[f64], j: usize| {
+        h.chunks_exact(k)
+            .zip(&u_tilde)
+            .any(|(row, &u)| u != 0.0 && row[j] != 0.0)
+    };
+    let had_terms: Vec<_> = (0..k).map(|j| has_terms(&a_mat, j)).collect();
+    // Bound cancellation in H = X_tilde V Sigma^{-2} V', including error
+    // from computing U. Orthogonal V preserves the inverse column norms.
+    for (row, &s) in v_inv_s_k.chunks_exact_mut(k).zip(&svd.s) {
+        for v in row {
+            *v /= s;
+        }
+    }
+    let inverse_norms = snap_zero_directions(&mut a_mat, &x_tilde, &v_inv_s_k, rows, p, k);
     let wj = if u_max > 0.0 {
         let mut wj = if let Some(ids) = req.cluster_ids {
             group_scores_snapped(&a_mat, Some(&u_tilde), ids, req.n_sites, k)?
@@ -942,11 +958,11 @@ fn prepare_wls_inputs(
         let n_sites = req.n_sites as f64;
         for j in 0..k {
             let scale = col_scale[j];
-            let inverse_norm =
-                linalg::norm_in_scaled_units((0..p).map(|r| v_inv_s_k[r * k + j] / svd.s[r]), 1.0);
             let score_norm =
                 linalg::norm_in_scaled_units((0..req.n_sites).map(|g| wj[g * k + j]), u_max);
-            if score_norm > 0.0 && score_norm <= design_error * inverse_norm {
+            if score_norm <= design_error * inverse_norms[j]
+                && (score_norm > 0.0 || (had_terms[j] && !has_terms(&a_mat, j)))
+            {
                 return Err(CoreError::numerical_accuracy(
                     "WLS influence cannot be resolved in binary64 for this fitted design",
                 ));
@@ -993,14 +1009,11 @@ fn prepare_wls_inputs(
         return Ok((out, near_rank_cutoff));
     }
 
-    let want_raw = matches!(
-        weight_benchmark,
-        WeightBenchmark::Raw | WeightBenchmark::Both
-    );
-    let want_prec = matches!(
-        weight_benchmark,
-        WeightBenchmark::Precision | WeightBenchmark::Both
-    );
+    // With constant weights both families use I - UU'. Reconstructing U
+    // as X_tilde V Sigma^{-1} loses precision with shifted regressors.
+    let want_raw =
+        weight_benchmark != WeightBenchmark::Precision && sqrt_w.iter().any(|&sw| sw != 1.0);
+    let want_prec = !want_raw || weight_benchmark == WeightBenchmark::Both;
 
     let raw_family = if want_raw {
         let mut xj_raw = a_mat.clone();
@@ -2311,7 +2324,7 @@ mod tests {
         let c_fwd = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
         let c_rev = [5.0, 4.0, 3.0, 2.0, 1.0, 0.0];
         let u_z_rev: Vec<f64> = u_z.iter().rev().copied().collect();
-        for shift in [-1.0_f64, 0.0, 1.0] {
+        for shift in [-1.0_f64, 0.0, 1.0, 100.0, 10_000.0] {
             let xs = [
                 shift,
                 2.0 + shift,
@@ -2356,8 +2369,9 @@ mod tests {
                 ScpcInference::ConditionalWls(WeightBenchmark::Both),
                 ScpcGeometry::Exact,
             );
-            assert!((wls_fwd.scpcstats[9] - wls_rev.scpcstats[9]).abs() < 1e-12);
-            assert!((wls_fwd.scpcstats[9] - ols_fwd.scpcstats[9]).abs() < 1e-12);
+            let p = wls_fwd.scpcstats[9];
+            assert!((p - wls_rev.scpcstats[9]).abs() < 1e-12, "shift={shift}");
+            assert!((p - ols_fwd.scpcstats[9]).abs() < 1e-12, "shift={shift}");
         }
         let delta = 2.0_f64.powi(-46);
         let x_small = [
@@ -2386,6 +2400,42 @@ mod tests {
             ScpcGeometry::Exact,
         );
         assert!((wls_small.scpcstats[9] - ols_small.scpcstats[9]).abs() < 1e-12);
+        // With exact residuals only at the mean, the two intercept influences
+        // are +/-1/6. Losing both to roundoff requires a precision error.
+        let d = 2.0_f64.powi(-24);
+        let near: Vec<_> = [-d, d, -d, d, 0.0, 0.0]
+            .into_iter()
+            .flat_map(|x| [1.0, 1.0 + x])
+            .collect();
+        // In contrast, a residual on a zero design row has exactly zero influence.
+        let zero_row: Vec<_> = c_fwd.iter().flat_map(|&x| [x, x * x]).collect();
+        for (design, residuals, kind) in [
+            (
+                near,
+                [0., 0., 0., 0., 1., -1.],
+                crate::ErrorKind::NumericalAccuracy,
+            ),
+            (
+                zero_row,
+                [1., 0., 0., 0., 0., 0.],
+                crate::ErrorKind::DegenerateVariance,
+            ),
+        ] {
+            let err = try_wls(
+                &c_fwd,
+                6,
+                &[0.0],
+                &[0.0, 0.0],
+                &residuals,
+                &design,
+                &w_z,
+                None,
+                ScpcInference::Unconditional,
+                ScpcGeometry::Exact,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), kind);
+        }
         // Clustered OLS and WLS reject roundoff-only site sums while preserving real site variation.
         let m_zero = 20usize;
         let c_zero: Vec<f64> = (0..m_zero).map(|g| g as f64).collect();

@@ -506,7 +506,34 @@ def test_zero_slope_influence_after_shifting_the_regressor(method):
     assert scpc(fit, coords=i[:, None], uncond=True, nthreads=1).scpcstats[1, 1] > 0
 
 
+def test_wls_shift_and_reversal_preserve_slope_decision():
+    # The last two observations are at the mean, so their slope directions
+    # are zero. A spurious negative sign changes the 5% decision.
+    x = np.array([0, 2, 0, 2, 1, 1]) + 10_000
+    y = 2.32 * x + [1, 1, -1, -1, 0, 0]
+    i = np.arange(len(x))
+    ols = scpc(sm.OLS(y, sm.add_constant(x)).fit(), coords=i[:, None], nthreads=1)
+    assert ols.scpcstats[1, 3] > 0.05
+    for order in (i, i[::-1], [0, 3, 1, 5, 4, 2], [0, 1, 2, 4, 3, 5]):
+        fit = sm.WLS(y[order], sm.add_constant(x[order])).fit()
+        for benchmark in ("both", "raw", "precision"):
+            res = scpc(fit, coords=i[order, None], weight_benchmark=benchmark, nthreads=1)
+            assert not res.reject_95[1]
+            np.testing.assert_allclose(res.scpcstats[1, 3], ols.scpcstats[1, 3], atol=1e-10, rtol=0)
+
+
 def test_wls_unresolved_site_influence():
+    # Only rows with an all-zero design have nonzero residuals. Rounding in
+    # the fitted coefficients must not manufacture variance on the other rows.
+    i = np.arange(8)
+    x = np.array([0, 0, 2, 1, 1, 1, 1, 1], dtype=float)
+    design = np.column_stack((x, x * i))
+    response = design.sum(axis=1) + [1, -1, 0, 0, 0, 0, 0, 0]
+    for order in (i, i[::-1]):
+        fit = sm.WLS(response[order], design[order]).fit()
+        with pytest.raises(ValueError, match="degenerate|normal equations|cannot be resolved"):
+            scpc(fit, coords=order[:, None], uncond=True, nthreads=1)
+
     # The intercept influence is +/-1/16 at the last eight sites. With a nearly
     # constant regressor the inverse cross-product cannot resolve those terms.
     z = np.r_[np.tile([-1.0, 1.0], 4), np.zeros(8)]
