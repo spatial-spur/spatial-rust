@@ -25,13 +25,19 @@ cl <- read.csv("clustered.csv")
 cl_fit <- do.call(scpc, c(list(lm(y ~ x, cl), cl, cluster = "cl"), geo))
 ny_fit <- do.call(scpc, c(list(lm(y ~ x + x2, d), d, method = "nystrom",
                                landmarks = 40L, landmark_samples = 4L, large_n_seed = 7L), geo))
+wls <- lm(y ~ 0 + x + x2 + factor(g) + factor(h), d, weights = wt)
+wls_fit <- do.call(
+  scpc,
+  c(list(wls, d, ncoef = 2L, weight_benchmark = "precision"), geo)
+)
 fits <- list(
   fit_rows(p$levels, "levels", "common"),
   fit_rows(p$transformed, "adjusted", "common"),
   fit_rows(p_seeded$levels, "levels", "common_seeded"),
   fit_rows(p_seeded$transformed, "adjusted", "common_seeded"),
   fit_rows(cl_fit, "levels", "clustered"),
-  fit_rows(ny_fit, "levels", "nystrom_geo")
+  fit_rows(ny_fit, "levels", "nystrom_geo"),
+  fit_rows(wls_fit, "levels", "wls_indicators")
 )
 cv_rows <- function(fit, phase) {
   m <- fit$scpccvs

@@ -31,6 +31,13 @@ The Python suite lives under `tests/python`. R installs run
 The Stata executable must load the plugin and pass those tests before a
 bundle is advertised for its target.
 
+For each new estimator combination, compare the same fitted rows with an
+equivalent explicit regression. Keep all nuisance indicators and instruments
+in the reference design. Check coefficients, standard errors, t statistics,
+p-values, critical values and both confidence limits. The shared WLS case
+uses OLS with every column and the outcome scaled by the square root of
+the weight to check the precision benchmark.
+
 Run shared draw, Chetty, and historical verification after installing the
 three artifacts. The Python process uses the installed package, and the R
 process inherits its installed library.
