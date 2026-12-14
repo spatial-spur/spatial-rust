@@ -46,6 +46,9 @@ and the restrictions on the combined SPUR workflow still apply.
    bread and scores described in [SCPC](../0.6.0/scpc.md). The 2SLS directions
    are the projection of the structural design onto the instrument space.
    Equilibrate before projecting and reject rank supported only by roundoff.
+   For SCPC, retain the inverse cross-product in equilibrated units and apply
+   the two column scales separately to avoid losing diagonal or cross terms.
+   Reject unrepresentable raw scores and unresolved reported influences.
    An all-zero instrument row has an exactly zero basis row. For SVP scale
    check squared direction norms on the requested columns only.
 5. Validate the normal equations on the entire fitted space. For OLS use

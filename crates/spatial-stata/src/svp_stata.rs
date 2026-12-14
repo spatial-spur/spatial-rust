@@ -159,7 +159,7 @@ pub fn run_svp_scale_cmd(args: &[&str]) -> Result<(), String> {
         d: loaded.d,
         metric: loaded.metric,
         site_scores: &site_scores,
-        direction_sq_sums: &loaded.direction_sq_sums[..loaded.k],
+        direction_sq_sums: &loaded.regression.direction_sq_sums[..loaded.k],
         k_coef: loaded.k,
         avc,
         q: q_opt,
@@ -245,9 +245,10 @@ mod tests {
                 z: None,
                 z_cols: 0,
             },
-            scores: vec![1.0, 2.0, 99.0, 3.0, 4.0, 88.0, 5.0, 6.0, 77.0],
-            bread: vec![0.0; 9],
-            direction_sq_sums: vec![1.0; 3],
+            regression: spatial_core::preparation::RegressionScores {
+                scores: vec![1.0, 2.0, 99.0, 3.0, 4.0, 88.0, 5.0, 6.0, 77.0],
+                ..Default::default()
+            },
             estimates: vec![0.0; 3],
             residuals: vec![0.0; 3],
             weights: None,

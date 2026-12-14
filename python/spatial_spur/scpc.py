@@ -346,6 +346,7 @@ def scpc(
         None if is_wls else fit.bread[:k],
         None if is_wls else fit.scores,
         avc,
+        bread_scales=fit.bread_scales,
         inference=procedure,
         method=method,
         design=fit.design if (conditional or is_wls) else None,

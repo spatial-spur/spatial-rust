@@ -29,6 +29,7 @@ class Fit:
     host: str
     scores: FloatMatrix | None = None
     bread: FloatMatrix | None = None
+    bread_scales: FloatMatrix | None = None
     fe_id: NDArray[np.int64] | None = None
     residualize: Callable[[FloatMatrix], FloatMatrix] | None = None
     direction_sq_sums: FloatMatrix | None = None

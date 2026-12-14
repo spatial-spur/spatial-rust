@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use spatial_core::distance::canonical_coordinates;
-use spatial_core::preparation::fitted_regression;
+use spatial_core::preparation::{fitted_regression, RegressionScores};
 use spatial_core::{
     run_fitted_scpc, Metric, ScpcGeometry, ScpcInference, ScpcOptions, ScpcPreparation,
     WeightBenchmark, WlsInputs,
@@ -30,9 +30,7 @@ pub(crate) struct LoadedRegression {
     pub(crate) coords: Vec<f64>,
     pub(crate) membership: Option<Vec<usize>>,
     pub(crate) design: StataDesign,
-    pub(crate) scores: Vec<f64>,
-    pub(crate) bread: Vec<f64>,
-    pub(crate) direction_sq_sums: Vec<f64>,
+    pub(crate) regression: RegressionScores,
     pub(crate) estimates: Vec<f64>,
     pub(crate) residuals: Vec<f64>,
     pub(crate) weights: Option<Vec<f64>>,
@@ -124,20 +122,19 @@ pub(crate) fn load_fitted_regression(
     )?;
     let design = StataDesign::from_columns(n_obs, p, has_cons, endog, excluded, &x, &z_excl)?;
     let estimates = read_matrix_row(estimates_name, p)?;
-    let (scores, bread, direction_sq_sums) = if weights.is_some() {
+    let regression = if weights.is_some() {
         // WLS preparation, influence values, and weighted normal-equation verification
         // are consolidated inside `spatial_core::run_fitted_scpc`.
-        (Vec::new(), Vec::new(), Vec::new())
+        RegressionScores::default()
     } else {
-        let reg = fitted_regression(
+        fitted_regression(
             &design.x,
             &residuals,
             &estimates,
             design.z.as_deref().map(|z| (z, design.z_cols)),
             y_scale_hint,
         )
-        .map_err(format_core_error)?;
-        (reg.scores, reg.bread, reg.direction_sq_sums)
+        .map_err(format_core_error)?
     };
 
     Ok(LoadedRegression {
@@ -151,9 +148,7 @@ pub(crate) fn load_fitted_regression(
         coords,
         membership,
         design,
-        scores,
-        bread,
-        direction_sq_sums,
+        regression,
         estimates,
         residuals,
         weights,
@@ -163,20 +158,21 @@ pub(crate) fn load_fitted_regression(
 pub(crate) fn site_scores_subset(loaded: &LoadedRegression) -> Result<Vec<f64>, String> {
     let k = loaded.k;
     let p = loaded.p;
+    let scores = &loaded.regression.scores;
     let total = loaded
         .n_sites
         .checked_mul(k)
         .ok_or_else(|| "site score size overflow".to_string())?;
     let mut out = vec![0.0_f64; total];
     if let Some(ids) = &loaded.membership {
-        for (row, &g) in loaded.scores.chunks_exact(p).zip(ids) {
+        for (row, &g) in scores.chunks_exact(p).zip(ids) {
             let dst = &mut out[g * k..(g + 1) * k];
             for (d, &s) in dst.iter_mut().zip(&row[..k]) {
                 *d += s;
             }
         }
     } else {
-        for (dst, row) in out.chunks_exact_mut(k).zip(loaded.scores.chunks_exact(p)) {
+        for (dst, row) in out.chunks_exact_mut(k).zip(scores.chunks_exact(p)) {
             dst.copy_from_slice(&row[..k]);
         }
     }
@@ -237,9 +233,10 @@ pub fn run_scpc(args: &[&str]) -> Result<(), String> {
             bread: if wls.is_some() {
                 &[]
             } else {
-                &loaded.bread[..k * p]
+                &loaded.regression.bread[..k * p]
             },
-            scores: if wls.is_some() { &[] } else { &loaded.scores },
+            scores: &loaded.regression.scores,
+            bread_scales: &loaded.regression.bread_scales,
             design: Some(&loaded.design.x),
             design_cols: p,
             instruments: loaded.design.z.as_deref(),

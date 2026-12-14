@@ -53,6 +53,9 @@ local({
   test <- function(m) svptest(m, coords = coords, geographic = TRUE, q = 4L, nthreads = 1L)
   stopifnot(identical(check(other), one$scpcstats),
             identical(test(other)$statistic, test(fit)$statistic))
+  units <- c(1, 1e170)
+  scaled <- spatial_fit(b / units, sweep(x, 2L, units, "*"), e)
+  stopifnot(max(abs(check(scaled)[, c("t", "p")] - check(s)[, c("t", "p")])) < 1e-9)
   assert_error(spatial_fit(rev(b), x, e), "names")
   assert_error(spatial_fit(b, x, rev(e)), "order")
   assert_error(spatial_fit(b, x, unname(rev(e))), "normal equations")

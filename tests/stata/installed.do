@@ -527,6 +527,17 @@ matrix colnames bad_b = g _cons x
 capture spatial_fit, coefficients(bad_b) residuals(y)
 assert _rc == 198 & "`e(cmd)'" == "regress"
 quietly regress y x
+quietly scpc, nthreads(1)
+matrix raw_stats = e(scpcstats)
+gen double huge_x = x * 1e170
+quietly predict double raw_u, residuals
+matrix huge_b = (_b[x] / 1e170, _b[_cons])
+matrix colnames huge_b = huge_x _cons
+spatial_fit, coefficients(huge_b) residuals(raw_u)
+quietly scpc, nthreads(1)
+matrix scaled_stats = e(scpcstats)
+assert reldif(scaled_stats[1,2] * 1e170, raw_stats[1,2]) < 1e-10
+quietly regress y x
 matrix small_b = 1e-12 * e(b)
 matrix coleq small_b = outcome outcome
 quietly predict double fit_u, residuals

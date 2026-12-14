@@ -1100,6 +1100,7 @@ pub unsafe extern "C" fn wrap__rust_fitted_regression(
         let mut out = RListBuilder::new();
         out.real_mat("scores", &fit.scores, n, p)?;
         out.real_mat("bread", &fit.bread, p, p)?;
+        out.real_vec("bread_scales", &fit.bread_scales)?;
         out.real_vec("direction_sq_sums", &fit.direction_sq_sums)?;
         Ok(out.finish()?)
     })
@@ -1115,6 +1116,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
     coef: SEXP,
     scores: SEXP,
     bread: SEXP,
+    bread_scales: SEXP,
     design: SEXP,
     instruments: SEXP,
     cluster_id: SEXP,
@@ -1140,6 +1142,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
         let coefficients = as_f64_slice(coef, "coef")?.to_vec();
         let scores = as_opt_f64_matrix(scores, "scores")?;
         let bread = as_opt_f64_matrix(bread, "bread")?;
+        let bread_scales = as_opt_f64_slice(bread_scales, "bread_scales")?.unwrap_or_default();
         let design = as_opt_f64_matrix(design, "design")?;
         let instruments = as_opt_f64_matrix(instruments, "instruments")?;
         let cluster_slice = as_opt_i32_slice(cluster_id, "cluster_id")?;
@@ -1229,6 +1232,7 @@ pub unsafe extern "C" fn wrap__rust_run_model_scpc(
             n_scores: p,
             coefficients: &coefficients,
             bread: &bread_rows,
+            bread_scales,
             scores: &obs_scores,
             design: x.as_deref(),
             design_cols,

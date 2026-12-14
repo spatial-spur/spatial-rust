@@ -513,6 +513,32 @@ def test_spatial_fit_rejects_a_roundoff_only_first_stage():
         spatial_fit([1.0], x, np.arange(40) - 19.5, instruments=np.ones_like(x))
 
 
+@pytest.mark.parametrize("iv", [False, True])
+def test_scpc_preserves_scaled_influences_with_extreme_slope_and_nuisance_units(iv):
+    from spatial_spur import spatial_fit
+
+    d = fixture(48)
+    x = np.column_stack([d.x + 2, d.x + d.w, np.ones(len(d))])
+    z = np.column_stack([d.x + d.z, d.w, np.ones(len(d))]) if iv else None
+    b, e, _, _ = regression(d.y.to_numpy(), x, z)
+    opts = {"coords": d[["a", "b"]].to_numpy(), "nthreads": 1}
+    base = spatial_fit(b, x, e, instruments=z)
+    for uncond in (False, True):
+        ref = scpc(base, uncond=uncond, **opts).scpcstats
+        # Lose the diagonal, or just a cross term with an unreported slope.
+        for units, k in (([1e170, 1, 1], 3), ([1e149, 1e185, 1], 1), ([1, 1e200, 1], 1)):
+            model = spatial_fit(b / units, x * units, e, instruments=z)
+            actual = scpc(model, uncond=uncond, ncoef=k, **opts).scpcstats
+            actual[:, [0, 1, 4, 5]] *= np.array(units[:k])[:, None]
+            np.testing.assert_allclose(actual, ref[:k], rtol=1e-9, atol=1e-11)
+    # A subnormal influence is unsafe only if that coefficient is requested.
+    units = [1, 1e200, 1]
+    tiny = spatial_fit(1e-122 * b / units, x * units, e * 1e-122, instruments=z)
+    scpc(tiny, ncoef=1, **opts)
+    with pytest.raises(ValueError, match="floating-point range"):
+        scpc(tiny, **opts)
+
+
 def test_linearmodels_iv_matches_independent_projection_and_rejects_other_estimators():
     lm = pytest.importorskip("linearmodels")
     import spatial_spur as sp

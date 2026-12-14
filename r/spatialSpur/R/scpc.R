@@ -108,6 +108,7 @@ scpc <- function(model, data = NULL, lon = NULL, lat = NULL, coords_euclidean = 
     sites$coords, geographic, avc, cvs, as.double(fit$estimates[use]),
     if (!is_wls) .real_matrix(fit$scores, "Fitted scores"),
     if (!is_wls) fit$bread[use, , drop = FALSE],
+    fit$bread_scales,
     if (conditional || is_wls) fit$x, if (conditional) fit$z,
     if (!is.null(sites$group)) sites$group - 1L,
     if (conditional && !is.null(fit$fe)) fit$fe - 1L,

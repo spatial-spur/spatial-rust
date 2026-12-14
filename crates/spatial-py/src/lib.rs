@@ -482,6 +482,7 @@ fn fitted_regression<'py>(
     py_dict!(py;
         "scores" => vec_to_pyarray2(py, fit.scores, n, p)?,
         "bread" => vec_to_pyarray2(py, fit.bread, p, p)?,
+        "bread_scales" => vec_to_pyarray1(py, fit.bread_scales),
         "direction_sq_sums" => vec_to_pyarray1(py, fit.direction_sq_sums),
     )
 }
@@ -489,7 +490,7 @@ fn fitted_regression<'py>(
 /// Run SCPC on fitted-model inputs.
 #[pyfunction]
 #[pyo3(signature = (coords, coef, bread, scores, avc, *, inference, method,
-    design=None, instruments=None, direction_design=None, weights=None,
+    design=None, instruments=None, direction_design=None, bread_scales=None, weights=None,
     residuals=None, full_coef=None, weight_benchmark="both", cluster_id=None, fe_id=None,
     residualizer=None, latlong=false, cvs=false, nthreads=None, seed=None,
     landmarks=1000, samples=20, cv_tolerance=0.001))]
@@ -506,6 +507,7 @@ fn run_model_scpc<'py>(
     design: Option<Bound<'py, PyAny>>,
     instruments: Option<Bound<'py, PyAny>>,
     direction_design: Option<Bound<'py, PyAny>>,
+    bread_scales: Option<Bound<'py, PyAny>>,
     weights: Option<Bound<'py, PyAny>>,
     residuals: Option<Bound<'py, PyAny>>,
     full_coef: Option<Bound<'py, PyAny>>,
@@ -561,6 +563,11 @@ fn run_model_scpc<'py>(
     let input = NumpyInput::new(py)?;
     let (coords, n_sites, d, metric) = input.coords(coords, latlong)?;
     let coefficients = input.vector(coef, "coef")?;
+    let bread_scales = bread_scales
+        .as_ref()
+        .map(|x| input.vector(x, "bread_scales"))
+        .transpose()?
+        .unwrap_or_default();
     let k = coefficients.len();
     let cluster_ids = cluster_id
         .as_ref()
@@ -710,6 +717,7 @@ fn run_model_scpc<'py>(
                 n_scores,
                 coefficients: &coefficients,
                 bread: &bread,
+                bread_scales: &bread_scales,
                 scores: &scores,
                 design: design.as_deref(),
                 design_cols,

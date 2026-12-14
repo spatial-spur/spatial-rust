@@ -30,6 +30,8 @@ pub struct ScpcPreparation<'a> {
     /// Leading k rows of the inverse total Hessian (k × n_scores), in fitted score order.
     /// Must be empty when `wls` is `Some` (computed directly in equilibrated coordinates).
     pub bread: &'a [f64],
+    /// Column scales S when bread is stored as S B S. Empty for ordinary raw bread.
+    pub bread_scales: &'a [f64],
     /// Fitted score contribution for each observation (n_obs × n_scores).
     /// Must be empty when `wls` is `Some` (computed directly in equilibrated coordinates).
     pub scores: &'a [f64],
@@ -111,7 +113,7 @@ impl ScpcPreparation<'_> {
                     "weighted SCPC supports non-absorbed WLS fits only",
                 ));
             }
-            if !self.bread.is_empty() || !self.scores.is_empty() {
+            if !self.bread.is_empty() || !self.bread_scales.is_empty() || !self.scores.is_empty() {
                 return Err(CoreError::invalid_input(
                     "WLS SCPC preparation takes design, weights, and residuals without host scores or bread",
                 ));
@@ -132,6 +134,12 @@ impl ScpcPreparation<'_> {
         } else {
             check_matrix(self.bread, k, self.n_scores)?;
             check_matrix(self.scores, self.n_obs, self.n_scores)?;
+            if !self.bread_scales.is_empty()
+                && (self.bread_scales.len() != self.n_scores
+                    || self.bread_scales.iter().any(|&v| !v.is_finite() || v <= 0.))
+            {
+                return Err(CoreError::invalid_input("invalid fitted design scales"));
+            }
         }
         if let Some(ids) = self.cluster_ids {
             if ids.len() != self.n_obs || ids.iter().any(|&g| g >= self.n_sites) {
@@ -517,10 +525,12 @@ fn instrument_basis(
 }
 
 /// Score matrix, inverse total cross-product, and squared direction column sums.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RegressionScores {
     pub scores: Vec<f64>,
     pub bread: Vec<f64>,
+    /// Pass these scales with the bread to SCPC. SVP uses the raw scores and norms.
+    pub bread_scales: Vec<f64>,
     pub direction_sq_sums: Vec<f64>,
 }
 
@@ -714,11 +724,27 @@ fn regression_scores_inner(
         (x.to_vec(), fit.vt, fit.s, scales)
     };
     for (row, s) in dual.chunks_exact_mut(columns).zip(singular_values) {
-        for (v, scale) in row.iter_mut().zip(&scales) {
-            *v = (*v / s) / *scale;
+        for v in row {
+            *v /= s;
         }
     }
-    let bread = product(&dual, &dual, columns, columns, columns, true)?;
+    // G = S B S is the inverse cross-product of the equilibrated directions.
+    // Keep both scales out of this product, including for nuisance columns.
+    let mut bread = product(&dual, &dual, columns, columns, columns, true)?;
+    if verify.is_none() {
+        // The low-level score helpers promise raw B, which may be unrepresentable.
+        for (row, &sj) in bread.chunks_exact_mut(columns).zip(&scales) {
+            for (b, &sl) in row.iter_mut().zip(&scales) {
+                let raw = (*b / sj) / sl;
+                if *b != 0. && !raw.is_normal() {
+                    return Err(CoreError::invalid_input(
+                        "regression bread exceeds the floating-point range",
+                    ));
+                }
+                *b = raw;
+            }
+        }
+    }
     let direction_sq_sums = if compute_dir_sq {
         let mut sums = vec![0.0_f64; columns];
         for row in scores.chunks_exact(columns) {
@@ -736,19 +762,26 @@ fn regression_scores_inner(
     } else {
         Vec::new()
     };
+    if bread.iter().any(|v| !v.is_finite()) {
+        return Err(CoreError::invalid_input(
+            "regression bread exceeds the floating-point range",
+        ));
+    }
     for (row, &u) in scores.chunks_exact_mut(columns).zip(residuals) {
         for value in row {
-            *value *= u;
+            let score = *value * u;
+            if !score.is_finite() || (score.abs() < f64::MIN_POSITIVE && *value != 0. && u != 0.) {
+                return Err(CoreError::invalid_input(
+                    "regression scores exceed the floating-point range",
+                ));
+            }
+            *value = score;
         }
-    }
-    if scores.iter().any(|v| !v.is_finite()) || bread.iter().any(|v| !v.is_finite()) {
-        return Err(CoreError::invalid_input(
-            "regression scores or bread exceed the floating-point range",
-        ));
     }
     Ok(RegressionScores {
         scores,
         bread,
+        bread_scales: if verify.is_some() { scales } else { Vec::new() },
         direction_sq_sums,
     })
 }
@@ -1189,6 +1222,14 @@ fn prepare_scpc_inputs_with_rank_warning(
     let k = req.coefficients.len();
     let mut bread_t = vec![0.0; req.bread.len()];
     transpose::transpose(req.bread, &mut bread_t, req.n_scores, k);
+    // Multiply the raw scores by S^{-1} G, then divide each reported
+    // influence by its own scale. Forming B first can silently lose terms.
+    for (row, &scale) in bread_t.chunks_exact_mut(k).zip(req.bread_scales) {
+        for v in row {
+            *v /= scale;
+        }
+    }
+    let scale = |j: usize| req.bread_scales.get(j).copied().unwrap_or(1.);
     let grouped;
     let scores = if let Some(ids) = req.cluster_ids {
         grouped = group_scores_snapped(req.scores, None, ids, req.n_sites, req.n_scores)?;
@@ -1216,10 +1257,16 @@ fn prepare_scpc_inputs_with_rank_warning(
         if peak == 0.0 || !peak.is_finite() {
             continue;
         }
-        let bound = row
-            .iter()
+        let restored_peak = peak / scale(j);
+        if !peak.is_normal() || !restored_peak.is_normal() {
+            return Err(CoreError::invalid_input(
+                "SCPC model influence values exceed the floating-point range",
+            ));
+        }
+        let bound = bread_t
+            .chunks_exact(k)
             .zip(&peaks)
-            .map(|(b, s)| b.abs() * s * tol)
+            .map(|(b, s)| b[j].abs() * s * tol)
             .sum::<f64>();
         if peak <= bound.max(tol * residual_scale * row[j].sqrt()) {
             return Err(CoreError::numerical_accuracy(
@@ -1229,7 +1276,7 @@ fn prepare_scpc_inputs_with_rank_warning(
         // A single requested coefficient has no other direction for comparison.
         // If all contributions are at coefficient roundoff, check their balance
         // before centering can hide a violated normal equation.
-        if peak <= tol * req.coefficients[j].abs() {
+        if restored_peak <= tol * req.coefficients[j].abs() {
             let h = wj.chunks_exact(k).map(|site| site[j] / peak);
             if h.clone().sum::<f64>().abs() > 1e-2 * h.map(f64::abs).sum::<f64>() {
                 return Err(CoreError::numerical_accuracy(
@@ -1239,9 +1286,14 @@ fn prepare_scpc_inputs_with_rank_warning(
         }
     }
     let n = req.n_sites as f64;
-    for v in &mut wj {
-        *v *= n;
-    }
+    let restore_units = |values: &mut [f64]| {
+        for row in values.chunks_exact_mut(k) {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = (*v / scale(j)) * n;
+            }
+        }
+    };
+    restore_units(&mut wj);
     if wj.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::invalid_input(
             "SCPC model influence values are non-finite",
@@ -1352,9 +1404,7 @@ fn prepare_scpc_inputs_with_rank_warning(
         out.proj_u = Some(svd.u);
         out.proj_v = None;
     }
-    for value in &mut xj {
-        *value *= n;
-    }
+    restore_units(&mut xj);
     if xj.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::invalid_input(
             "SCPC model score directions are non-finite",
@@ -1603,6 +1653,7 @@ mod tests {
                     n_scores: 2,
                     coefficients: &[0.0],
                     bread: &[1., 0.],
+                    bread_scales: &[],
                     scores: &[0.; 8],
                     design: Some(&design),
                     design_cols: 2,
@@ -1683,6 +1734,7 @@ mod tests {
             n_scores: 2,
             coefficients: &[0., 1.],
             bread: &[0.2, 0., 0., 0.1],
+            bread_scales: &[],
             scores: &scores,
             design: Some(&design),
             design_cols: 2,
@@ -1732,6 +1784,7 @@ mod tests {
             n_scores: 1,
             coefficients: &[0.5],
             bread: &[2.],
+            bread_scales: &[],
             scores: &[2., -3., 4., -4., 3., -2.],
             design: Some(&x),
             design_cols: 1,
@@ -1773,6 +1826,7 @@ mod tests {
                 n_scores: 2,
                 coefficients: &[0.],
                 bread: &[1., 0.],
+                bread_scales: &[],
                 scores: &[0.; 8],
                 design: Some(&x),
                 design_cols: 2,
@@ -1800,6 +1854,7 @@ mod tests {
             n_scores: 1,
             coefficients: &[0.0],
             bread: &[1.0],
+            bread_scales: &[],
             scores: &scores,
             design: None,
             design_cols: 0,
@@ -1862,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn regression_scores_rejects_roundoff_only_iv_and_handles_extreme_scale() {
+    fn regression_scores_rejects_roundoff_only_iv_and_unrepresentable_raw_bread() {
         let x = [1., 0., 0., 1., 0., 0., 0., 0.];
         let resid = [1., -1., 0.5, -0.5];
         for projected in [1e-16, 1e-310] {
@@ -1875,9 +1930,55 @@ mod tests {
         }
         let x_huge = [1e200, 0., 0., 1e200, 1e200, 1e200, 2e200, -1e200];
         let z_huge = [1., 0., 0., 1., 1., 1., 2., -1.];
-        let (scores, bread) = regression_scores(&x_huge, &resid, 2, Some((&z_huge, 2))).unwrap();
-        assert!(scores.iter().all(|v| v.is_finite()));
-        assert!(bread.iter().all(|v| v.is_finite()));
+        // The raw inverse cannot represent even its diagonal in these units.
+        let err = regression_scores(&x_huge, &resid, 2, Some((&z_huge, 2))).unwrap_err();
+        assert!(err.message().contains("floating-point range"));
+    }
+
+    #[test]
+    fn regression_rejects_underflowing_raw_scores() {
+        let x = [1., 0., 1., 1e-170, 1., 2e-170];
+        let residuals = [1e-170, -2e-170, 1e-170];
+        for z in [None, Some((x.as_slice(), 2))] {
+            let err = fitted_regression(&x, &residuals, &[0., 1.], z, 0.).unwrap_err();
+            assert!(err.message().contains("floating-point range"));
+        }
+    }
+
+    #[test]
+    fn noncentered_scaled_fitted_influences_are_invariant_to_units() {
+        // The slope direction is [-1/2, 0, 1/2] in the original units.
+        let z = [1., 0., 1., 1., 1., 2.];
+        for scale in [1., 1e160, 1e200, 1e-200] {
+            let x = [1., 0., 1., scale, 1., 2. * scale];
+            let b = [1., 0.5 / scale];
+            for instruments in [None, Some((z.as_slice(), 2))] {
+                let fit = fitted_regression(&x, &[1., -2., 1.], &b, instruments, 0.).unwrap();
+                let out = prepare_scpc_inputs(ScpcPreparation {
+                    n_sites: 3,
+                    n_obs: 3,
+                    n_scores: 2,
+                    coefficients: &b,
+                    bread: &fit.bread,
+                    bread_scales: &fit.bread_scales,
+                    scores: &fit.scores,
+                    design: Some(&x),
+                    design_cols: 2,
+                    instruments: instruments.map(|(z, _)| z),
+                    instrument_cols: instruments.map_or(0, |(_, p)| p),
+                    direction_design: None,
+                    cluster_ids: None,
+                    fixed_effects: None,
+                    wls: None,
+                })
+                .unwrap();
+                for v in [out.wj, out.xj.unwrap()] {
+                    for (row, expected) in v.as_chunks::<2>().0.iter().zip([-1.5, 0., 1.5]) {
+                        assert!((row[1] * scale - expected).abs() < 1e-12);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1942,6 +2043,7 @@ mod tests {
                     n_scores: p,
                     coefficients: beta,
                     bread,
+                    bread_scales: &[],
                     scores,
                     design: Some(design),
                     design_cols: p,
@@ -1994,6 +2096,7 @@ mod tests {
                     n_scores: beta_all.len(),
                     coefficients: beta_sel,
                     bread: &[],
+                    bread_scales: &[],
                     scores: &[],
                     design: Some(design),
                     design_cols: beta_all.len(),
@@ -2339,6 +2442,7 @@ mod tests {
             n_scores: 2,
             coefficients: &bw,
             bread: &[],
+            bread_scales: &[],
             scores: &[],
             design: Some(&x),
             design_cols: 2,
