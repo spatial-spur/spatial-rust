@@ -262,6 +262,7 @@
 
 .match_frame <- function(fit, data, row_id, spatial) {
   source <- fit$source
+  external <- !is.null(data)
   if (is.null(source) && fit$host == "fixest") {
     stop("Save fitted row identity with fixest::feols(data.save = TRUE), or supply coords in fitted order",
          call. = FALSE)
@@ -297,6 +298,14 @@
   if (anyNA(position)) stop("Supplied data does not identify every fitted row", call. = FALSE)
   out <- data[position, , drop = FALSE]
   common <- setdiff(intersect(names(source), names(out)), spatial)
+  if (external && is.null(row_id) && identical(labels, as.character(seq_len(nrow(data))))) {
+    keys <- as.data.frame(data)[common]
+    if (!length(common) || any(duplicated(keys)[position]) ||
+        any(duplicated(keys, fromLast = TRUE)[position])) {
+      stop("Default row numbers do not identify fitted observations. ",
+           "Supply a stable row_id or coords in fitted order.", call. = FALSE)
+    }
+  }
   if (length(common) && !all(vapply(common, function(name) {
     isTRUE(all.equal(source[[name]], out[[name]], check.attributes = FALSE, tolerance = 0))
   }, logical(1)))) {

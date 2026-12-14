@@ -123,12 +123,14 @@ spur am fracblack, latlong
 ```
 
 The adapters use the fitted sample. For matching Python and R data frames,
-preserve unique row identifiers. A PyFixest fit needs stored data and either
+preserve unique row identifiers. With default row numbers, shared non-spatial
+columns must uniquely identify the fitted rows. For a separate coordinate
+table, keep the original labels, supply a shared unique `row_id`, or pass
+`coords` in fitted order. A PyFixest fit needs stored data and either
 matching fitted row values or an explicit `row_id` column. For R fixest, use
-`demeaned = TRUE, data.save = TRUE`. Explicit coordinate matrices are accepted
-in fitted order. A spatial cluster must identify one actual site with constant
-coordinates across its fitted observations. Python's SPUR formula workflows
-build their design in Patsy and fit it with Statsmodels.
+`demeaned = TRUE, data.save = TRUE`. A spatial cluster must identify one actual
+site with constant coordinates across its fitted observations. Python's SPUR
+formula workflows build their design in Patsy and fit it with Statsmodels.
 
 SCPC returns coefficient-specific 95% critical values and separate
 location-only `cv`. Python and R return spatial weights in the reported site

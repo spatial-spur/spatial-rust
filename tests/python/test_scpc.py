@@ -261,6 +261,23 @@ def test_statsmodels_panel_index_aligns_by_observation():
     np.testing.assert_array_equal(aligned.scpcstats, shuffled.scpcstats)
 
 
+def test_statsmodels_external_default_index_needs_identifying_columns():
+    d = fixture(32).reset_index(drop=True).assign(k=1)
+    fit = smf.wls("y ~ x", d, weights=d.id).fit()
+    opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
+    expected = scpc(fit, d, **opts).scpcstats
+    reordered = d.iloc[::-1][["a", "b"]]
+    np.testing.assert_array_equal(scpc(fit, reordered, **opts).scpcstats, expected)
+    reset = reordered.reset_index(drop=True)
+    for frame in (reset, reset.assign(k=1)):
+        with pytest.raises(ValueError, match="row_id.*coords"):
+            scpc(fit, frame, **opts)
+    keyed = reset.assign(id=d.id.to_numpy()[::-1])
+    np.testing.assert_array_equal(scpc(fit, keyed, row_id="id", **opts).scpcstats, expected)
+    direct = sm.WLS(d.y, sm.add_constant(d[["x"]]), weights=d.id).fit()
+    np.testing.assert_allclose(scpc(direct, d, **opts).scpcstats, expected)
+
+
 def test_scpc_validation_methods_and_metadata():
     assert TiedEigenspaceError.__module__ == "spatial_spur._native"
     info = build_info()
@@ -596,7 +613,7 @@ def test_wls_scpc_benchmarks_identities_and_validation():
     )
     wls_zero = sm.WLS(df_zero["y"], np.ones((40, 1)), weights=np.ones(40)).fit()
     with pytest.raises(ValueError, match="degenerate|zero"):
-        scpc(wls_zero, df_zero, coords_euclidean=["s"], cluster="g", nthreads=1)
+        scpc(wls_zero, coords=df_zero[["s"]].to_numpy(), cluster=df_zero.g, nthreads=1)
 
     res_nys = scpc(
         wls_fit,

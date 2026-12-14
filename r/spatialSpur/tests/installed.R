@@ -108,6 +108,15 @@ stopifnot(length(coef(dot_scpc)) == 3L,
           any(grepl("avc", capture.output(summary(dot_scpc)))))
 assert_error(scpc(lm(cbind(y, x) ~ u, d), d, lon = "lon", lat = "lat"), "single-response")
 
+auto <- d
+rownames(auto) <- NULL
+auto_fit <- lm(y ~ x, auto)
+locations <- auto[reorder, c("lon", "lat")]
+stopifnot(identical(scpc(auto_fit, auto, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats,
+                    scpc(auto_fit, locations, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats))
+rownames(locations) <- NULL
+assert_error(scpc(auto_fit, locations, lon = "lon", lat = "lat"), "row_id.*coords")
+
 id_fit <- lm(y ~ x, d)
 assert_error(
   scpc(id_fit, d[reorder, ], row_id = "id", lon = "lon", lat = "lat", nthreads = 1L),

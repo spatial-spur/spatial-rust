@@ -117,7 +117,9 @@ analysis variables.}
 \item{coords_euclidean}{Names of Euclidean coordinate columns.}
 \item{coords}{A numeric coordinate matrix in fitted observation order.}
 \item{geographic}{Whether \code{coords} contains longitude and latitude.}
-\item{row_id}{A shared unique fitted row identifier column.}
+\item{row_id}{A shared unique fitted row identifier column. With default row
+names, shared non-spatial columns must uniquely identify fitted rows unless
+you supply \code{row_id}. Alternatively, pass \code{coords} in fitted order.}
 \item{cluster}{A site label column or a fitted-order site label vector. For clustered \code{spurtest} and \code{spurhalflife}, the average-correlation bound is calibrated over distinct site pairs and assumes a pure site-level spatial disturbance (no observation-level nugget).}
 \item{units}{A descriptive label for the supplied coordinate units.}
 \item{ncoef}{The number of coefficients to report.}

@@ -204,6 +204,16 @@ def _extract_statsmodels(model) -> Fit:
     labels = data.row_labels
     if labels is not None:
         labels = labels.copy() if isinstance(labels, pd.Index) else pd.Index(labels)
+        # Direct OLS/WLS fits retain named pandas inputs without a formula frame.
+        if frame is None and labels.is_unique:
+            parts = [
+                v
+                for v in (data.orig_endog, data.orig_exog)
+                if isinstance(v, pd.DataFrame) or (isinstance(v, pd.Series) and v.name is not None)
+            ]
+            if parts:
+                frame = pd.concat(parts, axis=1)
+                frame = frame.loc[:, ~frame.columns.duplicated(keep=False)]
     if isinstance(frame, pd.DataFrame) and labels is not None and frame.index.is_unique:
         frame = frame.loc[labels]
     else:
@@ -450,6 +460,14 @@ def align_frame(
     elif fit.labels is not None:
         labels = fit.labels
         positions = _match_keys(labels, data.index, "Data index")
+        # Sorting followed by reset_index() can recreate every label in the wrong order.
+        if data.index.equals(pd.RangeIndex(len(data))) and (
+            not common or data[common].duplicated(keep=False).to_numpy()[positions].any()
+        ):
+            raise ValueError(
+                "Default row numbers do not identify fitted observations. "
+                "Supply a stable row_id or coords in fitted order."
+            )
     else:
         if fit.host != "pyfixest" or stored is None:
             raise ValueError(
