@@ -508,6 +508,9 @@ def _extract_linearmodels(model) -> Fit:
                 b = b.loc[x.columns]
     else:
         raise ValueError("Only linearmodels IV2SLS, PooledOLS and PanelOLS are supported")
+    # Only panel models retain the explicit weight flag. IV2SLS stores normalized values.
+    if not getattr(m, "_is_weighted", False) and (w == 1).all():
+        w = None
     return spatial_fit(
         b,
         x,
@@ -515,7 +518,7 @@ def _extract_linearmodels(model) -> Fit:
         instruments=z,
         fixed_effects=effects,
         outcome_scale=np.max(np.abs(m.dependent.values2d)) if effects is not None else None,
-        weights=None if (w == 1).all() else w,
+        weights=w,
     )
 
 

@@ -21,6 +21,10 @@ penalization, and robust loss functions are excluded. SVP uses the same
 unweighted fitted inputs. The existing bounds on strong-instrument interpretation
 and the restrictions on the combined SPUR workflow still apply.
 
+In linearmodels, PooledOLS and PanelOLS retain explicit weights even when
+constant. IV2SLS stores only normalized weights. An all-ones IV weight vector
+is equivalent to omitted weights, and nonconstant IV weights are rejected.
+
 ## Fitted-state contract
 
 1. Use the exact fitted sample after missing values, subsets and singleton

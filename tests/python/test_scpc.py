@@ -566,6 +566,10 @@ def test_linearmodels_iv_matches_independent_projection_and_rejects_other_estima
     for bad in (lm.IV2SLS(*args), lm.IV2SLS(*args, weights=keep.id).fit(), lm.IVLIML(*args).fit()):
         with pytest.raises(ValueError):
             scpc(bad, d, **opts)
+    uniform = lm.IV2SLS(*args, weights=np.full(len(keep), 2.5)).fit()
+    np.testing.assert_allclose(
+        scpc(uniform, d, **opts).scpcstats, scpc(lm.IV2SLS(*args).fit(), d, **opts).scpcstats
+    )
     # Empty IVData blocks carry a fresh RangeIndex even on a labelled sample.
     plain = lm.IV2SLS(keep.y, keep.x, None, None).fit()
     no_exog = lm.IV2SLS(keep.y, None, keep.u, keep.z).fit()
@@ -573,6 +577,25 @@ def test_linearmodels_iv_matches_independent_projection_and_rejects_other_estima
         check = scpc(result, d, **opts)
         assert check.observations.equals(keep.index)
         np.testing.assert_allclose(check.scpcstats[:, 0], result.params)
+
+
+def test_linearmodels_retains_explicit_panel_weights_after_normalization():
+    lm = pytest.importorskip("linearmodels")
+    import spatial_spur as sp
+
+    d = fixture(72).assign(t=np.arange(72) // 4).set_index(["g", "t"])
+    x = sm.add_constant(d[["x"]])
+    weights = np.full(len(d), 2.5)
+    opts = {"coords": d[["a", "b"]].to_numpy(), "nthreads": 1}
+    for cls in (lm.PooledOLS, lm.PanelOLS):
+        fit = cls(d.y, x, weights=weights).fit()
+        out = scpc(fit, weight_benchmark="raw", **opts)
+        assert out.estimator == "wls"
+        np.testing.assert_allclose(out.scpcstats, scpc(cls(d.y, x).fit(), **opts).scpcstats)
+        with pytest.raises(ValueError, match="unweighted"):
+            sp.svptest(fit, q=4, **opts)
+    with pytest.raises(ValueError, match="unweighted"):
+        sp.as_spatial_fit(lm.PanelOLS(d.y, x, entity_effects=True, weights=weights).fit())
 
 
 def test_linearmodels_panel_slopes_match_explicit_indicators_and_pooled_wls():
