@@ -39,15 +39,24 @@ forvalues j = 1/2 {
     post `handles' ("adjusted") ("`term'") ///
        (`cvs_adjusted'[`j',1]) (`cvs_adjusted'[`j',2]) (`cvs_adjusted'[`j',3]) (`cvs_adjusted'[`j',4])
 }
-quietly regress y x x2
-quietly scpc, method(nystrom) landmarks(40) samples(4) seed(7) latlong backend(rust) nthreads(1)
-matrix `levels' = e(scpcstats)
-matrix `cvlevels' = e(critical_95)
-forvalues j = 1/3 {
-    local term : word `j' of x x2 _cons
-    post `stats' ("nystrom_geo") ("levels") ("`term'") (e(n_obs)) (e(q)) ///
-       (`levels'[`j',1]) (`levels'[`j',2]) (`levels'[`j',3]) (`levels'[`j',4]) ///
-       (`levels'[`j',5]) (`levels'[`j',6]) (`cvlevels'[`j',1])
+foreach case in nystrom_geo wls_indicators {
+    if "`case'" == "nystrom_geo" {
+        quietly regress y x x2
+        quietly scpc, method(nystrom) landmarks(40) samples(4) seed(7) latlong backend(rust) nthreads(1)
+    }
+    else {
+        quietly regress y x x2 i.g i.h [aw=wt]
+        quietly scpc, k(2) wbenchmark(precision) latlong backend(rust) nthreads(1)
+    }
+    matrix `levels' = e(scpcstats)
+    matrix `cvlevels' = e(critical_95)
+    local terms : rownames `levels'
+    forvalues j = 1/`=rowsof(`levels')' {
+        local term : word `j' of `terms'
+        post `stats' ("`case'") ("levels") ("`term'") (e(n_obs)) (e(q)) ///
+           (`levels'[`j',1]) (`levels'[`j',2]) (`levels'[`j',3]) (`levels'[`j',4]) ///
+           (`levels'[`j',5]) (`levels'[`j',6]) (`cvlevels'[`j',1])
+    }
 }
 postclose `handles'
 postfile `handles' str20 test double(statistic p ha cv01 cv05 cv10) using diagnostics-stata.dta

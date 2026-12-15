@@ -193,10 +193,12 @@ assert "`e(calibration_criterion)'" != ""
 matrix cal_bracket = e(calibration_bracket_norm)
 assert inrange(e(c0)*e(diameter), cal_bracket[1,1] - 1e-12, cal_bracket[1,2] + 1e-12)
 matrix slopes = e(scpcstats)
+matrix slopes_cv = e(critical_95)
 quietly regress y x i.g
 quietly scpc, uncond k(1) nthreads(1)
 matrix dummy = e(scpcstats)
 assert mreldif(dummy, slopes) < 1e-11
+assert mreldif(e(critical_95), slopes_cv) < 1e-11
 
 capture quietly areg y x, absorb(g h)
 if !_rc {
@@ -467,6 +469,9 @@ assert "`r(estimator)'" == "2sls" & rowsof(r(stats)) == 2
 // Posting a fitted model preserves the selected sample, design and IV score directions.
 preserve
 gen double fit_w = 1 + g
+quietly areg y x [aw=fit_w], absorb(g)
+capture quietly scpc, uncond
+assert _rc == 198
 foreach kind in ols wls iv {
     local postopts
     if "`kind'" == "iv" {
@@ -482,6 +487,7 @@ foreach kind in ols wls iv {
     quietly predict double fit_u if e(sample), residuals
     quietly scpc, nthreads(1)
     matrix direct_scpc = e(scpcstats)
+    matrix direct_cv = e(critical_95)
     if "`kind'" != "wls" {
         quietly svptest, q(4) nthreads(1)
         matrix direct_svp = r(stats)
@@ -490,6 +496,7 @@ foreach kind in ols wls iv {
     quietly scpc, nthreads(1)
     assert "`e(cmd)'" == "spatial_fit" & e(N) == _N - 4
     assert mreldif(direct_scpc, e(scpcstats)) < 1e-10
+    assert mreldif(direct_cv, e(critical_95)) < 1e-10
     if "`kind'" != "wls" {
         quietly svptest, q(4) nthreads(1)
         assert mreldif(direct_svp, r(stats)) < 1e-10

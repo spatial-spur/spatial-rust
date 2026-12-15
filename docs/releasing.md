@@ -19,6 +19,9 @@ The R archive uses a two-member workspace with the same dependency versions.
 It filters and vendors locked registry sources with `cargo-vendor-filterer`,
 compresses them, and tests the result with an empty Cargo cache and network
 disabled. The archive must stay below the 5 MB CRAN source budget.
+Pull requests and tag builds run the installed package tests on R-release
+and R-devel on Linux. Both must pass before publication. Only R-release
+produces the archive for distribution.
 
 Install test artifacts from a working directory outside all source
 checkouts. Use SCPC and SPUR with `backend="rust"` or `backend(rust)`.
@@ -27,6 +30,13 @@ The Python suite lives under `tests/python`. R installs run
 `tests/stata/installed.do PACKAGE_DIRECTORY EMPTY_PLUS_DIRECTORY`.
 The Stata executable must load the plugin and pass those tests before a
 bundle is advertised for its target.
+
+For each new estimator combination, compare the same fitted rows with an
+equivalent explicit regression. Keep all nuisance indicators and instruments
+in the reference design. Check coefficients, standard errors, t statistics,
+p-values, critical values and both confidence limits. The shared WLS case
+uses OLS with every column and the outcome scaled by the square root of
+the weight to check the precision benchmark.
 
 Run shared draw, Chetty, and historical verification after installing the
 three artifacts. The Python process uses the installed package, and the R
@@ -70,6 +80,20 @@ Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yaml`, which:
    uploads them as the `pages-bundle` workflow artifact, and pushes them to
    `spatial-spur/spatial-spur.github.io` (`wheels/` and `stata/`) when the
    `PAGES_DEPLOY_TOKEN` repository secret is configured.
+6. Requires a read-only `verify-publication` job to pass. It checks the public
+   manifest and every GitHub download against the build, then checks the
+   Python indexes and every Stata site file against `pages-bundle`. R-universe
+   must serve the new `r-dist` commit and matching downloads from the source
+   and R-release indexes for Linux, macOS and Windows on x86-64 and ARM64.
+
+Without a Pages token, deploy the bundle manually as described below while
+verification runs. The job allows two hours for publication. A reported
+failure of the matching R source or a required R-release binary stops the
+check immediately and includes the build link when available. After fixing
+a publication issue, rerun only `verify-publication` to avoid overwriting
+the release or changing the R commit. To check locally, unpack the workflow's
+`pages-bundle` (including `manifest.json`) and run
+`python3 scripts/verify_publication.py /path/to/pages-bundle R_DIST_COMMIT`.
 
 One-time external setup:
 

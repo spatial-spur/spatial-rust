@@ -68,6 +68,8 @@ def common_inputs(directory, full_chetty):
         chetty[["am", "fracblack", "gini", "lon", "lat"]].dropna().iloc[::6],
         ["am", "fracblack", "gini"],
     ).rename(columns={"am": "y", "fracblack": "x", "gini": "x2"})
+    row = np.arange(len(common))
+    common = common.assign(g=row % 7, h=row // 14, wt=np.exp(common.x2.clip(-2, 2)))
     common.to_csv(directory / "common.csv", index=False, float_format="%.17g")
     common = pd.read_csv(directory / "common.csv", float_precision="round_trip")
     rng = np.random.default_rng(54)
@@ -85,6 +87,20 @@ def common_inputs(directory, full_chetty):
         **GEO,
     )
     common_ols = sm.OLS.from_formula("y ~ x + x2", common).fit()
+    # The precision benchmark equals OLS after scaling the entire design by sqrt(w).
+    # Dropping the indicators after demeaning preserves both slopes and SEs here
+    # but changes the conditional critical values and intervals.
+    x = pd.get_dummies(
+        common[["x", "x2", "g", "h"]], columns=["g", "h"], drop_first=True, dtype=float
+    ).assign(intercept=1.0)
+    sw = np.sqrt(common.wt)
+    scaled = sm.OLS(common.y * sw, x.mul(sw, axis=0)).fit()
+    weighted = sm.WLS(common.y, x, weights=common.wt).fit()
+    coords = common[["lon", "lat"]].to_numpy()
+    reference = scpc(scaled, coords=coords, geographic=True, ncoef=2, nthreads=1)
+    actual = scpc(weighted, common, ncoef=2, weight_benchmark="precision", **GEO)
+    wls_rows = summary(reference, "wls_indicators", "levels")
+    compare(wls_rows, summary(actual, "wls_indicators", "levels"), ["case", "stage", "term"], "WLS")
     svp_auto = svptest(common_ols, common, **GEO)
     svp_q6 = svptest(common_ols, common, q=6, **GEO)
     svp_ny = svptest(
@@ -229,6 +245,7 @@ def common_inputs(directory, full_chetty):
         summary(p_seeded.transformed, "common_seeded", "adjusted"),
         cl_summary,
         ny_summary,
+        wls_rows,
     ]
     if full_chetty:
         cases = []

@@ -21,6 +21,10 @@ def fixture(n=72):
     return d
 
 
+def inference_table(result):
+    return result.table.assign(critical_95=result.critical_95)
+
+
 def test_fitted_order_rank_and_nullable_columns():
     d = fixture()
     d["a"] = d.a.astype("Float64")
@@ -138,22 +142,31 @@ def test_dense_reference_for_clustered_conditional_ols():
     assert np.all(out.critical_95 + 1e-6 >= ref["endpoint"])
 
 
-def test_pyfixest_fitted_design_and_rows():
+@pytest.mark.parametrize("two_way, iv", [(False, False), (True, False), (True, True)])
+def test_pyfixest_fitted_design_and_rows(two_way, iv):
     pf = pytest.importorskip("pyfixest")
+    if two_way:
+        pytest.importorskip("pyhdfe")
     d = fixture(90)
     d.loc[d.index[::4], "y"] = np.nan
     d["clipw"] = d.w.clip(*d.w.quantile([0.1, 0.9]))
     opt = {"coords_euclidean": ["a", "b"], "nthreads": 1, "cvs": True}
     clip = "np.clip(w, np.quantile(w, .1), np.quantile(w, .9))"
-    for extra in (" | g", " | g + h", " | g + h | u ~ z"):
-        a = pf.feols(f"y ~ x + {clip}{extra}", d)
-        b = pf.feols(f"y ~ x + clipw{extra}", d)
-        result = scpc(a, d.iloc[::-1], row_id="id", **opt)
-        np.testing.assert_allclose(result.scpcstats, scpc(b, d, **opt).scpcstats, atol=2e-12)
-        assert result.estimator == ("2sls" if "u ~ z" in extra else "ols")
-        assert result.n_obs == d.y.notna().sum()
-        with pytest.raises(ValueError, match="row_id"):
-            scpc(a, d[["a", "b"]], **opt)
+    instruments = " | u ~ z" if iv else ""
+    effects = "g + h" if two_way else "g"
+    explicit = "C(g) + C(h)" if two_way else "C(g)"
+    a = pf.feols(f"y ~ x + {clip} | {effects}{instruments}", d, fixef_tol=1e-12)
+    b = pf.feols(f"y ~ x + clipw | {effects}{instruments}", d, fixef_tol=1e-12)
+    result = scpc(a, d.iloc[::-1], row_id="id", **opt)
+    literal = inference_table(scpc(b, d, **opt))
+    np.testing.assert_allclose(inference_table(result), literal, atol=2e-12)
+    dummy = pf.feols(f"y ~ x + clipw + {explicit}{instruments}", d)
+    expected = inference_table(scpc(dummy, d, **opt)).loc[literal.index]
+    np.testing.assert_allclose(inference_table(result), expected, atol=1e-9, rtol=1e-9)
+    assert result.estimator == ("2sls" if iv else "ols")
+    assert result.n_obs == d.y.notna().sum()
+    with pytest.raises(ValueError, match="row_id"):
+        scpc(a, d[["a", "b"]], **opt)
 
 
 def test_pyfixest_spline_only_instruments_match_fitted_matrix_oracle():
@@ -428,7 +441,7 @@ def test_pyfixest_weighted_uses_unscaled_design_and_structural_residuals():
         out = scpc(fit, d.iloc[::-1], row_id="id", **opts, **extra)
         assert out.estimator == "wls"
         np.testing.assert_allclose(
-            out.scpcstats, scpc(ref, d, **opts, **extra).scpcstats, atol=1e-11
+            inference_table(out), inference_table(scpc(ref, d, **opts, **extra)), atol=1e-11
         )
     for bad in (
         pf.feols("y ~ x | g", d, weights="weight"),
@@ -465,12 +478,14 @@ def test_spatial_fit_reuses_labeled_fitted_rows_and_dispatches_for_scpc_and_svp(
 
     opts = {"coords_euclidean": ["a", "b"], "nthreads": 1}
     expected = scpc(ref, d, **opts)
-    np.testing.assert_allclose(scpc(OtherOLS(), **opts).scpcstats, expected.scpcstats)
+    np.testing.assert_allclose(inference_table(scpc(OtherOLS(), **opts)), inference_table(expected))
     actual = sp.svptest(fit, d.iloc[::-1], q=4, **opts)
     np.testing.assert_allclose(actual.statistic, sp.svptest(ref, d, q=4, **opts).statistic)
     wls = sm.WLS(d.y, x, weights=d.id).fit()
     wfit = sp.spatial_fit(wls.params, x, wls.resid, weights=d.id)
-    np.testing.assert_allclose(scpc(wfit, d, **opts).scpcstats, scpc(wls, d, **opts).scpcstats)
+    np.testing.assert_allclose(
+        inference_table(scpc(wfit, d, **opts)), inference_table(scpc(wls, d, **opts))
+    )
     with pytest.raises(ValueError, match="unweighted"):
         sp.svpscale(wfit, d, **opts)
     d.sort_values("a", inplace=True, ignore_index=True)
@@ -560,7 +575,9 @@ def test_linearmodels_iv_matches_independent_projection_and_rejects_other_estima
     se = np.linalg.norm(out.w[:, 1:].T @ (e[:, None] * influence), axis=0)
     np.testing.assert_allclose(out.scpcstats[:, 1], se * np.sqrt(len(e) / out.q), atol=1e-11)
     manual = sp.spatial_fit(b, x, e, instruments=z)
-    np.testing.assert_allclose(scpc(manual, d, **opts).scpcstats, out.scpcstats, atol=1e-11)
+    np.testing.assert_allclose(
+        inference_table(scpc(manual, d, **opts)), inference_table(out), atol=1e-11
+    )
     assert sp.svptest(m, d, q=4, **opts).estimator == "2sls"
     args = keep.y, x[["const", "x"]], keep.u, keep.z
     for bad in (lm.IV2SLS(*args), lm.IV2SLS(*args, weights=keep.id).fit(), lm.IVLIML(*args).fit()):
@@ -607,18 +624,20 @@ def test_linearmodels_panel_slopes_match_explicit_indicators_and_pooled_wls():
     x = sm.add_constant(d[["x"]])
     m = lm.PooledOLS(d.y, x, weights=d.id).fit()
     ref = sm.WLS(d.y, x, weights=d.id).fit()
-    np.testing.assert_allclose(scpc(m, d, **opts).scpcstats, scpc(ref, d, **opts).scpcstats)
+    np.testing.assert_allclose(
+        inference_table(scpc(m, d, **opts)), inference_table(scpc(ref, d, **opts))
+    )
     for time in (False, True):
         panel = lm.PanelOLS(d.y, x, entity_effects=True, time_effects=time).fit()
         fe = d.index.to_frame()[["g", "t"] if time else ["g"]]
         indicators = pd.get_dummies(fe.astype(str), drop_first=True, dtype=float)
         ref = sm.OLS(d.y, pd.concat([x, indicators], axis=1)).fit()
-        expected = scpc(ref, d, ncoef=2, **opts).scpcstats[1:]
+        expected = inference_table(scpc(ref, d, ncoef=2, **opts)).loc[["x"]]
         out = scpc(panel, d.iloc[::-1], **opts)
         assert out.coef_names == ("x",) and out.observations.equals(d.index)
-        np.testing.assert_allclose(out.scpcstats, expected, atol=1e-9)
+        np.testing.assert_allclose(inference_table(out), expected, atol=1e-9)
         manual = sp.spatial_fit(panel.params[["x"]], d[["x"]], panel.resids, fixed_effects=fe)
-        np.testing.assert_allclose(scpc(manual, d, **opts).scpcstats, expected, atol=1e-9)
+        np.testing.assert_allclose(inference_table(scpc(manual, d, **opts)), expected, atol=1e-9)
         with pytest.raises(ValueError, match="residuals.*fixed effects"):
             sp.spatial_fit(
                 panel.params[["x"]], d[["x"]], d.y - panel.params.x * d.x, fixed_effects=fe

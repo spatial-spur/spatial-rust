@@ -37,6 +37,9 @@ assert_error(spurtest_i1resid(y ~ x + offset(w), d, lon = "lon", lat = "lat"),
              "does not support a regression offset")
 
 # All adapters must retain the fitted sample and the structural errors.
+inference_table <- function(result) {
+  cbind(result$scpcstats, critical_95 = result$critical_95)
+}
 as_spatial_fit.example_fit <- function(model) model$fit
 local({
   sample <- d[!is.na(d$y), ]
@@ -49,9 +52,17 @@ local({
                       one$scpcstats),
             identical(as_spatial_fit(other), s))
   coords <- as.matrix(sample[c("lon", "lat")])
-  check <- function(m) scpc(m, coords = coords, geographic = TRUE, nthreads = 1L)$scpcstats
+  check <- function(m, ncoef = NULL) {
+    inference_table(scpc(
+      m,
+      coords = coords,
+      geographic = TRUE,
+      nthreads = 1L,
+      ncoef = ncoef
+    ))
+  }
   test <- function(m) svptest(m, coords = coords, geographic = TRUE, q = 4L, nthreads = 1L)
-  stopifnot(identical(check(other), one$scpcstats),
+  stopifnot(identical(check(other), inference_table(one)),
             identical(test(other)$statistic, test(fit)$statistic))
   units <- c(1, 1e170)
   scaled <- spatial_fit(b / units, sweep(x, 2L, units, "*"), e)
@@ -75,7 +86,7 @@ local({
     manual <- spatial_fit(coef(ref), model.matrix(ref), ref$residuals, weights = sample$id)
     actual <- scpc(weighted, d[reorder, ], row_id = "id", lon = "lon", lat = "lat", nthreads = 1L)
     stopifnot(identical(actual$observations, sample$id), actual$estimator == "wls",
-              max(abs(actual$scpcstats - check(ref))) < 1e-10,
+              max(abs(inference_table(actual) - check(ref))) < 1e-10,
               max(abs(check(manual) - check(ref))) < 1e-10)
     assert_error(test(weighted), "unweighted")
     stale <- weighted
@@ -89,7 +100,11 @@ local({
     groups <- sample[c("g", "h")]
     absorbed <- spatial_fit(coef(fe), as.matrix(sample["x"]), fe$residuals,
                             fixed_effects = groups)
-    stopifnot(max(abs(check(absorbed) - check(fe))) < 1e-8)
+    explicit <- check(lm(y ~ x + factor(g) + factor(h), sample), 2L)["x", ]
+    stopifnot(
+      max(abs(check(absorbed)["x", ] - explicit)) < 1e-8,
+      max(abs(check(fe)["x", ] - explicit)) < 1e-8
+    )
     g <- setNames(groups$g, rownames(groups))
     h <- setNames(groups$h, rownames(groups))
     bad_g <- setNames(g, rev(names(g)))
@@ -127,7 +142,7 @@ local({
     se <- sqrt(out$n_sites / out$q * colSums(crossprod(out$W[, -1], influence * e)^2))
     stopifnot(out$estimator == "2sls", identical(out$observations, rownames(sample)),
               max(abs(out$scpcstats[, "se"] - se)) < 1e-10,
-              max(abs(check(spatial_fit(coef(iv), x, e, instruments = z)) - out$scpcstats)) < 1e-10,
+              max(abs(check(spatial_fit(coef(iv), x, e, instruments = z)) - inference_table(out))) < 1e-10,
               test(iv)$estimator == "2sls")
     assert_error(check(ivreg::ivreg(y ~ x + u | x + z, data = d, weights = id)), "unweighted")
     robust <- ivreg::ivreg(y ~ x + u | x + z, data = d, method = "M")
@@ -159,6 +174,15 @@ if (requireNamespace("fixest", quietly = TRUE)) {
   target <- sqrt(fit_iv$n_sites / fit_iv$q) *
     sqrt(colSums(crossprod(fit_iv$W[, -1], (direction * iv$residuals) %*% bread)^2))
   stopifnot(max(abs(target - fit_iv$scpcstats[, "se"])) < 1e-12)
+  if (requireNamespace("ivreg", quietly = TRUE)) {
+    dummy <- ivreg::ivreg(
+      y ~ x + u + factor(g) + factor(h) | x + z + factor(g) + factor(h),
+      data = d
+    )
+    expected <- do.call(scpc, c(list(dummy, d, ncoef = 3L), opts))
+    actual <- inference_table(fit_iv)[c("x", "fit_u"), ]
+    stopifnot(max(abs(actual - inference_table(expected)[c("x", "u"), ])) < 1e-8)
+  }
 }
 
 opts <- list(lon = "lon", lat = "lat", q = 4L, nrep = 200L, nthreads = 1L, backend = "rust")
@@ -377,7 +401,18 @@ wls_bad_ne <- wls_fit
 wls_bad_ne$residuals <- rev(wls_bad_ne$residuals)
 assert_error(scpc(wls_bad_ne, d_w, lon = "lon", lat = "lat", nthreads = 1L), "normal equations")
 w_extreme_r <- ifelse(seq_len(nrow(d_w)) <= 5L, 1e308, 1e-320)
-wls_extreme_r <- lm(y ~ x, d_w, weights = w_extreme_r)
+# R-devel's lm.wfit computes 0 * sum(weights) = NaN here. Fit the same
+# weighted system directly and pass the original weights and raw residuals.
+x_extreme <- model.matrix(~x, d_w)
+sw_extreme <- sqrt(w_extreme_r)
+fit_extreme <- lm.fit(x_extreme * sw_extreme, d_w$y * sw_extreme)
+wls_extreme_r <- spatial_fit(
+  fit_extreme$coefficients,
+  x_extreme,
+  fit_extreme$residuals / sw_extreme,
+  weights = w_extreme_r,
+  data = d_w
+)
 stopifnot(all(is.finite(scpc(wls_extreme_r, d_w, lon = "lon", lat = "lat", nthreads = 1L)$scpcstats)),
           all(is.finite(scpc(wls_extreme_r, d_w, lon = "lon", lat = "lat", uncond = TRUE, nthreads = 1L)$scpcstats)))
 assert_error(svptest(wls_fit, d_w, lon = "lon", lat = "lat", q = 4L, nthreads = 1L), "unweighted")

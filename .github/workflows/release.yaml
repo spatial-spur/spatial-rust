@@ -143,6 +143,10 @@ jobs:
 
   r-source:
     needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        r: [release, devel]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -154,6 +158,8 @@ jobs:
         with:
           tool: cargo-vendor-filterer
       - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           working-directory: r/spatialSpur
@@ -179,6 +185,7 @@ jobs:
             R CMD INSTALL -l "$RUNNER_TEMP/r-lib" "$r_tar"
           R_LIBS_USER="$RUNNER_TEMP/r-lib" Rscript "$GITHUB_WORKSPACE/scripts/check_r_library.R" spatialSpur
       - uses: actions/upload-artifact@v4
+        if: matrix.r == 'release'
         with:
           name: release-r-source
           path: ${{ runner.temp }}/r-dist/spatialSpur_*.tar.gz
@@ -241,6 +248,8 @@ jobs:
   publish:
     needs: [verify-tag, python-wheels, python-sdist, r-source, stata-plugins]
     runs-on: ubuntu-latest
+    outputs:
+      r_dist_sha: ${{ steps.r_dist.outputs.sha }}
     permissions:
       contents: write
     env:
@@ -266,6 +275,7 @@ jobs:
             "$RUNNER_TEMP/release-assets"/*.whl \
             "$RUNNER_TEMP/release-assets"/*.tar.gz \
             "$RUNNER_TEMP/release-assets"/*.zip > "$RUNNER_TEMP/release-assets/manifest.json"
+          cp "$RUNNER_TEMP/release-assets/manifest.json" "$RUNNER_TEMP/pages-bundle/"
           python scripts/build_python_index.py \
             --output "$RUNNER_TEMP/pages-bundle/wheels" \
             --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
@@ -292,6 +302,7 @@ jobs:
             gh release create "$TAG" "$RUNNER_TEMP/release-assets"/* --verify-tag --title "Spatial SPUR ${TAG#v}" --generate-notes
           fi
       - name: Update r-dist branch for R-universe
+        id: r_dist
         run: |
           r_tar=$(find "$RUNNER_TEMP/release-assets" -name 'spatialSpur_*.tar.gz' -print -quit)
           work=$(mktemp -d)
@@ -305,12 +316,13 @@ jobs:
           git add -A
           git commit -m "Publish self-contained R source package for ${TAG}"
           git push --force origin HEAD:refs/heads/r-dist
-      - name: Publish wheels/ and stata/ to spatial-spur.github.io (optional)
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Publish wheels/ and stata/ to spatial-spur.github.io
         env:
           PAGES_TOKEN: ${{ secrets.PAGES_DEPLOY_TOKEN }}
         run: |
           if [ -z "${PAGES_TOKEN:-}" ]; then
-            echo "PAGES_DEPLOY_TOKEN not set; skipping automatic spatial-spur.github.io deploy (use pages-bundle artifact)."
+            echo "::warning::PAGES_DEPLOY_TOKEN is unset. Deploy .nojekyll, wheels/ and stata/ from pages-bundle manually. Publication verification will wait for the live files."
             exit 0
           fi
           site=$(mktemp -d)
@@ -327,3 +339,21 @@ jobs:
             git commit -m "Publish spatial-spur ${TAG} wheels index and Stata net site"
             git push origin HEAD
           fi
+
+  verify-publication:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 135
+    steps:
+      # Use the workflow revision even when dispatching a tag that predates the verifier.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pages-bundle
+          path: ${{ runner.temp }}/pages-bundle
+      - name: Verify public release downloads, Python and Stata sites, and R-universe
+        env:
+          R_DIST_SHA: ${{ needs.publish.outputs.r_dist_sha }}
+        run: python3 scripts/verify_publication.py "$RUNNER_TEMP/pages-bundle" "$R_DIST_SHA" --wait-minutes 120
