@@ -142,30 +142,31 @@ def test_dense_reference_for_clustered_conditional_ols():
     assert np.all(out.critical_95 + 1e-6 >= ref["endpoint"])
 
 
-def test_pyfixest_fitted_design_and_rows():
+@pytest.mark.parametrize("two_way, iv", [(False, False), (True, False), (True, True)])
+def test_pyfixest_fitted_design_and_rows(two_way, iv):
     pf = pytest.importorskip("pyfixest")
+    if two_way:
+        pytest.importorskip("pyhdfe")
     d = fixture(90)
     d.loc[d.index[::4], "y"] = np.nan
     d["clipw"] = d.w.clip(*d.w.quantile([0.1, 0.9]))
     opt = {"coords_euclidean": ["a", "b"], "nthreads": 1, "cvs": True}
     clip = "np.clip(w, np.quantile(w, .1), np.quantile(w, .9))"
-    for extra, explicit in (
-        (" | g", " + C(g)"),
-        (" | g + h", " + C(g) + C(h)"),
-        (" | g + h | u ~ z", " + C(g) + C(h) | u ~ z"),
-    ):
-        a = pf.feols(f"y ~ x + {clip}{extra}", d, fixef_tol=1e-12)
-        b = pf.feols(f"y ~ x + clipw{extra}", d, fixef_tol=1e-12)
-        result = scpc(a, d.iloc[::-1], row_id="id", **opt)
-        literal = inference_table(scpc(b, d, **opt))
-        np.testing.assert_allclose(inference_table(result), literal, atol=2e-12)
-        dummy = pf.feols(f"y ~ x + clipw{explicit}", d)
-        expected = inference_table(scpc(dummy, d, **opt)).loc[literal.index]
-        np.testing.assert_allclose(inference_table(result), expected, atol=1e-9, rtol=1e-9)
-        assert result.estimator == ("2sls" if "u ~ z" in extra else "ols")
-        assert result.n_obs == d.y.notna().sum()
-        with pytest.raises(ValueError, match="row_id"):
-            scpc(a, d[["a", "b"]], **opt)
+    instruments = " | u ~ z" if iv else ""
+    effects = "g + h" if two_way else "g"
+    explicit = "C(g) + C(h)" if two_way else "C(g)"
+    a = pf.feols(f"y ~ x + {clip} | {effects}{instruments}", d, fixef_tol=1e-12)
+    b = pf.feols(f"y ~ x + clipw | {effects}{instruments}", d, fixef_tol=1e-12)
+    result = scpc(a, d.iloc[::-1], row_id="id", **opt)
+    literal = inference_table(scpc(b, d, **opt))
+    np.testing.assert_allclose(inference_table(result), literal, atol=2e-12)
+    dummy = pf.feols(f"y ~ x + clipw + {explicit}{instruments}", d)
+    expected = inference_table(scpc(dummy, d, **opt)).loc[literal.index]
+    np.testing.assert_allclose(inference_table(result), expected, atol=1e-9, rtol=1e-9)
+    assert result.estimator == ("2sls" if iv else "ols")
+    assert result.n_obs == d.y.notna().sum()
+    with pytest.raises(ValueError, match="row_id"):
+        scpc(a, d[["a", "b"]], **opt)
 
 
 def test_pyfixest_spline_only_instruments_match_fitted_matrix_oracle():
