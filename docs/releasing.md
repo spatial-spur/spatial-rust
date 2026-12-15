@@ -87,8 +87,10 @@ Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yaml`, which:
    and R-release indexes for Linux, macOS and Windows on x86-64 and ARM64.
 
 Without a Pages token, deploy the bundle manually as described below while
-verification runs. The job allows two hours for publication. If a channel
-is delayed, fix it and rerun only `verify-publication` to avoid overwriting
+verification runs. The job allows two hours for publication. A reported
+failure of the matching R source or a required R-release binary stops the
+check immediately and includes the build link when available. After fixing
+a publication issue, rerun only `verify-publication` to avoid overwriting
 the release or changing the R commit. To check locally, unpack the workflow's
 `pages-bundle` (including `manifest.json`) and run
 `python3 scripts/verify_publication.py /path/to/pages-bundle R_DIST_COMMIT`.
